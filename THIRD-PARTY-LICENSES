@@ -20479,7 +20479,7 @@ DEALINGS IN THE SOFTWARE.
 
 [[third_party_libraries]]
 package_name = "rustls"
-package_version = "0.23.45"
+package_version = "0.23.46"
 repository = "https://github.com/rustls/rustls"
 license = "MIT"
 
@@ -20601,7 +20601,7 @@ DEALINGS IN THE SOFTWARE.
 
 [[third_party_libraries]]
 package_name = "rustls-webpki"
-package_version = "0.103.15"
+package_version = "0.103.16"
 repository = "https://github.com/rustls/webpki"
 license = "ISC"
 
