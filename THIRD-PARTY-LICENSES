@@ -19493,7 +19493,7 @@ DEALINGS IN THE SOFTWARE.
 
 [[third_party_libraries]]
 package_name = "russh"
-package_version = "0.63.2"
+package_version = "0.65.0"
 repository = "https://github.com/warp-tech/russh"
 license = "Apache-2.0"
 
