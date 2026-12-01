@@ -13,6 +13,37 @@ import generate_nvfwupd_open_source_bundle as generator
 
 
 class GenerateNvfwupdOpenSourceBundleTests(unittest.TestCase):
+    def test_source_archive_ignores_runtime_compression_default(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            source.mkdir()
+            (source / "Cargo.toml").write_text("[package]\n", encoding="utf-8")
+            packages = [
+                {
+                    "name": "example",
+                    "version": "1.2.3",
+                    "manifest_path": str(source / "Cargo.toml"),
+                }
+            ]
+            gzip_file = generator.gzip.GzipFile
+            archives = []
+            for default_level in (6, 9):
+                destination = root / str(default_level) / "OpenSourceSoftware.tar.gz"
+                destination.parent.mkdir()
+
+                def with_runtime_default(*args, **kwargs):
+                    kwargs.setdefault("compresslevel", default_level)
+                    return gzip_file(*args, **kwargs)
+
+                with mock.patch.object(
+                    generator.gzip, "GzipFile", side_effect=with_runtime_default
+                ):
+                    generator.write_source_archive(packages, destination)
+                archives.append(destination.read_bytes())
+
+            self.assertEqual(archives[0], archives[1])
+
     def test_release_dependency_ids_excludes_development_only_edges(self) -> None:
         metadata = {
             "packages": [
