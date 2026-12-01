@@ -150,7 +150,10 @@ def write_source_archive(packages: list[dict], destination: Path) -> None:
             copy_package_source(package, source_root)
 
         with destination.open("wb") as raw_output:
-            with gzip.GzipFile(fileobj=raw_output, mode="wb", mtime=0) as compressed:
+            # Python versions have different defaults; keep archive bytes stable.
+            with gzip.GzipFile(
+                fileobj=raw_output, mode="wb", compresslevel=9, mtime=0
+            ) as compressed:
                 with tarfile.open(fileobj=compressed, mode="w") as archive:
                     archive.add(
                         source_root,
