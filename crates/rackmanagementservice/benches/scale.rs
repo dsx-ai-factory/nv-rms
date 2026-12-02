@@ -410,7 +410,7 @@ fn bench_parallel_firmware_updates(c: &mut Criterion) {
                                     node_id: format!("c-{i:05}"),
                                     rack_id: "rack-bench".into(),
                                     filename: fw,
-                                    target: String::new(),
+                                    target: "HMC".into(),
                                     activate: false,
                                     force_update: false,
                                     firmware_targets: vec![],
