@@ -660,8 +660,6 @@ async fn run_switch_password_update_job(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-    use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -669,9 +667,6 @@ mod tests {
     use crate::api::grpc::server::SwitchTlsRoots;
     use crate::orchestrator::job_lifecycle::JobState;
     use crate::orchestrator::job_tracker::{JobTracker, JobType};
-    use crate::orchestrator::rack_manager::RackManager;
-    use crate::persistence::Backends;
-    use crate::transport::ssh::SshUploadOptions;
 
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -720,31 +715,12 @@ mod tests {
 
     fn test_service_with_tracker(job_tracker: Arc<JobTracker>) -> RackManagerServiceImpl {
         RackManagerServiceImpl {
-            rack_manager: Arc::new(RackManager::new()),
             job_tracker,
-            firmware_download_cancellations: Arc::new(Mutex::new(HashMap::new())),
-            backends: Backends::memory(),
-            firmware_dir: PathBuf::from("firmware"),
-            artifact_require_sha256: false,
-            insecure_bmc: true,
-            artifact_download_policy:
-                crate::api::grpc::artifact_download::ArtifactDownloadPolicy::default(),
             switch_tls_roots: SwitchTlsRoots {
                 insecure_switch: true,
                 ..SwitchTlsRoots::default()
             },
-            sftp_upload_options: SshUploadOptions::default(),
-            nmx_gateway_id: crate::libnmxc::DEFAULT_NMX_C_GATEWAY_ID.to_owned(),
-            expected_inventory_catalog: crate::config::ExpectedInventoryCatalog::default(),
-            workflow_timings: crate::config::WorkflowTimings::default(),
-            recovery_profiles: crate::config::RecoveryProfiles::default(),
-            fabric_layout_catalog: std::sync::Arc::new(
-                crate::config::fabric_layout::FabricLayoutCatalog::default(),
-            ),
-            hardware_profiles: Arc::new(
-                crate::config::hardware_profiles::HardwareProfileCatalog::built_in().unwrap(),
-            ),
-            fabric_operations: std::sync::Arc::new(Default::default()),
+            ..RackManagerServiceImpl::new_for_test()
         }
     }
 

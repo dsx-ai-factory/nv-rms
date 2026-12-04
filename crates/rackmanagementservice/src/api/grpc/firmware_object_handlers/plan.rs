@@ -99,13 +99,25 @@ pub(super) fn channel<'a>(
     component: &'a manifest::Component,
 ) -> Option<&'a str> {
     nonempty(component.channel.as_deref()).or_else(|| {
-        (manifest.product_name.eq_ignore_ascii_case("VR-NVL72")
+        ((manifest.product_name.eq_ignore_ascii_case("VR-NVL72")
             && matches!(
                 component.component.as_str(),
                 "HMC" | "BMC" | "BMC+CPLD+SMA+ERoT+SBIOS"
             ))
+            || lp30_management_component(manifest, component))
         .then_some("Prod")
     })
+}
+
+fn is_lp30_manifest(manifest: &FirmwareManifest) -> bool {
+    let product = manifest.product_name.trim();
+    product.eq_ignore_ascii_case("LP30") || product.eq_ignore_ascii_case("LPX30")
+}
+
+fn lp30_management_component(manifest: &FirmwareManifest, component: &manifest::Component) -> bool {
+    is_lp30_manifest(manifest)
+        && (component.component.eq_ignore_ascii_case("HMC")
+            || component.component.eq_ignore_ascii_case("BMC"))
 }
 
 /// An empty request selects the manifest's sole component channel, not a
@@ -181,7 +193,54 @@ pub(super) fn select_components_with_profile<'a>(
     selection: &FirmwareObjectComponentSelection,
     hardware_profile: Option<&'a HardwareUpdatePlan>,
 ) -> Result<Vec<SelectedComponent<'a>>, PlanError> {
-    let mappings = profile::mappings(node_type, hardware_profile);
+    select_components_for_operation(
+        manifest,
+        node_type,
+        firmware_type,
+        selection,
+        hardware_profile,
+        false,
+    )
+}
+
+fn select_components_for_operation<'a>(
+    manifest: &'a FirmwareManifest,
+    node_type: NodeType,
+    firmware_type: &str,
+    selection: &FirmwareObjectComponentSelection,
+    hardware_profile: Option<&'a HardwareUpdatePlan>,
+    comparison: bool,
+) -> Result<Vec<SelectedComponent<'a>>, PlanError> {
+    // LP30 catalogs share board and component names with other compute platforms.
+    // A product mismatch is an absent platform, not an invalid catalog for everyone.
+    if is_lp30_manifest(manifest) != (node_type == NodeType::ComputeLp30Nvidia) {
+        return Err(PlanError::NoComponents(format!(
+            "firmware manifest product {:?} does not apply to {node_type}",
+            manifest.product_name
+        )));
+    }
+    let mut mappings = profile::mappings(node_type, hardware_profile);
+    // Comparing advertised NIC versions must not depend on whether the update
+    // planner supports flashing them. These mappings never enter an apply plan.
+    if comparison && node_type.kind() == NodeKind::Compute {
+        for component in ["CX7", "CX8", "CX9", "BF3_NIC"] {
+            if !mappings
+                .iter()
+                .any(|entry| entry.mapping.target_key == component)
+            {
+                mappings.push(profile::SelectedMapping {
+                    mapping: FirmwareTargetMapping {
+                        source_component: component,
+                        target_key: component,
+                        redfish_target: "",
+                        default_apply: false,
+                    },
+                    configured: None,
+                    order: usize::MAX,
+                });
+            }
+        }
+    }
     let boards = &manifest
         .single_milestone()
         .map_err(|e| e.to_string())?
@@ -219,15 +278,20 @@ pub(super) fn select_components_with_profile<'a>(
         for (index, component) in board.components.firmware.iter().enumerate() {
             for selected_mapping in &mappings {
                 let mapping = &selected_mapping.mapping;
+                let selected_for_operation = (comparison && selection.components.is_empty())
+                    || selected_mapping.configured.map_or_else(
+                        || selection.matches_target_mapping(mapping),
+                        |target| selection.matches_profile_target(target),
+                    );
                 if !firmware_source_component_matches(
                     &component.component,
                     mapping.source_component,
                 ) || (hardware_profile.is_none()
-                    && !firmware_component_allowed_for_node_type(node_type, mapping.target_key))
-                    || !selected_mapping.configured.map_or_else(
-                        || selection.matches_target_mapping(mapping),
-                        |target| selection.matches_profile_target(target),
-                    )
+                    && !firmware_component_allowed_for_node_type(node_type, mapping.target_key)
+                    && !(comparison
+                        && node_type.kind() == NodeKind::Compute
+                        && matches!(mapping.target_key, "CX7" | "CX8" | "CX9" | "BF3_NIC")))
+                    || !selected_for_operation
                 {
                     continue;
                 }
@@ -312,12 +376,15 @@ pub(super) fn payload_location(
     if recovery_payload_location(location) {
         return false;
     }
-    let inferred_vr_bmc = manifest.product_name.eq_ignore_ascii_case("VR-NVL72")
-        && component.component.eq_ignore_ascii_case("BMC")
+    // LP30 release catalogs omit artifact kinds on signed management packages.
+    // Never infer certificates, raw images, or recovery packages as update payloads.
+    let inferred_package = ((manifest.product_name.eq_ignore_ascii_case("VR-NVL72")
+        && component.component.eq_ignore_ascii_case("BMC"))
+        || lp30_management_component(manifest, component))
         && nonempty(location.artifact_type.as_deref()).is_none()
         && advertised_filename(location)
             .is_some_and(|name| name.to_ascii_lowercase().ends_with(".fwpkg"));
-    (location_is_firmware_payload(location.artifact_type.as_deref()) || inferred_vr_bmc)
+    (location_is_firmware_payload(location.artifact_type.as_deref()) || inferred_package)
         && advertised_filename(location)
             .is_none_or(|name| firmware_payload_allowed_for_component(&component.component, &name))
 }
@@ -581,37 +648,41 @@ pub(super) fn expectations_with_profile(
     selection: &FirmwareObjectComponentSelection,
     hardware_profile: Option<&HardwareUpdatePlan>,
 ) -> Result<Vec<FirmwareManifestExpectation>, PlanError> {
-    let selected = select_components_with_profile(
+    let selected = select_components_for_operation(
         manifest,
         node_type,
         firmware_type,
         selection,
         hardware_profile,
+        true,
     )?;
-    let mut expectations: BTreeMap<(String, String, String), FirmwareManifestExpectation> =
-        BTreeMap::new();
+    let mut expectations: BTreeMap<
+        (String, String, String, String, String),
+        FirmwareManifestExpectation,
+    > = BTreeMap::new();
     for selected in selected {
         let component = selected.component;
         let mapping = selected.mapping;
-        let subcomponents: Vec<_> = component
-            .subcomponents
-            .iter()
-            .filter(|sub| !sub.version.trim().is_empty())
-            .collect();
-        let proposed = if subcomponents.is_empty() {
-            nonempty(component.version.as_deref())
-                .map(|version| {
-                    vec![FirmwareManifestExpectation {
-                        component: mapping.target_key.to_owned(),
-                        version: version.trim().to_owned(),
-                        target: mapping.redfish_target.to_owned(),
-                        sku_id: String::new(),
-                    }]
-                })
-                .unwrap_or_default()
+        // Retain selected entries without versions so comparison reports them as
+        // UNVERIFIED. Dropping them could turn an incomplete SOT into a match.
+        let proposed = if component.subcomponents.is_empty() {
+            vec![FirmwareManifestExpectation {
+                component: mapping.target_key.to_owned(),
+                version: component
+                    .version
+                    .as_deref()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned(),
+                target: mapping.redfish_target.to_owned(),
+                sku_id: String::new(),
+                bundle: component.component.clone(),
+                matching_bundle: String::new(),
+            }]
         } else {
-            subcomponents
-                .into_iter()
+            component
+                .subcomponents
+                .iter()
                 .filter(|sub| {
                     mapping
                         .target_key
@@ -623,6 +694,8 @@ pub(super) fn expectations_with_profile(
                     version: sub.version.trim().to_owned(),
                     target: mapping.redfish_target.to_owned(),
                     sku_id: sub.sku_id.clone().unwrap_or_default(),
+                    bundle: component.component.clone(),
+                    matching_bundle: String::new(),
                 })
                 .collect()
         };
@@ -648,6 +721,16 @@ pub(super) fn expectations_with_profile(
                 normalized_firmware_identity(&expectation.component),
                 normalized_firmware_identity(&expectation.sku_id),
                 normalized_firmware_identity(&expectation.target),
+                normalized_firmware_identity(&expectation.bundle),
+                // Sanitized GPU entries can omit variant/SKU identity. Keep
+                // their versions as comparison candidates, never flash choices.
+                if expectation.component.eq_ignore_ascii_case("GPU")
+                    && expectation.sku_id.trim().is_empty()
+                {
+                    expectation.version.trim().to_ascii_lowercase()
+                } else {
+                    String::new()
+                },
             );
             if let Some(existing) = expectations.get(&key)
                 && !firmware_versions_match(&existing.version, &expectation.version)
@@ -667,6 +750,128 @@ pub(super) fn expectations_with_profile(
         )));
     }
     Ok(expectations.into_values().collect())
+}
+
+/// Select only PLDM payloads from the same selected bundles as unscoped GPU
+/// expectations. Attestation, recovery, and unrelated board/channel artifacts
+/// must never supply comparison identities.
+pub(super) fn gpu_comparison_artifacts(
+    manifest: &FirmwareManifest,
+    node_type: NodeType,
+    firmware_type: &str,
+    bundle: &str,
+    hardware_profile: Option<&HardwareUpdatePlan>,
+) -> Result<Vec<Artifact>, PlanError> {
+    let selection = FirmwareObjectComponentSelection::components(vec![bundle.to_owned()]);
+    let selected = select_components_for_operation(
+        manifest,
+        node_type,
+        firmware_type,
+        &selection,
+        hardware_profile,
+        true,
+    )?;
+    let revision = manifest_revision(manifest)?;
+    let mut artifacts = BTreeMap::new();
+    for selected in selected {
+        if !selected.component.component.eq_ignore_ascii_case(bundle) {
+            continue;
+        }
+        for (index, location) in selected.component.locations.iter().enumerate() {
+            if !payload_location(manifest, selected.component, location)
+                || !filename_allowed_with_profile(
+                    node_type,
+                    &selected.mapping,
+                    location,
+                    selected.configured,
+                )
+                || !advertised_filename(location)
+                    .is_some_and(|name| name.to_ascii_lowercase().ends_with(".fwpkg"))
+                || !has_download_location(location)
+            {
+                continue;
+            }
+            let mut artifact = Artifact::from_location(
+                &revision,
+                location_context(selected.board, "Firmware", selected.index, index),
+                location,
+            )?;
+            artifact.required = true;
+            artifacts.insert(artifact.id.clone(), artifact);
+        }
+    }
+    if artifacts.is_empty() {
+        return Err(PlanError::Invalid(format!(
+            "no eligible PLDM package location for GPU identities in bundle {bundle}"
+        )));
+    }
+    Ok(artifacts.into_values().collect())
+}
+
+/// Select package payloads only. SOT Version/SubComponents are deliberately not
+/// consulted: the native package verifier supplies expected versions.
+pub(super) fn pldm_comparison_artifacts(
+    manifest: &FirmwareManifest,
+    node_type: NodeType,
+    firmware_type: &str,
+    selection: &FirmwareObjectComponentSelection,
+    hardware_profile: Option<&HardwareUpdatePlan>,
+) -> Result<Vec<Artifact>, PlanError> {
+    let selected = select_components_for_operation(
+        manifest,
+        node_type,
+        firmware_type,
+        selection,
+        hardware_profile,
+        true,
+    )?;
+    let revision = manifest_revision(manifest)?;
+    // Preserve manifest order: the native verifier merges overlapping rows in
+    // package order. Artifact hashes must not accidentally decide precedence.
+    let mut artifacts = Vec::new();
+    let mut seen = HashSet::new();
+    for selected in selected {
+        let mut has_package = false;
+        for (index, location) in selected.component.locations.iter().enumerate() {
+            if !payload_location(manifest, selected.component, location)
+                || !filename_allowed_with_profile(
+                    node_type,
+                    &selected.mapping,
+                    location,
+                    selected.configured,
+                )
+                || !advertised_filename(location).is_some_and(|name| {
+                    let name = name.to_ascii_lowercase();
+                    name.ends_with(".fwpkg") || name.ends_with(".pldm")
+                })
+                || !has_download_location(location)
+            {
+                continue;
+            }
+            let mut artifact = Artifact::from_location(
+                &revision,
+                location_context(selected.board, "Firmware", selected.index, index),
+                location,
+            )?;
+            artifact.required = true;
+            has_package = true;
+            if seen.insert(artifact.id.clone()) {
+                artifacts.push(artifact);
+            }
+        }
+        if !has_package && !selection.components.is_empty() {
+            return Err(PlanError::NoComponents(format!(
+                "selected component {} has no eligible PLDM package",
+                selected.component.component,
+            )));
+        }
+    }
+    if artifacts.is_empty() {
+        return Err(PlanError::NoComponents(
+            "no eligible PLDM packages in the selected manifest components/channel".to_owned(),
+        ));
+    }
+    Ok(artifacts)
 }
 
 pub(super) fn switch_image(

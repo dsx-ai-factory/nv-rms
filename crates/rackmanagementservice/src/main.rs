@@ -33,6 +33,7 @@ use rackmanagementservice::config::{
 use rackmanagementservice::libnmxc::{
     TlsMaterialStore, normalize_tls_server_name, validate_domain,
 };
+use rackmanagementservice::log_collector::NvDebug;
 use rackmanagementservice::logging::setup::setup_logging;
 use rackmanagementservice::metrics::{self, MetricsInfo, MetricsServer};
 use rackmanagementservice::orchestrator::job_tracker::JobTracker;
@@ -375,6 +376,7 @@ async fn start_service(
         .with_workflow_timings(workflow_timings)
         .with_recovery_profiles(config.workflows.recovery_profiles.clone())
         .with_hardware_profiles(hardware_profiles)
+        .with_nvdebug(NvDebug::new(&config.log_collection).map_err(|e| e.message)?)
         .with_cert_reload_interval(Duration::from_secs(config.tls.cert_reload_interval_seconds))
         .with_fabric_layout_catalog(fabric_layout_catalog);
 

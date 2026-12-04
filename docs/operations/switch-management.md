@@ -69,18 +69,28 @@ partition could restore an older image. A skipped job reports
 `already_up_to_date` and performs no ASIC configuration changes, partition
 cleanup, upload, install, or reboot.
 
+If unused-partition uninstall reports a completed failure, RMS fails the cleanup
+stage on that poll and includes the NVUE reason in the job error. Upload and install
+do not start. NVUE's `Nothing to uninstall` response completes cleanup successfully.
+
 After ONIE recovery installs the target image, RMS verifies and heals the ASIC
 firmware auto-update settings before completing with `status: "recovered"`.
 It skips a second image upload, installation, and reboot. An ASIC preflight
 failure fails the job.
 
 If omitted, `allow_onie_recovery` is `false`. When it is `true`, each node must
-provide exactly one `additional_host_endpoints` entry
-with the ONIE SSH address and username/password credentials. Port `0` or `22`
-selects SSH port 22; any other explicit port is rejected. The bundled test
-client accepts the ONIE endpoint as
-`onie_ip,onie_port,onie_username,onie_password` after `node_type` in its short
-switch CSV layout, or after `bmc_mac` in the node-list layout. The short layout
+provide exactly one `additional_host_endpoints` entry with the ONIE SSH address.
+Without ONIE credentials, RMS attempts SSH `none` authentication as `root`.
+With ONIE credentials, RMS first attempts `none` as the supplied username and,
+if rejected, retries with that username and password. A password is therefore
+required for ONIE booted with Secure Boot. RMS does not attempt `none`
+authentication for NVOS SSH. This matches the
+[NVIDIA ONIE 5.3.0017 manual](https://networking-docs.nvidia.com/onieswum/530017/introduction)
+and its [Secure Boot guidance](https://networking-docs.nvidia.com/onieswum/530017/how-tos).
+Port `0` or `22` selects SSH port 22; any other explicit port is rejected.
+The bundled test client accepts the ONIE endpoint as `onie_ip,onie_port` with
+optional `onie_username,onie_password` after `node_type` in its short switch
+CSV layout, or after `bmc_mac` in the node-list layout. The short layout
 requires an explicit `node_type` when these columns are present. RMS initializes
 the configured NVUE transport policy. If initialization fails, RMS logs a warning
 with the node ID and initialization error, then probes the current transport.
@@ -112,9 +122,17 @@ exit promptly and includes
 a bounded, redacted installer log tail on failure or timeout while waiting for
 the normal NVOS SSH endpoint to return. A fresh installation is normalized
 from the expired factory-default `admin/admin` login to the node's configured
-NVOS `admin` password. ONIE
-recovery rejects a non-`admin` NVOS username before staging the image; the
-ONIE endpoint uses its own credentials.
+NVOS `admin` password. ONIE recovery rejects a non-`admin` NVOS username before
+staging the image, and rejects the factory-default `admin` password as the
+replacement; the ONIE endpoint uses optional, separate credentials.
+During that normalization, RMS limits the factory-default password change to
+the time left in the ONIE recovery wait and verifies the new password with the
+same binary-presence check, so it does not depend on NVUE startup. It does not
+save the configuration, not even in the password-change session, and leaves the
+save to the bounded stage described below, after certificate bootstrap. If RMS submits the
+password change but NVOS does not confirm it, RMS keeps polling the configured
+credentials and does not repeat the factory-default login, because the first
+change may still be committing.
 After NVUE initialization, RMS retries temporary transport errors and HTTP
 401 responses while saving the recovered credentials within a bounded window.
 The `[workflows]` recovery and credential-save timeouts default to 15 and 5
@@ -174,21 +192,47 @@ caller-supplied node info. The `domain` field selects the mTLS cert set (not a D
 domain).
 
 Both the `RackManager` and `RackManagerV2` services define a
-`ConfigureScaleUpFabricManager` RPC. The `RackManager` version is synchronous.
+`ConfigureScaleUpFabricManager` RPC. The `RackManager` version (V1) is synchronous.
 The `RackManagerV2` version runs as an asynchronous job, which this page
 refers to as V2 where the context is clear.
 
 | RPC | Sync/Async | Behavior | Key inputs | Key outputs |
 | --- | --- | --- | --- | --- |
 | `ConfigureScaleUpFabricManager` (`RackManager`) | Sync | Full single-switch bring-up: enable cluster, enable external gRPC, verify readiness, then issue NMX Hello + `SetStaticConfig(topology)`. Idempotent short-circuit if already configured. With `insecure_switch`, unsets NMX-C manager encryption after the cluster app reports itself ready; if the cluster is enabled and the app stays unready for the retry budget, configure fails with `cluster app nmx-controller did not become ready for manager configuration` and does not run the restore. | `node`, `topology_type`, `domain?` | `topology_used`, `scale_up_fabric_state_enabled`, `grpc_enabled` |
-| `ConfigureScaleUpFabricManager` (`RackManagerV2`) | Async via `GetJobStatus` | Snapshot switch state; select one primary; clear the primary node-IP interface and, when `GET /cluster/node/secondary` exists, the secondary interface, then disable every submitted non-primary switch; reconcile primary-interface and optional secondary-interface node IP addresses when required; restore and verify the selected switch's provisioned NMX-C mTLS binding in secure mode, or with `insecure_switch` unset NMX-C mTLS after primary reconcile (same wait function as V1, later in the job: skip restore when encryption is already disabled; when the cluster is disabled skip the readiness wait and still issue restore (NVOS rejection is tolerated); a ready app is not blocked by `nmxc-conn` down; fail closed if the enabled app stays unready); reconcile topology and ordered extra static config; then require exactly one enabled primary. In secure mode, V2 rebinds NMX-C when its certificate ID, CA ID, or encryption differs from the NVUE API certificate ID, CA ID, or required `mtls` encryption; a matching binding retries Hello connect failures up to five attempts, six seconds apart, and reports the final failure without rebinding. On VR NVL72, RMS probes `GET /cluster/node/secondary` when the request includes secondary addresses or when clearing an enabled non-primary switch. A selected switch with no secondary addresses skips that GET. A 404 skips the secondary snapshot, clear, and verify; the nv-bridge SDN report still runs, because it checks primary-server peers over SSH and does not read `/cluster/node/secondary`; requesting secondary addresses on that image fails the job. A 5xx, authentication failure, or timeout on a probe the job will use fails the job. Failures after mutation restore snapshotted switch state. | `nodes`, `primary_switch_node_id?`, `config`, `domain?` | `job_id` |
+| `ConfigureScaleUpFabricManager` (`RackManagerV2`) | Async via `GetJobStatus` | Snapshot switch state; select one primary; clear the primary node-IP interface and, when `GET /cluster/node/secondary` exists, the secondary interface, then disable every submitted non-primary switch; reconcile primary-interface and optional secondary-interface node IP addresses when required; restore and verify the selected switch's provisioned NMX-C mTLS binding in secure mode, or with `insecure_switch` unset NMX-C mTLS after primary reconcile (same wait function as V1, later in the job: skip restore when encryption is already disabled; when the cluster is disabled skip the readiness wait and still issue restore (NVOS rejection is tolerated); a ready app is not blocked by `nmxc-conn` down; fail closed if the enabled app stays unready); reconcile topology and ordered extra static config; then require exactly one enabled primary. In secure mode, V2 rebinds NMX-C when its certificate ID, CA ID, or encryption differs from the NVUE API certificate ID, CA ID, or required `mtls` encryption; a matching binding retries Hello connect failures up to five attempts, six seconds apart, and reports the final failure without rebinding. On VR NVL72, RMS probes `GET /cluster/node/secondary` before reconciling node IPs on the selected switch or clearing an enabled non-primary switch. When no secondary addresses are supplied, RMS clears and verifies an empty secondary list on the selected switch if the interface is supported. A 404 skips the secondary snapshot, clear, and verify; the nv-bridge SDN report still runs, because it checks primary-server peers over SSH and does not read `/cluster/node/secondary`; requesting secondary addresses on that image fails the job. A 5xx, authentication failure, or timeout on a probe the job will use fails the job. Failures after mutation restore snapshotted switch state. | `nodes`, `primary_switch_node_id?`, `config`, `domain?` | `job_id` |
 | `BatchSetScaleUpFabricState` | Sync | Concurrently enable/disable the fabric cluster across switches. | `nodes`, `enabled` | `NodeBatchResponse` (`node_results`, `stats`) |
+| `BatchGetScaleUpFabricLinkConfig` | Sync | Read all supported fabric links on each switch without selecting links or changing configuration. | `nodes`, `domain?` | `NodeBatchResponse`, `switch_statuses` (list with `node_id` and `links`) |
 | `GetScaleUpFabricState` | Sync | Return cluster state for one switch. | `node` | `state_json` |
 | `BatchGetScaleUpFabricServiceStatus` | Sync | Per-node `nmx-controller` cluster-apps status for a switch set (per-node health in the map, not the top-level status). | `nodes` | `service_statuses` (map), `stats` |
 | `SetScaleUpFabricTelemetryInterfaceState` | Sync | Enable/disable the switch's gNMI telemetry service. | `node`, `enable` | `result_json` |
 | `BatchResetSwitchSdnFactoryDefault` | Async → `GetJobStatus` | Submit one **destructive** SDN factory-reset child job per switch under a parent job. Jobs are intentionally not persisted. | `nodes`, `domain?` | `NodeBatchResponse` (parent `job_id`) |
 | `GetScaleUpFabricStatus` | Sync | Read observed topology, static configuration, cluster state, and NMX Controller status across submitted switches without mutation. | `nodes`, `domain?` | `fabric_status` |
 | `InspectScaleUpFabrics` | Sync | Read enabled controllers, their compute and switch nodes, and reported component status without changing devices. | `nodes`, `domain?` | `fabrics`, `discovery_errors` |
+
+If configuration fails after enabling external-client gRPC, V1 attempts to disable
+external gRPC. For V2 requests without `layout`, rollback attempts to restore the
+primary's previous gRPC manager setting. If the initial setting cannot be read,
+V2 selects disabled as the rollback target.
+
+RMS skips the disable action only when the manager explicitly reports disabled.
+Otherwise, RMS sends the action and requires disabled-state readback before
+reporting success. Manager-state readback confirms the saved setting, not whether
+the external port is closed. A failed disable leaves V1's `grpc_enabled` response
+flag unchanged and adds a rollback error to the V2 job failure.
+
+### Administrative fabric link configuration
+
+`BatchGetScaleUpFabricLinkConfig` reads the effective administrative state of all
+supported access and fabric-management links from supplied switches, with an
+optional certificate domain. Callers do not select interfaces. GET does not report
+explicit applied or startup settings, confirm startup persistence, or confirm
+completion of an earlier save. Absent, unknown, or contradictory administrative
+states become `SCALE_UP_FABRIC_LINK_STATE_UNSPECIFIED`. Administrative state does
+not establish operational connectivity or fabric health.
+
+GET reads switches concurrently and returns per-switch results without creating a job. Only successful reads have entries in `switch_statuses`.
+
+### Declarative fabric layouts
 
 `RackManagerV2.ConfigureScaleUpFabricManager` accepts an optional `layout` of
 fabric sizes and preferred primaries. For layout requests, `nodes` contains every
@@ -230,6 +274,9 @@ recognized compute and power-shelf nodes are excluded. Excluded nodes need no
 endpoints and receive no reads or writes. At least 1 switch must remain. Use
 `GetScaleUpFabricStatus` for topology and static-setting readback.
 
+Static-setting readback accepts `KEY=value` and `KEY value` records, including
+tabs between the key and value. Values can contain `=`, as in `KEY a=b`.
+
 For requests without `layout`, `RackManagerV2.ConfigureScaleUpFabricManager` recognizes temporary
 `NodeDescriptor.attributes` entries named `fm_config:<key>`. RMS maps entries
 from the selected primary switch to the corresponding `fm_config` keys. The job
@@ -238,6 +285,17 @@ ignores these attributes on non-primary switches. If
 fails before switch mutation instead of choosing one value. This prefix is an
 unsupported compatibility bridge; callers should use
 `config.extra_static_configs` when available.
+
+V2 `config.ha_config` is an optional `HaConfig` that requests NMX-C high availability.
+`selection_strategy` tells RMS how to choose the quorum, and `size` is the NVOS
+cluster size, which is the number of `PRIMARY` switches. `size` must be 3 to 255.
+RMS assigns each switch's `PRIMARY` or `STANDBY` role; callers cannot set roles.
+The strategies are `DIAGONAL_PER_RACK` (one `PRIMARY` per rack in a diagonal
+pattern), `DEFAULT` (`PRIMARY` switches at tray index 0), and `SINGLE_RACK`
+(all `PRIMARY` switches in one rack). A request that sets `config.ha_config` with an
+unset or unknown strategy, or with a `size` outside 3 to 255, returns
+`INVALID_ARGUMENT`. A valid request returns `UNIMPLEMENTED` until HA
+reconciliation lands, before any switch write.
 
 For `RackManager.ConfigureScaleUpFabricManager` and V2 requests without `layout`,
 RMS restarts NMX-C after confirming a write to `fm_config`, including
@@ -261,10 +319,12 @@ the ports of supplied endpoints with addresses and reserves their aliases,
 including supplemental endpoints. Secondary addresses must be unique across nodes
 and must not overlap primary addresses.
 When the secondary collection exists, RMS snapshots, reconciles, verifies, and
-rolls back the secondary addresses with the primary addresses. Omitting the
-entry leaves the selected switch's secondary addresses unchanged and does not
-probe `/cluster/node/secondary` on that switch. Whether
-`GET /cluster/node/secondary` exists decides the non-primary read and clear.
+rolls back the secondary addresses with the primary addresses. When no secondary
+addresses are supplied, RMS clears the selected switch's secondary list and verifies
+that the list is empty. RMS probes `GET /cluster/node/secondary` even when no
+secondary addresses are supplied. Probe errors fail the job before mutation; a 404
+skips secondary address operations unless the request supplies secondary addresses,
+in which case the job fails. The same probe decides the non-primary read and clear.
 When it exists, RMS reads both applied address sets for each enabled
 non-primary switch into request-local rollback state, then clears both before
 disabling that switch. When that GET returns 404, RMS reads and clears only
@@ -308,10 +368,43 @@ For each enabled controller, RMS connects using the request's `domain` and reads
 
 RMS matches devices to node IDs by chassis serial number and tray index. Each
 fabric's `switch_node_ids` and `compute_node_ids` are sorted and contain no
-duplicates. A device that cannot be matched to exactly one inventory node produces
-an error; known members are kept. Supply compute inventory to identify GPUs that
-appear in the topology. If controllers report shared nodes, RMS keeps both fabric
-entries and reports the overlap as an error.
+duplicates. A failed or ambiguous match to supplied inventory produces an error;
+known members are kept. Without compute entries, GPU matching to caller node IDs
+is not requested and does not produce a matching error. Supplied compute entries
+whose BMC discovery fails still produce errors. If controllers report shared
+nodes, RMS keeps both fabric entries and reports the overlap as an error.
+
+Each fabric's `nodes` groups observations under caller node IDs:
+
+```text
+fabrics[]
+  nodes[]
+    node_id, status, status_reason
+    devices[]
+      device_id, kind, status, status_reason
+      ports[]
+```
+
+A node's status combines its reported node health, device health, and included
+port indicators. Device status describes only that device's reported health.
+For example, normal device health does not hide an abnormal port or node-list
+indicator. Status explanations describe reported conditions or missing evidence;
+the text is not a stable code.
+
+Every unmatched device appears in `unassociated_devices`, including GPUs when
+compute entries were omitted. Multiple GPUs or switch ASICs can belong to one
+node. Each source device appears under a node or in `unassociated_devices`,
+not both. A fabric's `status_reason` also retains controller and node-list
+conditions that have no corresponding device observation.
+
+Ports include reported type, administrative state, physical state, logical state,
+peer identifiers, status, and `included_in_link_status`. State strings use NMX-C
+enum labels or decimal numbers for unrecognized values. Unavailable device IDs
+are empty; unavailable port numbers are unset. Explicitly reported zeros are
+retained. Peer identifiers are preserved independently, and a missing peer does
+not prove disconnection. Port numbers belong to individual devices, not NVUE
+interface names. Excluded ports remain visible with unknown port status and do
+not contribute to node or link status.
 
 The response's top-level `status` describes whether collection succeeded, not
 whether the fabric is healthy. A complete read of an abnormal fabric returns

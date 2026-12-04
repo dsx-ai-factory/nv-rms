@@ -8,8 +8,7 @@
 use std::collections::BTreeSet;
 
 use super::{FabricLayoutProfile, MAX_OPTIONS};
-use crate::libnmxc::managed_config::{validate_static_config_name, validate_static_config_value};
-use crate::libnmxc::{NMX_C_FM_CONFIG_FILE, NMX_C_TOPOLOGY_KEY};
+use crate::libnmxc::managed_config::{validate_static_config_key, validate_static_config_value};
 
 use serde::{Deserialize, Serialize};
 
@@ -193,22 +192,6 @@ impl FabricLayoutProfile {
 
         Ok(())
     }
-}
-
-/// Validates target names and reserves topology for the dedicated request field.
-pub(crate) fn validate_static_config_key(file: &str, key: &str) -> Result<(), String> {
-    validate_static_config_name(file, key)?;
-
-    if file.eq_ignore_ascii_case(NMX_C_FM_CONFIG_FILE)
-        && key.eq_ignore_ascii_case(NMX_C_TOPOLOGY_KEY)
-    {
-        return Err(
-            "key: managed static configuration topology must use the dedicated topology field"
-                .into(),
-        );
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]

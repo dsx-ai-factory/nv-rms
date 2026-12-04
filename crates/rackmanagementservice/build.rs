@@ -18,7 +18,7 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use vergen_gitcl::{BuildBuilder, Emitter, GitclBuilder, RustcBuilder};
 
-    println!("cargo:rerun-if-changed=src/api/grpc/proto/switch_client.proto");
+    println!("cargo:rerun-if-changed=src/api/grpc/proto/nmx_c.proto");
     println!("cargo:rerun-if-changed=src/api/grpc/proto/gnmi.proto");
     generate_hardware_profile_catalog()?;
 
@@ -37,14 +37,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     tonic_prost_build::configure()
         .build_server(true)
         .build_client(true)
+        .generate_default_stubs(true)
         .protoc_arg("--experimental_allow_proto3_optional")
         .compile_protos(
-            &[
-                "src/api/grpc/proto/switch_client.proto",
-                "src/api/grpc/proto/gnmi.proto",
-            ],
+            &["src/api/grpc/proto/nmx_c.proto"],
             &["src/api/grpc/proto/"],
         )?;
+
+    tonic_prost_build::configure()
+        .build_server(true)
+        .build_client(true)
+        .protoc_arg("--experimental_allow_proto3_optional")
+        .compile_protos(&["src/api/grpc/proto/gnmi.proto"], &["src/api/grpc/proto/"])?;
+
     Ok(())
 }
 

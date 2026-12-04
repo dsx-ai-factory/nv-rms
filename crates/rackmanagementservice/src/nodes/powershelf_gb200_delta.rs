@@ -22,11 +22,12 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
+use crate::domain::log_collection::LogCollectionAttempt;
 use crate::domain::node::{
     ExpectedInventoryPolicy, FirmwareActivationMode, FirmwareActivationRequest,
     FirmwareActivationSummary, FirmwareInfo, FirmwareTarget, FirmwareTaskStatus,
-    FirmwareUpdateOptions, FirmwareUpdateOutcome, Node, NodeType, PowerOp, PowerState,
-    PowerTargetType,
+    FirmwareUpdateOptions, FirmwareUpdateOutcome, LogCollector, Node, NodeType, PowerOp,
+    PowerState, PowerTargetType,
 };
 use crate::domain::rack::{EndpointConfig, NodeConfig};
 use crate::nodes::nvfwupd_adapter;
@@ -240,6 +241,12 @@ impl Node for PowershelfGb200Delta {
         self.expected_inventory.as_ref()
     }
 
+    async fn collect_logs(&self, collector: &dyn LogCollector) -> LogCollectionAttempt {
+        collector
+            .collect(self.node_type(), Some(&self.bmc_endpoint))
+            .await
+    }
+
     /// Aggregates the shelf's PSU power states.
     ///
     /// Returns `Off` if any PSU reports off, `On` only if every PSU reports
@@ -325,6 +332,34 @@ impl Node for PowershelfGb200Delta {
             .into_iter()
             .map(nvfwupd_adapter::to_firmware_info)
             .collect())
+    }
+
+    async fn compare_firmware_packages(
+        &self,
+        firmware_files: &[String],
+    ) -> Result<crate::domain::node::FirmwareVersionCheckSummary> {
+        let _op_guard = self.op_lock.lock().await;
+        let summary = nvfwupd::workflow_api::WorkflowContext::new()
+            .verify_firmware_versions(
+                self.nvfwupd_target_config(),
+                nvfwupd::workflow::FirmwareVersionCheckRequest {
+                    firmware_files: firmware_files.to_vec(),
+                },
+            )
+            .await
+            .map_err(nvfwupd_adapter::map_error)?;
+        Ok(nvfwupd_adapter::map_version_check_summary(summary))
+    }
+
+    async fn compare_firmware_metadata(
+        &self,
+        metadata: &[crate::domain::node::FirmwareVersionMetadata],
+    ) -> Result<Vec<crate::domain::node::FirmwareMetadataComparison>> {
+        let _op_guard = self.op_lock.lock().await;
+        nvfwupd::workflow_api::WorkflowContext::new()
+            .compare_firmware_metadata(self.nvfwupd_target_config(), metadata)
+            .await
+            .map_err(nvfwupd_adapter::map_error)
     }
 
     /// Updates shelf firmware through NVFWUPD.
@@ -1414,6 +1449,7 @@ mod tests {
         }
     }
 
+    /// Reject tray-reset operations instead of mapping them to PSU power actions.
     #[tokio::test]
     async fn set_power_state_rejects_unsupported_operations() {
         let ps = PowershelfGb200Delta::from_config(
@@ -1424,6 +1460,7 @@ mod tests {
 
         for op in [
             PowerOp::PowerCycle,
+            PowerOp::AuxPowerCycle,
             PowerOp::GracefulRestart,
             PowerOp::ForceRestart,
             PowerOp::Nmi,

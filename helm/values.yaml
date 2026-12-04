@@ -44,8 +44,9 @@
 #       enabled: false
 #   See helm/README.md "Insecure Mode" for when and how to use this override.
 #
-# Chart version (Chart.yaml `version`) tracks packaging changes only.
-# Application images are selected independently via global.image.tag at install/upgrade.
+# A published chart's appVersion is the multi-arch manifest tag of the RMS build
+# that published it, used unless global.image.tag or apiServer.image.tag
+# overrides it.
 #
 # Prerequisites (external DB mode):
 #   - PostgreSQL cluster reachable at database.host
@@ -174,6 +175,22 @@ apiServer:
   # Retention period for completed and failed job records, in seconds
   # (config.toml [workflows] terminal_job_ttl_seconds).
   terminalJobTtlSeconds: 86400
+  # Log collection with nvdebug when a firmware or switch image job fails
+  # (config.toml [log_collection]). Off by default. enabled needs
+  # nvdebugPath, or the chart refuses to render.
+  logCollection:
+    enabled: false
+    # Absolute path of the nvdebug executable inside the container. The RMS
+    # image does not ship nvdebug.
+    nvdebugPath: ""
+    # Directory that holds one directory per log bundle.
+    outputRoot: /var/lib/rms/log-bundles
+    # Existing PersistentVolumeClaim mounted at outputRoot, only while
+    # enabled is true. Empty keeps the bundles in the container, where a
+    # restart loses them.
+    persistentVolumeClaim: ""
+    # Seconds one nvdebug run may take before RMS stops it.
+    timeoutSeconds: 600
   # Opaque deployment-defined profile identifiers mapped to NVFWUPD AP names
   # and, optionally, expected physical Flint device counts.
   # Nodes select one with NodeDescriptor.attributes["inventory_profile"].
@@ -243,6 +260,11 @@ apiServer:
   onieRecoveryTimeoutSeconds: 900
   # Wait for NVUE to save recovered credentials after boot.
   recoveredCredentialSaveTimeoutSeconds: 300
+  # Longest (seconds) RMS waits for NVOS to confirm a replacement admin
+  # password during factory-default recovery over the mandatory SSH prompt.
+  # Older NVOS builds can stay silent for minutes before committing it. RMS
+  # returns as soon as NVOS confirms, so this is an upper bound.
+  passwordRecoveryTimeoutSeconds: 600
   # Delay (seconds) between polls of an in-flight firmware task. Must be <=
   # firmwareTaskTimeoutSeconds. Each poll emits one log line, so lower values
   # make a running firmware update noisier.
@@ -435,8 +457,19 @@ postgres:
     pullPolicy: IfNotPresent
   auth:
     username: rms
+    # Required when postgres.enabled is true and existingSecret is unset: the
+    # database rejects unauthenticated clients, and rendering fails rather than
+    # install a reachable database nobody has a credential for. Prefer
+    # existingSecret so the password never sits in a values file.
     password: ""
     existingSecret: ""
+  # Data directory volume. The claim outlives `helm uninstall`; see the
+  # standalone reinstall note in README.md.
+  persistence:
+    enabled: true
+    size: 10Gi
+    # Empty uses the cluster default StorageClass.
+    storageClass: ""
 
 # Optional helpers for external DB on a Zalando PostgreSQL cluster.
 # Disable externalSecret when database.credentialsSecret is pre-created manually.

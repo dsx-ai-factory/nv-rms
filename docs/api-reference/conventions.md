@@ -19,12 +19,13 @@ mode of each RPC in its **Target** column.
 
 | Target | How you identify nodes | Stored by RMS |
 | --- | --- | --- |
-| Registered inventory | `rack_id` and `node_id` of a node added with [`CreateNodes`](generated/inventory.md#createnodes) | Yes |
+| Registered inventory | `rack_id` and `node_id` of a node in the RMS registry | Yes |
 | Caller-supplied nodes | A `NodeSet` or `NodeInfo` in the request that carries endpoints and credentials | No |
 | Not node-specific | No node. The RPC acts on the service, the firmware catalog, or a job | Not applicable |
 
-Batch RPCs usually take caller-supplied nodes, so a client that owns the list of nodes can operate
-on them without registering them first. For the reasoning behind this model, refer to
+The public API does not provide node-registration RPCs. Batch RPCs usually take caller-supplied
+nodes, so a client that owns the list of nodes can operate on them directly.
+For the reasoning behind this model, refer to
 [Overview](../overview.md#stateless-with-respect-to-inventory).
 
 ## Node identity

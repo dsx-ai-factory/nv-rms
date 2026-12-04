@@ -1,0 +1,30 @@
+{
+  "ProductName": "LPX30",
+  "Milestones": [{
+    "Name": "test",
+    "BoardSKUs": [{
+      "Type": "Compute Tray",
+      "Components": {
+        "Firmware": [
+          {
+            "Component": "HMC",
+            "Version": "1.0",
+            "Locations": [
+              { "Location": "https://example.invalid/signing.crt", "LocationType": "HTTPS", "Type": "" },
+              { "Location": "https://example.invalid/tray-HMC_prod.fwpkg", "LocationType": "HTTPS", "Type": "" },
+              { "Location": "https://example.invalid/signing.pem", "LocationType": "HTTPS", "Type": "" }
+            ]
+          },
+          {
+            "Component": "BMC",
+            "Version": "2.0",
+            "Locations": [
+              { "Location": "https://example.invalid/tray-BMC_prod.fwpkg", "LocationType": "HTTPS", "Type": "" },
+              { "Location": "https://example.invalid/bmc.bin", "LocationType": "HTTPS", "Type": "" }
+            ]
+          }
+        ]
+      }
+    }]
+  }]
+}

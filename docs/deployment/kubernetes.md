@@ -25,23 +25,21 @@ install needs TLS material.
 
 ## Versioning
 
-The chart uses two independent version axes:
+The chart version is the RMS release version without the `v`, set in
+`helm/Chart.yaml`. Helm installs prerelease chart versions only when you ask
+for them.
 
-| Axis | Source | Example | Meaning |
-| --- | --- | --- | --- |
-| Chart version | `Chart.yaml` `version` | `1.0.0` | Plain semver for template/values changes |
-| App image tag | `global.image.tag` at install | `v0.11.0-rc1-0-g9c01a464` | The RMS container build to run |
-
-Set `global.image.tag` (or per-component `apiServer.image.tag`) at
-install/upgrade to pick the application build. See
+The API server image defaults to the chart's `appVersion`. Setting
+`global.image.tag` (or per-component `apiServer.image.tag`) at install/upgrade
+overrides it. See
 [`helm/README.md`](https://github.com/dsx-ai-factory/nv-rms/blob/main/helm/README.md) for
-the full chart-version policy and automation.
+the full chart-version policy.
 
 ## Install from NGC
 
-Replace `<NGC_TOKEN>` with your [NGC API key](https://ngc.nvidia.com/setup/api-key),
-`<CHART_VERSION>` with the chart semver (e.g. `1.0.0`), and `<APP_TAG>` with
-the RMS image tag (e.g. `v0.11.0-rc1-0-g9c01a464`):
+Replace `<NGC_TOKEN>` with your [NGC API key](https://ngc.nvidia.com/setup/api-key)
+and `<CHART_VERSION>` with the chart version (e.g. `X.Y.Z`). A chart from NGC
+deploys the RMS image it was published with, so it needs no image tag:
 
 ```bash
 helm pull https://helm.ngc.nvidia.com/0837451325059433/rms-dev/charts/rack-manager-<CHART_VERSION>.tgz \
@@ -49,7 +47,6 @@ helm pull https://helm.ngc.nvidia.com/0837451325059433/rms-dev/charts/rack-manag
   --password='<NGC_TOKEN>'
 
 helm install rack ./rack-manager-<CHART_VERSION>.tgz \
-  --set global.image.tag=<APP_TAG> \
   -n rack-manager --create-namespace
 ```
 
@@ -63,7 +60,8 @@ kubectl get pods -n rack-manager -l app.kubernetes.io/name=rack-manager
 ## Install from a local checkout
 
 You can also install directly from the repo's `helm/` directory, layering site
-overrides with `-f` (later files win):
+overrides with `-f` (later files win). A local checkout has no `appVersion`, so
+set `<APP_TAG>` to an RMS image tag:
 
 ```bash
 helm upgrade --install rack ./helm \
@@ -127,19 +125,39 @@ starts normally, but every node in a `StartSystemValidation` request fails to
 launch its scan.
 
 The launcher API has no authentication, so it listens on `127.0.0.1` only and
-is not reachable through the pod IP. It keeps the 12 most recent run
-directories and deletes older ones when a new scan starts. It never deletes a
-run that is still in progress, or a run directory modified within the last
-hour, so that RMS can read the run's result.
+is not reachable through the pod IP. It accepts only the fields RMS sends,
+which are the DUT addresses and credentials and the qualification level, which
+defaults to `NICo` when unset. It
+rejects every other NVSSVT option, such as `--allow-security-failures`,
+`--auto-remediate`, `--clear-bmc-logs`, config paths, and config overrides,
+with `422`.
+
+The launcher keeps the DUT's credentials off the NVSSVT command line, which the
+kernel exposes to every process in the container's PID namespace. For each scan
+it writes a `dut_config.yaml` with mode `0600` in a `.credentials` subdirectory
+of that scan's run directory, built from the NVSSVT bundle's own
+`dut_config.yaml`. The launcher removes that subdirectory as soon as the NVSSVT
+process exits, whether or not anything polls the scan. The cleanup that prunes
+old runs, which runs on every request the launcher handles, also removes it, so
+a file left by an earlier launcher process is removed at the next request after a
+restart. The qualification level must be a short token of letters, digits,
+`.`, `_`, and `-` that starts with a letter or digit, so that it can never be
+read as an NVSSVT option; the launcher rejects anything else with `422`.
+The launcher also rejects credentials that it cannot write verbatim, such as
+values with control characters.
+
+The launcher keeps the 12 most recent run directories and deletes older ones
+when a new scan starts. It never deletes a run that is still in progress, or a
+run directory modified within the last hour, so that RMS can read the run's
+result.
 
 The NVSSVT image is not part of the RMS image. Build it from the NVSSVT
 release bundles and push it to a registry that the cluster can pull from.
 
 ### Build the NVSSVT sidecar image
 
-1. Download the NVSSVT release bundle for each architecture that the cluster
-   runs from the release PID URLs for your NVSSVT version. Keep the original
-   file names:
+1. Download the NVSSVT release bundle for your NVSSVT version for each
+   architecture that the cluster runs. Keep the original file names:
 
    | Node architecture | Bundle file name |
    | --- | --- |
@@ -235,7 +253,14 @@ The repo ships override examples under `helm/examples/overrides/`
 
 ## Upgrade
 
-To roll the application image only (same chart):
+Each chart deploys the RMS image it was published with, so upgrade to another
+build's chart to change the image. A release that sets `global.image.tag` or
+`apiServer.image.tag` keeps that image instead, because Helm reuses earlier
+values when you upgrade without values or with `--reuse-values`. To clear both,
+pass your install values again (for example `-f my-values.yaml`) together with
+`--set global.image.tag= --set apiServer.image.tag=`. An upgrade that passes any
+values uses only those, so leaving out your install values resets them. To run a
+different image with the same chart anyway:
 
 ```bash
 helm upgrade rack ./rack-manager-<CHART_VERSION>.tgz -n rack-manager \
@@ -250,6 +275,11 @@ roll automatically:
 ```bash
 kubectl rollout restart deployment/rms-api-server -n rack-manager
 ```
+
+If the new API server pod crash-loops with `migration 1 was previously applied
+but has been modified` after you upgrade a database created by RMS v0.9.0-rc1
+through v0.10.0-rc2, refer to
+[How to recover from a migration checksum failure on upgrade](postgres-migration-checksum-workaround.md).
 
 ## Access the API in-cluster
 
@@ -279,8 +309,11 @@ release database. Set it to `false` to keep the database.
 >
 > ```bash
 > kubectl exec -n <namespace> <postgres-pod> -- \
->   psql -U <admin-user> -c "CREATE DATABASE <db_name>;"
+>   env PGPASSWORD=<password> psql -U <admin-user> -c "CREATE DATABASE <db_name>;"
 > ```
+>
+> The standalone database authenticates local socket connections as well as
+> network ones, so `PGPASSWORD` is required.
 
 ## Package the chart
 

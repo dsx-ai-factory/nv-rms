@@ -22,7 +22,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 use crate::domain::node::ProductFamily;
 use crate::racks::{
     ManagedRack,
-    nvl_gb::{NvlGb200Rack, NvlGb300Rack, NvlVrnvl72Rack},
+    nvl_gb::{NvlGb200Rack, NvlGb300Rack, NvlLp30Rack, NvlVrnvl72Rack},
 };
 use crate::utilities::error::{Result, RmsError};
 
@@ -160,6 +160,7 @@ enum RackKind {
     Gb200,
     Gb300,
     Vrnvl72,
+    Lp30,
 }
 
 impl RackKind {
@@ -171,6 +172,8 @@ impl RackKind {
             Ok(Self::Gb300)
         } else if rack_type == ProductFamily::Vrnvl72.rack_type() {
             Ok(Self::Vrnvl72)
+        } else if rack_type == ProductFamily::Lp30.rack_type() {
+            Ok(Self::Lp30)
         } else {
             Err(RmsError::invalid_argument(format!(
                 "unsupported rack type '{rack_type}'"
@@ -184,6 +187,7 @@ impl RackKind {
             Self::Gb200 => Arc::new(NvlGb200Rack::new(rack_id.to_owned())),
             Self::Gb300 => Arc::new(NvlGb300Rack::new(rack_id.to_owned())),
             Self::Vrnvl72 => Arc::new(NvlVrnvl72Rack::new(rack_id.to_owned())),
+            Self::Lp30 => Arc::new(NvlLp30Rack::new(rack_id.to_owned())),
         }
     }
 }
@@ -236,6 +240,17 @@ mod tests {
         let rack = rm.find_rack("rack-01").unwrap();
         assert_eq!(rack.rack_type(), "NVL_VRNVL72");
         assert_eq!(rack.get_info()["model"], "VR NVL72");
+    }
+
+    #[test]
+    fn create_and_find_lp30_rack() {
+        let rm = RackManager::new();
+        rm.create_rack("rack-01", ProductFamily::Lp30.rack_type())
+            .unwrap();
+
+        let rack = rm.find_rack("rack-01").unwrap();
+        assert_eq!(rack.rack_type(), "NVL_LP30");
+        assert_eq!(rack.get_info()["model"], "LP30");
     }
 
     #[test]

@@ -64,7 +64,12 @@ RMS ships a multi-stage [`Dockerfile`](https://github.com/dsx-ai-factory/nv-rms/
   Rust toolchain, `protoc`, and CI tools.
 - **`source`**: adds workspace source to the toolchain; used for CI lint and
   coverage jobs.
-- **`production-build`**: compiles the workspace release binaries.
+- **`planner`**: generates the `cargo-chef` dependency recipe and resolves the
+  production workspace members from Cargo metadata.
+- **`dependencies`**: caches production and test dependency compilation before
+  application source and commit metadata enter the build.
+- **`production-build`**: copies application source onto the dependency stage
+  and compiles the workspace release binaries with the production exclusions.
 - **`builder`**: adds pre-compiled workspace test binaries to `production-build`;
   used for native CI tests.
 - **`benchmark-builder`**: adds the Criterion scale benchmark executable to
@@ -92,7 +97,18 @@ The `.git` directory is excluded from the Docker build context, so `vergen`
 cannot read it at compile time. The `Justfile` passes `VERGEN_GIT_SHA` and
 `VERGEN_GIT_DESCRIBE` as build args to compensate.
 
+Source-only changes can reuse the dependency layers. Changes to workspace
+manifests, the lockfile, Cargo configuration, or the toolchain rebuild the
+affected layers. Production and test dependency preparation use their respective
+workspace member and feature selections; the release image copies binaries
+from `production-build`.
+
+Release-only image builds also compile workspace test dependencies when the
+dependency layer needs to be rebuilt.
+
 ### Build with raw docker
+
+BuildKit must be enabled because the Dockerfile uses heredocs.
 
 The raw commands work too, but without the `--build-arg VERGEN_*` values the
 binary's git version fields show `VERGEN_IDEMPOTENT_OUTPUT`:

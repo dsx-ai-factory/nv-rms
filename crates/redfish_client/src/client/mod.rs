@@ -198,6 +198,49 @@ impl RedfishClient {
         )
     }
 
+    /// Cycle auxiliary power through the NVIDIA OEM chassis action on this BMC.
+    ///
+    /// A configured action path is authoritative. Otherwise discover a unique
+    /// `#NvidiaChassis.AuxPowerReset` target. Never substitute a system/manager
+    /// reset, and never retry the POST: loss of connectivity may mean it ran.
+    /// Success means acceptance, not completion or BMC readiness.
+    pub async fn aux_power_cycle(&self, action_path: Option<&str>) -> Result<()> {
+        let target = if let Some(path) = action_path {
+            validate_configured_power_path(path)?;
+            path.to_owned()
+        } else {
+            let chassis: ResourceCollection = self.get_resource("/redfish/v1/Chassis").await?;
+            let mut target = None;
+            for member in chassis.members {
+                let resource = self.get_json(&member.odata_id).await?;
+                if let Some(path) = resource
+                    .pointer("/Actions/Oem/#NvidiaChassis.AuxPowerReset/target")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    bmc_relative_uri(path)?;
+                    if target.as_deref().is_some_and(|existing| existing != path) {
+                        return Err(RedfishError::FailedPrecondition(
+                            "BMC advertises multiple auxiliary power reset targets; refusing an ambiguous tray reset".to_owned(),
+                        ));
+                    }
+                    target = Some(path.to_owned());
+                }
+            }
+            target.ok_or_else(|| {
+                RedfishError::FailedPrecondition(
+                    "BMC does not advertise a NvidiaChassis.AuxPowerReset action".to_owned(),
+                )
+            })?
+        };
+
+        let result = self
+            .post_action(&target, &serde_json::json!({"ResetType": "AuxPowerCycle"}))
+            .await;
+        // Even a lost response may have restarted the BMC.
+        self.invalidate_cache().await;
+        result
+    }
+
     /// Read a ComputerSystem power state through nv-redfish resource navigation.
     pub async fn computer_system_power_state(
         &self,
@@ -205,6 +248,12 @@ impl RedfishClient {
     ) -> Result<Option<RedfishPowerState>> {
         self.computer_system_power_state_with_path(system_id, None)
             .await
+    }
+
+    /// Resolve the resource URI of a ComputerSystem by ID through Redfish discovery.
+    pub async fn discover_computer_system_uri(&self, system_id: &str) -> Result<String> {
+        let system = self.computer_system_schema(system_id).await?;
+        Ok(system.odata_id().to_string())
     }
 
     /// Read host power state from an override, or retain ID-based discovery.
@@ -288,6 +337,12 @@ impl RedfishClient {
     pub async fn reset_manager(&self, manager_id: &str, reset_type: ResetType) -> Result<()> {
         self.reset_manager_with_path(manager_id, None, reset_type)
             .await
+    }
+
+    /// Resolve the resource URI of a Manager by ID through Redfish discovery.
+    pub async fn discover_manager_uri(&self, manager_id: &str) -> Result<String> {
+        let manager = self.manager_schema(manager_id).await?;
+        Ok(manager.odata_id().to_string())
     }
 
     /// Reset a manager at a configured action path, or discover its action by ID.

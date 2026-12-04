@@ -44,7 +44,148 @@ fn ssh_endpoint_stores_credentials() {
 
     assert_eq!(endpoint.host, "10.0.0.1");
     assert_eq!(endpoint.username, "admin");
-    assert_eq!(endpoint.password.expose_secret(), "secret");
+
+    let super::client::SshAuthentication::Password(password) = endpoint.authentication else {
+        panic!("normal SSH endpoints must use password authentication");
+    };
+
+    assert_eq!(password.expose_secret(), "secret");
+}
+
+#[derive(Clone)]
+struct SshAuthServer {
+    accept_none: bool,
+    attempts: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl russh::server::Handler for SshAuthServer {
+    type Error = russh::Error;
+
+    async fn auth_none(
+        &mut self,
+        user: &str,
+    ) -> std::result::Result<russh::server::Auth, Self::Error> {
+        self.attempts.lock().unwrap().push(format!("none:{user}"));
+
+        Ok(if self.accept_none {
+            russh::server::Auth::Accept
+        } else {
+            russh::server::Auth::reject()
+        })
+    }
+
+    async fn auth_password(
+        &mut self,
+        user: &str,
+        password: &str,
+    ) -> std::result::Result<russh::server::Auth, Self::Error> {
+        self.attempts
+            .lock()
+            .unwrap()
+            .push(format!("password:{user}"));
+
+        Ok(if password == "onie-secret" {
+            russh::server::Auth::Accept
+        } else {
+            russh::server::Auth::reject()
+        })
+    }
+}
+
+#[tokio::test]
+async fn try_passwordless_uses_none_then_optional_password_without_changing_password_auth() {
+    for (accept_none, prefer_none, username, password, expected_attempts, succeeds) in [
+        (true, true, "root", None, vec!["none:root"], true),
+        (
+            true,
+            true,
+            "onie",
+            Some("onie-secret"),
+            vec!["none:onie"],
+            true,
+        ),
+        (
+            false,
+            true,
+            "onie",
+            Some("onie-secret"),
+            vec!["none:onie", "password:onie"],
+            true,
+        ),
+        (false, true, "root", None, vec!["none:root"], false),
+        (
+            false,
+            true,
+            "onie",
+            Some("wrong-password"),
+            vec!["none:onie", "password:onie"],
+            false,
+        ),
+        (
+            true,
+            false,
+            "admin",
+            Some("onie-secret"),
+            vec!["password:admin"],
+            true,
+        ),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let attempts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let server = SshAuthServer {
+            accept_none,
+            attempts: std::sync::Arc::clone(&attempts),
+        };
+
+        let config = russh::server::Config {
+            auth_rejection_time: Duration::from_millis(1),
+            keys: vec![russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[7; 32]).into()],
+            ..Default::default()
+        };
+
+        let task = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+
+            let session = russh::server::run_stream(std::sync::Arc::new(config), socket, server)
+                .await
+                .unwrap();
+
+            session.await.ok();
+        });
+
+        let result = if prefer_none {
+            SshClient::try_passwordless(
+                "127.0.0.1",
+                address.port(),
+                username,
+                password,
+                Duration::from_secs(5),
+            )
+            .await
+        } else {
+            SshClient::connect(
+                SshEndpoint::new("127.0.0.1", username, password.unwrap())
+                    .with_port_for_test(address.port()),
+                Duration::from_secs(5),
+            )
+            .await
+        };
+
+        match result {
+            Ok(client) if succeeds => client.close().await.unwrap(),
+            Err(error) if !succeeds => assert_eq!(error.code, ErrorCode::Unauthenticated),
+            Ok(client) => {
+                client.close().await.unwrap();
+                panic!("SSH unexpectedly accepted authentication");
+            }
+            Err(error) => panic!("SSH unexpectedly rejected authentication: {error}"),
+        }
+
+        assert_eq!(*attempts.lock().unwrap(), expected_attempts);
+        task.abort();
+    }
 }
 
 #[tokio::test]
@@ -671,4 +812,699 @@ async fn switch_factory_reset_dispatch_uses_reboot_execution_only_for_the_reset_
 
         assert_eq!(result.is_ok(), rebooting, "{result:?}");
     }
+}
+
+#[test]
+fn session_config_defaults_the_inactivity_limit_to_the_connect_timeout() {
+    let config = super::client::session_config(Duration::from_secs(30), None);
+
+    assert_eq!(config.inactivity_timeout, Some(Duration::from_secs(30)));
+}
+
+#[test]
+fn session_config_keeps_an_explicit_inactivity_limit_independent_of_the_connect_timeout() {
+    let config =
+        super::client::session_config(Duration::from_millis(300), Some(Duration::from_secs(30)));
+
+    assert_eq!(config.inactivity_timeout, Some(Duration::from_secs(30)));
+}
+
+#[test]
+fn recovery_inactivity_timeout_covers_the_apply_and_connect_windows() {
+    let timeout = super::password::recovery_inactivity_timeout(
+        Duration::from_secs(5),
+        Duration::from_secs(60),
+    );
+
+    assert_eq!(timeout, Duration::from_secs(65));
+}
+
+#[test]
+fn recovery_inactivity_timeout_saturates_instead_of_overflowing() {
+    let timeout =
+        super::password::recovery_inactivity_timeout(Duration::from_secs(5), Duration::MAX);
+
+    assert_eq!(timeout, Duration::MAX);
+}
+
+/// Connect and authentication budget for the quiet-session tests.
+///
+/// It must cover a full SSH handshake on a loaded CI runner, so it cannot be
+/// tiny. The tests prove limits by staying silent for longer than this.
+const QUIET_TEST_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long the quiet-session tests stay silent: comfortably past
+/// [`QUIET_TEST_CONNECT_TIMEOUT`].
+const QUIET_TEST_SILENCE: Duration = Duration::from_secs(4);
+
+/// Fake sshd that accepts any password and then never sends another byte.
+struct SilentServer;
+
+impl russh::server::Handler for SilentServer {
+    type Error = russh::Error;
+
+    async fn auth_password(
+        &mut self,
+        _user: &str,
+        _password: &str,
+    ) -> std::result::Result<russh::server::Auth, Self::Error> {
+        Ok(russh::server::Auth::Accept)
+    }
+}
+
+/// Connect to a [`SilentServer`] with the given limits and report whether the
+/// transport still considers the session open after `quiet_for`.
+async fn session_open_after_silence(
+    connect_for_test: impl AsyncFnOnce(SshEndpoint) -> SshClient,
+    quiet_for: Duration,
+) -> bool {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let config = russh::server::Config {
+        keys: vec![russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[7; 32]).into()],
+        ..Default::default()
+    };
+
+    let task = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+
+        let session = russh::server::run_stream(std::sync::Arc::new(config), socket, SilentServer)
+            .await
+            .unwrap();
+
+        session.await.ok();
+    });
+
+    let endpoint = SshEndpoint::new("127.0.0.1", "admin", "admin").with_port_for_test(port);
+    let client = connect_for_test(endpoint).await;
+
+    tokio::time::sleep(quiet_for).await;
+
+    let open = !client.handle.as_ref().unwrap().is_closed();
+
+    task.abort();
+
+    open
+}
+
+#[tokio::test]
+async fn connect_ties_the_inactivity_limit_to_the_connect_timeout() {
+    let open = session_open_after_silence(
+        async |endpoint| {
+            SshClient::connect(endpoint, QUIET_TEST_CONNECT_TIMEOUT)
+                .await
+                .unwrap()
+        },
+        QUIET_TEST_SILENCE,
+    )
+    .await;
+
+    assert!(!open, "a quiet session must hit the connect timeout");
+}
+
+#[tokio::test]
+async fn connect_with_inactivity_timeout_keeps_a_quiet_session_open_longer() {
+    let open = session_open_after_silence(
+        async |endpoint| {
+            SshClient::connect_with_inactivity_timeout(
+                endpoint,
+                QUIET_TEST_CONNECT_TIMEOUT,
+                Some(Duration::from_secs(30)),
+            )
+            .await
+            .unwrap()
+        },
+        QUIET_TEST_SILENCE,
+    )
+    .await;
+
+    assert!(
+        open,
+        "the inactivity limit must be independent of the connect timeout"
+    );
+}
+
+#[tokio::test]
+async fn password_recovery_connection_outlives_the_apply_window_start() {
+    let open = session_open_after_silence(
+        async |endpoint| {
+            SshClient::connect_for_password_recovery(
+                endpoint,
+                QUIET_TEST_CONNECT_TIMEOUT,
+                Duration::from_secs(30),
+            )
+            .await
+            .unwrap()
+        },
+        QUIET_TEST_SILENCE,
+    )
+    .await;
+
+    assert!(open);
+}
+
+/// NVOS output after the replacement password is committed. The final line is
+/// the apply confirmation RMS must wait for.
+const NVOS_APPLY_OUTPUT: &str = "\r\napply\r\nverifying\r\nverified\r\nreadying\r\nreloaded\r\nchecking\r\napplied [rev_id: 1]\r\n";
+
+/// What the fake NVOS prompt server does after the password is retyped.
+#[derive(Clone, Copy, Debug)]
+enum PasswordPromptScript {
+    /// Stay silent for the delay, print the apply output, then close.
+    ApplyAfterSilence(Duration),
+
+    /// Print the apply output immediately and keep the channel open.
+    ApplyThenStayOpen,
+
+    /// Print the apply output, keep the channel open, and answer a typed
+    /// `nv config save` with the given exit status.
+    ApplyThenSave(u8),
+
+    /// Close the channel without ever printing an apply confirmation.
+    DisconnectAfterRetype,
+
+    /// Never reply again.
+    SilentForever,
+
+    /// Close the channel after the first password, before the retype prompt.
+    CloseBeforeRetype,
+
+    /// Close the shell before the first prompt.
+    CloseBeforePrompts,
+}
+
+/// Fake NVOS sshd that drives the expired-password prompt flow over a PTY.
+struct PasswordPromptServer {
+    script: PasswordPromptScript,
+    received: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    submitted_lines: usize,
+}
+
+impl russh::server::Handler for PasswordPromptServer {
+    type Error = russh::Error;
+
+    async fn auth_password(
+        &mut self,
+        _user: &str,
+        _password: &str,
+    ) -> std::result::Result<russh::server::Auth, Self::Error> {
+        Ok(russh::server::Auth::Accept)
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        _channel: russh::Channel<russh::server::Msg>,
+        reply: russh::server::ChannelOpenHandle,
+        _session: &mut russh::server::Session,
+    ) -> std::result::Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn pty_request(
+        &mut self,
+        channel: russh::ChannelId,
+        _term: &str,
+        _col_width: u32,
+        _row_height: u32,
+        _pix_width: u32,
+        _pix_height: u32,
+        _modes: &[(russh::Pty, u32)],
+        session: &mut russh::server::Session,
+    ) -> std::result::Result<(), Self::Error> {
+        session.channel_success(channel)?;
+        Ok(())
+    }
+
+    async fn shell_request(
+        &mut self,
+        channel: russh::ChannelId,
+        session: &mut russh::server::Session,
+    ) -> std::result::Result<(), Self::Error> {
+        session.channel_success(channel)?;
+
+        if matches!(self.script, PasswordPromptScript::CloseBeforePrompts) {
+            session.close(channel)?;
+
+            return Ok(());
+        }
+
+        session.data(
+            channel,
+            "WARNING: Your password has expired.\r\nYou must change your password now!\r\nNew password: ",
+        )?;
+
+        Ok(())
+    }
+
+    async fn data(
+        &mut self,
+        channel: russh::ChannelId,
+        data: &[u8],
+        session: &mut russh::server::Session,
+    ) -> std::result::Result<(), Self::Error> {
+        self.received.lock().unwrap().extend_from_slice(data);
+
+        self.submitted_lines += data.iter().filter(|byte| **byte == b'\r').count();
+
+        match self.submitted_lines {
+            1 if matches!(self.script, PasswordPromptScript::CloseBeforeRetype) => {
+                session.close(channel)?;
+            }
+            1 => session.data(channel, "\r\nRetype new password: ")?,
+            3 if matches!(self.script, PasswordPromptScript::ApplyThenSave(_)) => {
+                let PasswordPromptScript::ApplyThenSave(status) = self.script else {
+                    unreachable!("guarded by the match arm");
+                };
+
+                // A PTY shell echoes the typed command, then prints its output.
+                session.data(
+                    channel,
+                    format!(
+                        "nv config save; echo RMS_CONFIG_SAVE_STATUS:$?\r\nsaved\r\nRMS_CONFIG_SAVE_STATUS:{status}\r\n"
+                    ),
+                )?;
+            }
+            2 => {
+                let handle = session.handle();
+                let script = self.script;
+
+                tokio::spawn(async move {
+                    match script {
+                        PasswordPromptScript::ApplyAfterSilence(delay) => {
+                            tokio::time::sleep(delay).await;
+                            let _ = handle.data(channel, NVOS_APPLY_OUTPUT).await;
+                            let _ = handle.close(channel).await;
+                        }
+                        PasswordPromptScript::ApplyThenStayOpen
+                        | PasswordPromptScript::ApplyThenSave(_) => {
+                            let _ = handle.data(channel, NVOS_APPLY_OUTPUT).await;
+                        }
+                        PasswordPromptScript::DisconnectAfterRetype => {
+                            let _ = handle.close(channel).await;
+                        }
+                        PasswordPromptScript::SilentForever
+                        | PasswordPromptScript::CloseBeforePrompts
+                        | PasswordPromptScript::CloseBeforeRetype => {}
+                    }
+                });
+            }
+            _ => {}
+        }
+
+        Ok(())
+    }
+}
+
+/// Everything a password-prompt test needs to drive and inspect the fake switch.
+struct PasswordPromptFixture {
+    port: u16,
+    received: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl PasswordPromptFixture {
+    async fn start(script: PasswordPromptScript) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let server = PasswordPromptServer {
+            script,
+            received: std::sync::Arc::clone(&received),
+            submitted_lines: 0,
+        };
+
+        let config = russh::server::Config {
+            keys: vec![russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[7; 32]).into()],
+            ..Default::default()
+        };
+
+        let task = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+
+            let session = russh::server::run_stream(std::sync::Arc::new(config), socket, server)
+                .await
+                .unwrap();
+
+            session.await.ok();
+        });
+
+        Self {
+            port,
+            received,
+            task,
+        }
+    }
+
+    fn endpoint(&self) -> SshEndpoint {
+        SshEndpoint::new("127.0.0.1", "admin", "admin").with_port_for_test(self.port)
+    }
+
+    /// Bytes the switch received, with the password replaced for readability.
+    fn received_text(&self) -> String {
+        String::from_utf8_lossy(&self.received.lock().unwrap()).into_owned()
+    }
+}
+
+impl Drop for PasswordPromptFixture {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[tokio::test]
+async fn password_change_survives_silence_longer_than_the_connect_timeout() {
+    let fixture =
+        PasswordPromptFixture::start(PasswordPromptScript::ApplyAfterSilence(QUIET_TEST_SILENCE))
+            .await;
+
+    // The connect timeout is shorter than the silent apply. Only the
+    // apply window may end the session.
+    let client = SshClient::connect_for_password_recovery(
+        fixture.endpoint(),
+        QUIET_TEST_CONNECT_TIMEOUT,
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+
+    let outcome = client
+        .complete_expired_password_change("Newpass1!", Duration::from_secs(10))
+        .await
+        .unwrap();
+
+    assert_eq!(outcome, super::PasswordChangeOutcome::Applied);
+
+    // Exactly the two password lines: no Ctrl-C or other input was sent while
+    // the commit was pending.
+    assert_eq!(fixture.received_text(), "Newpass1!\rNewpass1!\r");
+}
+
+#[tokio::test]
+async fn inactivity_disconnect_during_apply_is_not_reported_as_success() {
+    let fixture =
+        PasswordPromptFixture::start(PasswordPromptScript::ApplyAfterSilence(QUIET_TEST_SILENCE))
+            .await;
+
+    // A plain `connect` reuses the connect timeout as the inactivity limit, as
+    // RMS did before the apply window existed. The transport drops the quiet
+    // session mid-commit, which must read as "needs verification", not success.
+    let client = SshClient::connect(fixture.endpoint(), QUIET_TEST_CONNECT_TIMEOUT)
+        .await
+        .unwrap();
+
+    let outcome = client
+        .complete_expired_password_change("Newpass1!", Duration::from_secs(10))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        outcome,
+        super::PasswordChangeOutcome::DisconnectedAfterSubmission
+    );
+}
+
+#[tokio::test]
+async fn nvos_apply_confirmation_completes_without_channel_closure() {
+    let fixture = PasswordPromptFixture::start(PasswordPromptScript::ApplyThenStayOpen).await;
+
+    let client = SshClient::connect_for_password_recovery(
+        fixture.endpoint(),
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(3),
+        client.complete_expired_password_change("Newpass1!", Duration::from_secs(5)),
+    )
+    .await
+    .expect("apply confirmation must end the flow without waiting for a close")
+    .unwrap();
+
+    assert_eq!(outcome, super::PasswordChangeOutcome::Applied);
+}
+
+#[tokio::test]
+async fn disconnect_during_commit_requires_verification() {
+    let fixture = PasswordPromptFixture::start(PasswordPromptScript::DisconnectAfterRetype).await;
+
+    let client = SshClient::connect_for_password_recovery(
+        fixture.endpoint(),
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+
+    let outcome = client
+        .complete_expired_password_change("Newpass1!", Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        outcome,
+        super::PasswordChangeOutcome::DisconnectedAfterSubmission
+    );
+}
+
+#[tokio::test]
+async fn unconfirmed_apply_times_out_without_interrupting_the_prompt() {
+    let fixture = PasswordPromptFixture::start(PasswordPromptScript::SilentForever).await;
+
+    let client = SshClient::connect_for_password_recovery(
+        fixture.endpoint(),
+        Duration::from_secs(5),
+        Duration::from_millis(400),
+    )
+    .await
+    .unwrap();
+
+    let error = client
+        .complete_expired_password_change("Newpass1!", Duration::from_millis(400))
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code, ErrorCode::Timeout);
+    assert_eq!(fixture.received_text(), "Newpass1!\rNewpass1!\r");
+}
+
+#[tokio::test]
+async fn close_between_the_prompts_fails_instead_of_requiring_verification() {
+    let fixture = PasswordPromptFixture::start(PasswordPromptScript::CloseBeforeRetype).await;
+
+    let client = SshClient::connect_for_password_recovery(
+        fixture.endpoint(),
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+
+    // The replacement password was never confirmed at the retype prompt, so
+    // this is a failure, not `DisconnectedAfterSubmission`.
+    let error = client
+        .complete_expired_password_change("Newpass1!", Duration::from_secs(5))
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code, ErrorCode::Internal);
+    assert!(error.message.contains("closed before completion"));
+    assert_eq!(fixture.received_text(), "Newpass1!\r");
+}
+
+#[tokio::test]
+async fn close_before_the_password_is_submitted_fails() {
+    let fixture = PasswordPromptFixture::start(PasswordPromptScript::CloseBeforePrompts).await;
+
+    let client = SshClient::connect_for_password_recovery(
+        fixture.endpoint(),
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+
+    let error = client
+        .complete_expired_password_change("Newpass1!", Duration::from_secs(5))
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code, ErrorCode::Internal);
+    assert!(error.message.contains("closed before completion"));
+}
+
+#[test]
+fn nvos_apply_confirmation_is_recognized_only_with_the_revision_marker() {
+    let transcript = format!("new password:\r\nretype new password:\r\n{NVOS_APPLY_OUTPUT}");
+
+    assert!(super::password::has_nvos_apply_confirmation(
+        &transcript.to_ascii_lowercase()
+    ));
+
+    // Intermediate apply stages are progress, not completion.
+    assert!(!super::password::has_nvos_apply_confirmation(
+        "apply\r\nverifying\r\nverified\r\nreadying\r\nreloaded\r\nchecking\r\n"
+    ));
+}
+
+#[test]
+fn config_save_status_is_read_only_from_a_completed_status_line() {
+    // The shell's echo of the typed command is not a status.
+    assert_eq!(
+        super::password::parse_config_save_status(
+            "nv config save; echo RMS_CONFIG_SAVE_STATUS:$?\r\n"
+        ),
+        None
+    );
+
+    assert_eq!(
+        super::password::parse_config_save_status(
+            "nv config save; echo RMS_CONFIG_SAVE_STATUS:$?\r\nsaved\r\nRMS_CONFIG_SAVE_STATUS:0\r\n"
+        ),
+        Some(0)
+    );
+
+    assert_eq!(
+        super::password::parse_config_save_status("RMS_CONFIG_SAVE_STATUS:127\r"),
+        Some(127)
+    );
+
+    // A status cut off by a message boundary may still gain digits.
+    assert_eq!(
+        super::password::parse_config_save_status("RMS_CONFIG_SAVE_STATUS:1"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn password_change_saves_the_config_in_the_same_session() {
+    let fixture = PasswordPromptFixture::start(PasswordPromptScript::ApplyThenSave(0)).await;
+
+    let client = SshClient::connect_for_password_recovery(
+        fixture.endpoint(),
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+
+    let outcome = client
+        .complete_expired_password_change_and_save(
+            "Newpass1!",
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(outcome, super::PasswordChangeOutcome::AppliedAndSaved);
+
+    // The save is typed only after both password lines, in the same session.
+    assert_eq!(
+        fixture.received_text(),
+        "Newpass1!\rNewpass1!\rnv config save; echo RMS_CONFIG_SAVE_STATUS:$?\r"
+    );
+}
+
+#[tokio::test]
+async fn failed_in_session_save_is_reported_as_applied_only() {
+    let fixture = PasswordPromptFixture::start(PasswordPromptScript::ApplyThenSave(1)).await;
+
+    let client = SshClient::connect_for_password_recovery(
+        fixture.endpoint(),
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+
+    let outcome = client
+        .complete_expired_password_change_and_save(
+            "Newpass1!",
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(outcome, super::PasswordChangeOutcome::Applied);
+}
+
+#[tokio::test]
+async fn unanswered_in_session_save_times_out_as_applied_only() {
+    // The fake shell stays open but never answers the save command.
+    let fixture = PasswordPromptFixture::start(PasswordPromptScript::ApplyThenStayOpen).await;
+
+    let client = SshClient::connect_for_password_recovery(
+        fixture.endpoint(),
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+
+    let outcome = client
+        .complete_expired_password_change_and_save(
+            "Newpass1!",
+            Duration::from_secs(5),
+            Duration::from_millis(300),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(outcome, super::PasswordChangeOutcome::Applied);
+}
+
+#[tokio::test]
+async fn session_closed_after_apply_falls_back_to_applied_only() {
+    // The fake prints the apply output and closes the channel at once.
+    let fixture = PasswordPromptFixture::start(PasswordPromptScript::ApplyAfterSilence(
+        Duration::from_millis(50),
+    ))
+    .await;
+
+    let client = SshClient::connect_for_password_recovery(
+        fixture.endpoint(),
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+
+    let outcome = client
+        .complete_expired_password_change_and_save(
+            "Newpass1!",
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(outcome, super::PasswordChangeOutcome::Applied);
+}
+
+#[tokio::test]
+async fn plain_password_change_never_types_a_save_command() {
+    let fixture = PasswordPromptFixture::start(PasswordPromptScript::ApplyThenSave(0)).await;
+
+    let client = SshClient::connect_for_password_recovery(
+        fixture.endpoint(),
+        Duration::from_secs(5),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+
+    let outcome = client
+        .complete_expired_password_change("Newpass1!", Duration::from_secs(5))
+        .await
+        .unwrap();
+
+    assert_eq!(outcome, super::PasswordChangeOutcome::Applied);
+    assert_eq!(fixture.received_text(), "Newpass1!\rNewpass1!\r");
 }

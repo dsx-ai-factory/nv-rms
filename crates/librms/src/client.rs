@@ -225,15 +225,14 @@ impl<'a> RmsTlsClient<'a> {
         Self { rms_client_config }
     }
 
-    fn build_transport<S: AsRef<str>>(
-        &self,
-        url: S,
-    ) -> RmsTlsClientResult<(TransportService, Uri)> {
-        let uri = Uri::from_str(url.as_ref()).map_err(|e| ConfigurationError::InvalidUri {
-            uri_string: url.as_ref().to_string(),
-            error: e,
-        })?;
-
+    /// Builds the rustls configuration `build_transport` connects with.
+    ///
+    /// Server verification is given up only where there is nothing to verify
+    /// against: the URL is plain HTTP, or the root CA could not be read. A
+    /// client certificate that is missing or rejected costs client
+    /// authentication alone, and `enforce_tls` turns every fallback into an
+    /// error instead.
+    fn tls_client_config(&self, uri: &Uri, url: &str) -> RmsTlsClientResult<rustls::ClientConfig> {
         // check for certs if the uri given is HTTPS
         // then check if enforce_(m)tls is set
         let config = if let Some(scheme) = uri.scheme()
@@ -244,7 +243,7 @@ impl<'a> RmsTlsClient<'a> {
                 Ok(root_ca) => match self.rms_client_config.read_client_cert() {
                     Ok((client_cert, client_key)) => {
                         match rustls_client_builder()
-                            .with_root_certificates(root_ca)
+                            .with_root_certificates(root_ca.clone())
                             .with_client_auth_cert(client_cert, client_key)
                         {
                             Ok(x) => x,
@@ -252,14 +251,14 @@ impl<'a> RmsTlsClient<'a> {
                                 if self.rms_client_config.enforce_tls {
                                     return Err(RmsTlsClientError::RustTLS(e));
                                 }
+                                // Only client authentication is given up here. The
+                                // roots were loaded, so the server is still verified.
                                 tracing::warn!(
-                                    "Error {e} setting up TLS configuration, skipping TLS"
+                                    error = %e,
+                                    "Client certificate rejected, connecting without client auth"
                                 );
                                 rustls_client_builder()
-                                    .dangerous()
-                                    .with_custom_certificate_verifier(std::sync::Arc::new(
-                                        DummyTlsVerifier::new(),
-                                    ))
+                                    .with_root_certificates(root_ca)
                                     .with_no_client_auth()
                             }
                         }
@@ -292,7 +291,7 @@ impl<'a> RmsTlsClient<'a> {
             if self.rms_client_config.enforce_tls {
                 return Err(RmsTlsClientError::Configuration(
                     ConfigurationError::InvalidHTTPURL {
-                        url: url.as_ref().to_string(),
+                        url: url.to_string(),
                     },
                 ));
             }
@@ -301,6 +300,20 @@ impl<'a> RmsTlsClient<'a> {
                 .with_custom_certificate_verifier(std::sync::Arc::new(DummyTlsVerifier::new()))
                 .with_no_client_auth()
         };
+
+        Ok(config)
+    }
+
+    fn build_transport<S: AsRef<str>>(
+        &self,
+        url: S,
+    ) -> RmsTlsClientResult<(TransportService, Uri)> {
+        let uri = Uri::from_str(url.as_ref()).map_err(|e| ConfigurationError::InvalidUri {
+            uri_string: url.as_ref().to_string(),
+            error: e,
+        })?;
+
+        let config = self.tls_client_config(&uri, url.as_ref())?;
 
         let mut https_connector = TimeoutConnector::new(
             hyper_rustls::HttpsConnectorBuilder::new()
@@ -426,5 +439,171 @@ impl<'a> RmsTlsClient<'a> {
             });
 
         result.flatten()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rcgen::{
+        BasicConstraints, Certificate, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+        KeyUsagePurpose,
+    };
+    use rustls::pki_types::PrivateKeyDer;
+    use rustls::{ClientConnection, ServerConfig, ServerConnection};
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::client_config::ClientCert;
+
+    const URL: &str = "https://rms.test:1234";
+    const SERVER_NAME: &str = "rms.test";
+
+    /// A PEM private key that `read_client_cert` parses but rustls cannot load.
+    /// This is what drives `with_client_auth_cert` into its error arm while
+    /// leaving the root CA successfully loaded.
+    const UNUSABLE_PKCS8_KEY: &str =
+        "-----BEGIN PRIVATE KEY-----\nbm90IGEga2V5\n-----END PRIVATE KEY-----\n";
+
+    struct TestCa {
+        cert: Certificate,
+        key: KeyPair,
+    }
+
+    impl TestCa {
+        fn new(name: &str) -> Self {
+            let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, name);
+            params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+            let key = KeyPair::generate().unwrap();
+            let cert = params.self_signed(&key).unwrap();
+            Self { cert, key }
+        }
+
+        fn issue(&self, san: &str, eku: ExtendedKeyUsagePurpose) -> (Certificate, KeyPair) {
+            let mut params = CertificateParams::new(vec![san.to_string()]).unwrap();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, san);
+            params.extended_key_usages = vec![eku];
+            let key = KeyPair::generate().unwrap();
+            let cert = params.signed_by(&key, &self.cert, &self.key).unwrap();
+            (cert, key)
+        }
+
+        /// A server whose leaf chains to this CA.
+        fn server(&self) -> ServerConfig {
+            let (cert, key) = self.issue(SERVER_NAME, ExtendedKeyUsagePurpose::ServerAuth);
+            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![cert.der().clone()],
+                    PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
+                )
+                .unwrap()
+        }
+    }
+
+    fn write(dir: &TempDir, name: &str, contents: &str) -> String {
+        let path = dir.path().join(name);
+        std::fs::write(&path, contents).unwrap();
+        path.to_str().unwrap().to_string()
+    }
+
+    /// Drives a full in-memory handshake and reports the client's verdict.
+    fn handshake(client: ClientConfig, server: ServerConfig) -> Result<(), rustls::Error> {
+        let name = ServerName::try_from(SERVER_NAME).unwrap().to_owned();
+        let mut client = ClientConnection::new(Arc::new(client), name).unwrap();
+        let mut server = ServerConnection::new(Arc::new(server)).unwrap();
+
+        for _ in 0..16 {
+            if !client.is_handshaking() && !server.is_handshaking() {
+                break;
+            }
+
+            let mut to_server = Vec::new();
+            client.write_tls(&mut to_server).unwrap();
+            if !to_server.is_empty() {
+                server.read_tls(&mut to_server.as_slice()).unwrap();
+                // A server-side error means the client already rejected the
+                // server and sent an alert; the client's verdict is reported.
+                if server.process_new_packets().is_err() {
+                    break;
+                }
+            }
+
+            let mut to_client = Vec::new();
+            server.write_tls(&mut to_client).unwrap();
+            if !to_client.is_empty() {
+                client.read_tls(&mut to_client.as_slice()).unwrap();
+                client.process_new_packets()?;
+            }
+        }
+
+        assert!(!client.is_handshaking(), "handshake never settled");
+        Ok(())
+    }
+
+    /// Config whose root CA loads but whose client key rustls will reject.
+    fn config_with_rejected_client_cert(
+        tmp: &TempDir,
+        ca: &TestCa,
+        enforce_tls: bool,
+    ) -> RmsClientConfig {
+        let (client_cert, _) = ca.issue("rms-client", ExtendedKeyUsagePurpose::ClientAuth);
+        RmsClientConfig {
+            root_ca_path: Some(write(tmp, "ca.pem", &ca.cert.pem())),
+            client_cert: Some(ClientCert {
+                cert_path: write(tmp, "client.pem", &client_cert.pem()),
+                key_path: write(tmp, "client.key", UNUSABLE_PKCS8_KEY),
+            }),
+            enforce_tls,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn rejected_client_cert_keeps_server_verification() {
+        let tmp = TempDir::new().unwrap();
+        let trusted = TestCa::new("trusted-root");
+        let attacker = TestCa::new("attacker-root");
+        let config = config_with_rejected_client_cert(&tmp, &trusted, false);
+
+        // The fallback under test is only reached when the roots load and the
+        // client cert reads but rustls refuses the pair.
+        assert!(config.read_root_ca().is_ok());
+        assert!(config.read_client_cert().is_ok());
+
+        let uri = Uri::from_str(URL).unwrap();
+        let tls = RmsTlsClient::new(&config)
+            .tls_client_config(&uri, URL)
+            .expect("a rejected client cert must not fail the build when enforce_tls is off");
+
+        let error = handshake(tls.clone(), attacker.server())
+            .expect_err("an untrusted server must still be rejected");
+        assert!(
+            matches!(error, rustls::Error::InvalidCertificate(_)),
+            "{error:?}"
+        );
+
+        handshake(tls, trusted.server())
+            .expect("the loaded roots must still accept a correctly issued server");
+    }
+
+    #[test]
+    fn rejected_client_cert_is_an_error_when_tls_is_enforced() {
+        let tmp = TempDir::new().unwrap();
+        let trusted = TestCa::new("trusted-root");
+        let config = config_with_rejected_client_cert(&tmp, &trusted, true);
+
+        let uri = Uri::from_str(URL).unwrap();
+        let error = RmsTlsClient::new(&config)
+            .tls_client_config(&uri, URL)
+            .expect_err("enforce_tls must refuse to fall back");
+        assert!(matches!(error, RmsTlsClientError::RustTLS(_)), "{error:?}");
     }
 }

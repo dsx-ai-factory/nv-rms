@@ -49,12 +49,25 @@ const MAX_CONFIGURED_DURATION: Duration = Duration::from_secs(24 * 60 * 60);
 
 include!(concat!(env!("OUT_DIR"), "/hardware_profiles.rs"));
 
-/// Named activation implementation selected after a stage.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+/// Activation requirement for a target, or the complete stage-level workflow.
+///
+/// Variants are declared in execution order, which `Ord` follows: a BMC reset
+/// precedes a full compute cycle, a host cycle, and finally the operator's
+/// external AC cycle.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum ActivationStrategy {
+    /// Restart the BMC through its Manager reset action.
+    BmcReset,
+
     /// Perform the complete compute-tray AC power-cycle sequence.
     FullComputePowerCycle,
+
+    /// Cycle host power through its ComputerSystem reset action.
+    SystemPowerCycle,
+
+    /// Require an operator to perform the platform's documented external AC cycle.
+    ExternalAcCycle,
 }
 
 /// Bounded polling policy compiled from a profile.
@@ -192,6 +205,8 @@ pub struct FirmwareTargetPlan {
     update_parameters: Option<Map<String, Value>>,
     oem_parameters: Option<Map<String, Value>>,
     default_apply: bool,
+    require_host_power_on: bool,
+    activation_requirements: Option<Vec<ActivationStrategy>>,
 }
 
 impl FirmwareTargetPlan {
@@ -249,6 +264,7 @@ impl FirmwareTargetPlan {
                 destination,
                 update_parameters: self.update_parameters.clone(),
                 oem_parameters: self.oem_parameters.clone(),
+                post_activation_excluded_inventory: Default::default(),
             }),
             ..target.clone()
         })
@@ -319,6 +335,16 @@ impl FirmwareTargetPlan {
     pub fn default_apply(&self) -> bool {
         self.default_apply
     }
+
+    /// Whether the host must be confirmed On before this target is written.
+    pub fn require_host_power_on(&self) -> bool {
+        self.require_host_power_on
+    }
+
+    /// Declared activation requirements; `None` selects the profile's stage strategy.
+    pub fn activation_requirements(&self) -> Option<&[ActivationStrategy]> {
+        self.activation_requirements.as_deref()
+    }
 }
 
 /// Ordered group of targets followed by an optional activation operation.
@@ -343,6 +369,43 @@ impl FirmwareUpdateStage {
     /// Whether the configured activation strategy runs after the stage.
     pub fn activate_after(&self) -> bool {
         self.activate_after
+    }
+
+    /// Combine the declared requirements of only the supplied target IDs.
+    ///
+    /// The result is unique and in execution order; a selection does not imply
+    /// its parent target, and an empty selection has no requirements. `None`
+    /// means the selected targets use the profile's stage strategy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a target ID outside this stage.
+    pub fn activation_requirements_for_targets(
+        &self,
+        target_ids: &[&str],
+    ) -> Result<Option<Vec<ActivationStrategy>>, HardwareProfileError> {
+        let mut requirements = BTreeSet::new();
+        let mut declared = true;
+
+        for id in target_ids {
+            let target = self
+                .targets
+                .iter()
+                .find(|target| target.id() == *id)
+                .ok_or_else(|| {
+                    HardwareProfileError::Validation(format!(
+                        "unknown activation target {id:?} in firmware stage {}",
+                        self.number,
+                    ))
+                })?;
+
+            match target.activation_requirements() {
+                Some(values) => requirements.extend(values.iter().copied()),
+                None => declared = false,
+            }
+        }
+
+        Ok(declared.then(|| requirements.into_iter().collect()))
     }
 }
 
@@ -513,8 +576,31 @@ impl HardwareUpdatePlan {
 
         selectors::validate_component_key_uniqueness(&profile_id, &stages)?;
 
+        let declared = stages
+            .iter()
+            .flat_map(FirmwareUpdateStage::targets)
+            .filter(|target| target.activation_requirements().is_some())
+            .count();
+
+        if declared != 0 && declared != target_ids.len() {
+            return validation_error(
+                "activation_requirements must be declared for every firmware target when used",
+            );
+        }
+
         let activation = document.firmware.activation.map(|value| value.strategy);
-        if stages.iter().any(FirmwareUpdateStage::activate_after) && activation.is_none() {
+
+        if activation.is_some_and(|strategy| strategy != ActivationStrategy::FullComputePowerCycle)
+        {
+            return validation_error(
+                "firmware.activation.strategy only supports full_compute_power_cycle; declare component requirements in firmware.targets[].activation_requirements",
+            );
+        }
+
+        if stages.iter().any(FirmwareUpdateStage::activate_after)
+            && activation.is_none()
+            && declared == 0
+        {
             return validation_error(
                 "firmware.activation is required when a stage activates after completion",
             );
@@ -552,11 +638,12 @@ pub(crate) fn built_in_profile(node_type: NodeType) -> Option<&'static HardwareU
     BUILT_IN_CATALOG.by_node_type(node_type)
 }
 
-/// Dell GB200 was introduced with profile-based planning and has no legacy
-/// planner, so it always plans from a profile: an enabled override, else the
-/// embedded one.
+/// These platforms rely on a profile for firmware ordering and activation.
 fn requires_embedded_profile(node_type: NodeType) -> bool {
-    node_type == NodeType::ComputeGb200Dell
+    matches!(
+        node_type,
+        NodeType::ComputeGb200Dell | NodeType::ComputeLp30Nvidia
+    )
 }
 
 impl HardwareProfileCatalog {
@@ -646,20 +733,18 @@ impl HardwareProfileCatalog {
 
     /// Resolve an optional override for an incoming request node type.
     /// Missing or disabled profiles leave the concrete implementation's defaults
-    /// active, except Dell GB200, which falls back to its embedded profile.
+    /// active, including the embedded profile for platforms that require one.
     pub fn resolve_request(&self, node_type: NodeType) -> Option<&HardwareUpdatePlan> {
         self.request_profile(node_type).map(Arc::as_ref)
     }
 
     /// Resolve and clone the active profile selected by a request node type.
-    /// Dell GB200 falls back to its embedded profile when no override is enabled.
     pub fn shared_for_request(&self, node_type: NodeType) -> Option<Arc<HardwareUpdatePlan>> {
         self.request_profile(node_type).cloned()
     }
 
     /// The single place that decides which profile a request uses: the enabled
-    /// catalog entry, else the embedded profile for node types that have no
-    /// code-defined firmware planner.
+    /// catalog entry, else the embedded profile when required for safe staging.
     fn request_profile(&self, node_type: NodeType) -> Option<&Arc<HardwareUpdatePlan>> {
         self.by_node_type
             .get(&node_type)
@@ -781,6 +866,7 @@ enum NvfwupdServerProfileDocument {
     ComputeGb200,
     ComputeGb300,
     ComputeVrnvl72,
+    ComputeLp30,
 }
 
 #[derive(Debug, Deserialize)]
@@ -861,6 +947,10 @@ struct TargetDocument {
     oem_parameters: Option<Map<String, Value>>,
     #[serde(default = "default_true")]
     default_apply: bool,
+    #[serde(default)]
+    require_host_power_on: bool,
+    #[serde(default)]
+    activation_requirements: Option<Vec<ActivationStrategy>>,
     stage: u32,
     activate_after_stage: bool,
 }
@@ -913,6 +1003,7 @@ fn compile_runtime_config(
             NvfwupdServerProfileDocument::ComputeGb200 => NvfwupdServerProfile::ComputeGb200,
             NvfwupdServerProfileDocument::ComputeGb300 => NvfwupdServerProfile::ComputeGb300,
             NvfwupdServerProfileDocument::ComputeVrnvl72 => NvfwupdServerProfile::ComputeVrnvl72,
+            NvfwupdServerProfileDocument::ComputeLp30 => NvfwupdServerProfile::ComputeLp30,
         },
         computer_system_id: validate_redfish_resource_id(
             "driver.redfish.computer_system_id",
@@ -1357,6 +1448,15 @@ fn compile_target(document: TargetDocument) -> Result<CompiledTarget, HardwarePr
         return validation_error(format!("target {id:?} source_components must not be empty"));
     }
 
+    if let Some(requirements) = &document.activation_requirements
+        && (requirements.is_empty()
+            || requirements.iter().collect::<BTreeSet<_>>().len() != requirements.len())
+    {
+        return validation_error(format!(
+            "target {id:?} activation_requirements must be nonempty and unique"
+        ));
+    }
+
     let mut suffix = validate_optional_matcher(&id, "suffix", document.filename.suffix)?;
     let mut contains = validate_optional_matcher(&id, "contains", document.filename.contains)?;
     if document.filename.case_insensitive {
@@ -1411,6 +1511,8 @@ fn compile_target(document: TargetDocument) -> Result<CompiledTarget, HardwarePr
             update_parameters: document.update_parameters,
             oem_parameters: document.oem_parameters,
             default_apply: document.default_apply,
+            require_host_power_on: document.require_host_power_on,
+            activation_requirements: document.activation_requirements,
         },
     })
 }
@@ -1617,6 +1719,10 @@ mod tests {
     const NVIDIA_GB200_PROFILE: &str = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../hardware-profiles/v1/compute_gb200_nvidia.yaml"
+    ));
+    const NVIDIA_LP30_PROFILE: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../hardware-profiles/v1/compute_lp30_nvidia.yaml"
     ));
 
     #[test]
@@ -2094,6 +2200,80 @@ inventory_recovery:
     }
 
     #[test]
+    fn nvidia_lp30_profile_compiles_only_ordered_hmc_and_bmc_targets() {
+        let plan =
+            HardwareUpdatePlan::from_yaml_str(NVIDIA_LP30_PROFILE).expect("valid LP30 profile");
+
+        assert_eq!(plan.profile_id(), "compute_lp30_nvidia");
+        assert_eq!(plan.node_type(), NodeType::ComputeLp30Nvidia);
+        assert!(plan.request_matching_enabled());
+        let NodeRuntimeConfig::RedfishNvfwupdCompute(driver) = plan.runtime_config();
+        assert_eq!(
+            driver.nvfwupd_server_profile,
+            NvfwupdServerProfile::ComputeLp30
+        );
+        assert_eq!(driver.computer_system_id.as_ref(), "System_0");
+        assert_eq!(driver.bmc_manager_id.as_ref(), "BMC_0");
+        assert_eq!(driver.hmc_manager_id.as_ref(), "HGX_BMC_0");
+        let [stage] = plan.stages() else {
+            panic!("LP30 must have one activation stage");
+        };
+        let [hmc, bmc] = stage.targets() else {
+            panic!("LP30 must expose only HMC and BMC targets");
+        };
+        assert_eq!(hmc.component_key(), "HMC");
+        assert_eq!(hmc.source_components(), ["HMC"]);
+        assert_eq!(
+            hmc.request_target_selection(),
+            &RequestTargetSelection::Explicit(vec![
+                "/redfish/v1/Chassis/HGX_Chassis_0".parse().unwrap(),
+            ])
+        );
+        assert_eq!(bmc.component_key(), "BMC");
+        assert_eq!(bmc.source_components(), ["BMC"]);
+        assert_eq!(
+            bmc.request_target_selection(),
+            &RequestTargetSelection::DriverDefault
+        );
+        assert!(hmc.default_apply());
+        assert!(bmc.default_apply());
+        assert!(stage.activate_after());
+        assert_eq!(
+            plan.activation(),
+            Some(ActivationStrategy::FullComputePowerCycle)
+        );
+        assert!(plan.verification().enabled());
+    }
+
+    #[test]
+    fn lp30_disabled_override_uses_the_embedded_profile_without_enabling_other_platforms() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(
+            directory.path().join("lp30.yaml"),
+            NVIDIA_LP30_PROFILE.replacen("enabled: true", "enabled: false", 1),
+        )
+        .unwrap();
+        let catalog = HardwareProfileCatalog::load_directory(directory.path()).unwrap();
+
+        let node_type = NodeType::ComputeLp30Nvidia;
+        assert!(
+            !catalog
+                .by_node_type(node_type)
+                .unwrap()
+                .request_matching_enabled()
+        );
+        assert_eq!(
+            catalog.resolve_request(node_type).unwrap(),
+            built_in_profile(node_type).unwrap()
+        );
+        assert!(
+            catalog
+                .resolve_request(NodeType::ComputeVrnvl72Nvidia)
+                .is_none()
+        );
+    }
+
+    #[test]
     fn omitted_or_empty_filename_selector_accepts_any_filename() {
         for source in [
             NVIDIA_GB200_PROFILE.to_owned(),
@@ -2159,6 +2339,173 @@ inventory_recovery:
                 .filename()
                 .matches("host-obmc-1.2.3.bin")
         );
+    }
+
+    #[test]
+    fn target_activation_requirements_are_selected_deduplicated_and_ordered() {
+        let mut yaml: serde_yaml::Value = serde_yaml::from_str(NVIDIA_GB200_PROFILE).unwrap();
+        yaml["firmware"]
+            .as_mapping_mut()
+            .unwrap()
+            .remove("activation");
+
+        let targets = yaml["firmware"]["targets"].as_sequence_mut().unwrap();
+        targets.truncate(4);
+
+        for (target, requirements) in targets.iter_mut().zip([
+            "[external_ac_cycle, system_power_cycle, bmc_reset]",
+            "[system_power_cycle]",
+            "[system_power_cycle]",
+            "[full_compute_power_cycle]",
+        ]) {
+            target.as_mapping_mut().unwrap().insert(
+                "activation_requirements",
+                serde_yaml::from_str(requirements).unwrap(),
+            );
+        }
+
+        let plan =
+            HardwareUpdatePlan::from_yaml_str(&serde_yaml::to_string(&yaml).unwrap()).unwrap();
+
+        let stage = &plan.stages()[0];
+
+        assert!(plan.activation().is_none());
+
+        assert_eq!(
+            stage.targets()[1].activation_requirements(),
+            Some([ActivationStrategy::SystemPowerCycle].as_slice())
+        );
+
+        for (ids, expected) in [
+            (vec![], vec![]),
+            (vec!["cpu_0"], vec![ActivationStrategy::SystemPowerCycle]),
+            (
+                vec!["cpu_1", "cpu_0", "cpu_0"],
+                vec![ActivationStrategy::SystemPowerCycle],
+            ),
+            (
+                vec!["gpu_0"],
+                vec![ActivationStrategy::FullComputePowerCycle],
+            ),
+            (
+                vec!["cpu_0", "hmc", "gpu_0"],
+                vec![
+                    ActivationStrategy::BmcReset,
+                    ActivationStrategy::FullComputePowerCycle,
+                    ActivationStrategy::SystemPowerCycle,
+                    ActivationStrategy::ExternalAcCycle,
+                ],
+            ),
+        ] {
+            let actual = stage.activation_requirements_for_targets(&ids).unwrap();
+
+            assert_eq!(actual, Some(expected), "selection {ids:?}");
+        }
+    }
+
+    #[test]
+    fn stage_activation_fallback_still_validates_every_selected_target_id() {
+        let plan = HardwareUpdatePlan::from_yaml_str(NVIDIA_GB200_PROFILE).unwrap();
+        let stage = &plan.stages()[0];
+
+        assert_eq!(
+            plan.activation(),
+            Some(ActivationStrategy::FullComputePowerCycle)
+        );
+
+        assert!(
+            stage
+                .targets()
+                .iter()
+                .all(|target| target.activation_requirements().is_none())
+        );
+
+        assert_eq!(
+            stage.activation_requirements_for_targets(&["hmc"]).unwrap(),
+            None
+        );
+
+        assert_eq!(
+            stage.activation_requirements_for_targets(&[]).unwrap(),
+            Some(vec![])
+        );
+
+        for ids in [vec!["missing"], vec!["hmc", "missing"]] {
+            let error = stage.activation_requirements_for_targets(&ids).unwrap_err();
+
+            assert!(
+                error.to_string().contains("unknown activation target"),
+                "{ids:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_target_activation_requirements_are_rejected() {
+        for (case, requirements, all_targets, expected_error) in [
+            ("empty", "[]", true, "must be nonempty and unique"),
+            (
+                "duplicate",
+                "[bmc_reset, bmc_reset]",
+                true,
+                "must be nonempty and unique",
+            ),
+            (
+                "unknown operation",
+                "[power_status]",
+                true,
+                "unknown variant",
+            ),
+            (
+                "auxiliary cycle",
+                "[aux_power_cycle]",
+                true,
+                "unknown variant",
+            ),
+            (
+                "partial declarations",
+                "[bmc_reset]",
+                false,
+                "must be declared for every firmware target",
+            ),
+        ] {
+            let mut yaml: serde_yaml::Value = serde_yaml::from_str(NVIDIA_GB200_PROFILE).unwrap();
+            let targets = yaml["firmware"]["targets"].as_sequence_mut().unwrap();
+            let count = if all_targets { targets.len() } else { 1 };
+
+            for target in targets.iter_mut().take(count) {
+                target.as_mapping_mut().unwrap().insert(
+                    "activation_requirements",
+                    serde_yaml::from_str(requirements).unwrap(),
+                );
+            }
+
+            let error = HardwareUpdatePlan::from_yaml_str(&serde_yaml::to_string(&yaml).unwrap())
+                .unwrap_err();
+
+            assert!(
+                error.to_string().contains(expected_error),
+                "{case}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn component_activation_requirements_are_rejected_as_stage_strategies() {
+        for strategy in ["bmc_reset", "system_power_cycle", "external_ac_cycle"] {
+            let mut yaml: serde_yaml::Value = serde_yaml::from_str(NVIDIA_GB200_PROFILE).unwrap();
+            yaml["firmware"]["activation"]["strategy"] = serde_yaml::Value::from(strategy);
+
+            let error = HardwareUpdatePlan::from_yaml_str(&serde_yaml::to_string(&yaml).unwrap())
+                .unwrap_err();
+
+            assert!(
+                error.to_string().contains(
+                    "firmware.activation.strategy only supports full_compute_power_cycle"
+                ),
+                "{strategy}: {error}"
+            );
+        }
     }
 
     #[test]
@@ -2397,6 +2744,7 @@ inventory_recovery:
             NodeType::ComputeGb300Lenovo,
             NodeType::ComputeGb300Supermicro,
             NodeType::ComputeVrnvl72Nvidia,
+            NodeType::ComputeLp30Nvidia,
         ];
         assert_eq!(catalog.len(), compute_types.len());
         for node_type in compute_types {

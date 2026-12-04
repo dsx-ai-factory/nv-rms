@@ -199,7 +199,7 @@ class TextHelperTests(unittest.TestCase):
         self.assertEqual(gen.first_sentence("No period"), "No period")
 
     def test_kebab_matches_fern_slugs(self) -> None:
-        self.assertEqual(gen.kebab("SetPowerState"), "set-power-state")
+        self.assertEqual(gen.kebab("BatchSetPowerState"), "batch-set-power-state")
         self.assertEqual(gen.kebab("RackManagerV2"), "rack-manager-v-2")
 
     def test_github_slug_handles_parentheses(self) -> None:
@@ -261,6 +261,15 @@ class MetadataCheckTests(unittest.TestCase):
 
     def test_consistent_metadata_has_no_problems(self) -> None:
         self.assertEqual(gen.check_metadata(self.model, _metadata()), [])
+
+    def test_example_omissions_must_name_existing_request_fields(self) -> None:
+        for value in ["node_id", [1], ["typo"]]:
+            with self.subTest(value=value):
+                metadata = _metadata()
+                metadata["rpcs"]["Demo/Ping"]["example_omit_fields"] = value
+                self.assertTrue(gen.check_metadata(self.model, metadata))
+        metadata["rpcs"]["Demo/Ping"]["example_omit_fields"] = ["node_id"]
+        self.assertEqual(gen.check_metadata(self.model, metadata), [])
 
     def test_missing_entry_and_unknown_entry_are_reported(self) -> None:
         metadata = _metadata()
@@ -376,6 +385,14 @@ class RenderTests(unittest.TestCase):
     def test_generation_is_deterministic(self) -> None:
         again = gen.generate_pages(self.model, self.metadata)
         self.assertEqual(self.pages, again)
+
+    def test_omitting_an_example_field_keeps_its_schema_documented(self) -> None:
+        self.metadata["rpcs"]["Demo/Ping"]["example_omit_fields"] = ["node_id"]
+        pages = gen.generate_pages(self.model, self.metadata)
+        section = pages["demo.md"].split("## Ping")[1].split("## Start")[0]
+        self.assertNotIn('"node_id"', section)
+        self.assertIn("| `node_id` |", section)
+        self.assertIn("-d '{}'", section)
 
 
 class SyncTests(unittest.TestCase):

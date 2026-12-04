@@ -19,9 +19,10 @@
 //! [`LaunchRequestBody`] intentionally match the FastAPI `LaunchRequest`
 //! model's JSON keys.
 //!
-//! The body carries only the parameters RMS actually sets -- DUT credentials,
-//! the qualification level, and an optional config override. Every other NVSSVT knob is omitted, so NVSSVT
-//! applies its own CLI defaults; add a field here (and to
+//! The body carries only the parameters RMS actually sets -- DUT credentials
+//! and the qualification level. Every other NVSSVT knob is omitted, so NVSSVT
+//! applies its own CLI defaults, and the launcher rejects any key beyond these
+//! fields; add a field here (and to
 //! [`crate::runner::StartScanFields`]) when RMS needs to drive one.
 
 use std::time::Duration;
@@ -56,8 +57,6 @@ pub(crate) struct LaunchRequestBody {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_pwd: Option<String>,
     pub quallevel: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub config_override: Option<String>,
 }
 
 /// What `Debug` prints in place of a password.
@@ -78,7 +77,6 @@ impl std::fmt::Debug for LaunchRequestBody {
             host_user,
             host_pwd,
             quallevel,
-            config_override,
         } = self;
         f.debug_struct("LaunchRequestBody")
             .field("run_id", run_id)
@@ -89,7 +87,6 @@ impl std::fmt::Debug for LaunchRequestBody {
             .field("host_user", host_user)
             .field("host_pwd", &redacted(host_pwd))
             .field("quallevel", quallevel)
-            .field("config_override", config_override)
             .finish()
     }
 }

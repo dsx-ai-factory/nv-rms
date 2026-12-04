@@ -99,7 +99,7 @@ pub(in crate::api::grpc::scaleupfabricmanager_handlers::handlers_v2) fn interpre
 
 /// Ignores locations with a blank chassis serial or an unset tray index.
 pub(in crate::api::grpc::scaleupfabricmanager_handlers::handlers_v2) fn observation_identity(
-    location: Option<&crate::libnmxc::nmxc_model::NmxLocationInfo>,
+    location: Option<&crate::libnmxc::nmxc_model::LocationInfo>,
 ) -> Option<(&str, u64)> {
     let location = location?;
 
@@ -111,7 +111,11 @@ pub(in crate::api::grpc::scaleupfabricmanager_handlers::handlers_v2) fn observat
 }
 
 /// Maps healthy to NORMAL, other known health states to ABNORMAL, and unknown to UNKNOWN.
-fn reported_health<E>(raw: i32, unknown: E, healthy: E) -> rm::ScaleUpFabricReportedStatus
+pub(in crate::api::grpc::scaleupfabricmanager_handlers::handlers_v2) fn reported_health<E>(
+    raw: i32,
+    unknown: E,
+    healthy: E,
+) -> rm::ScaleUpFabricReportedStatus
 where
     E: TryFrom<i32> + PartialEq,
 {
@@ -125,7 +129,7 @@ where
 }
 
 /// ABNORMAL takes precedence over UNKNOWN, then NORMAL. No observations means UNKNOWN.
-fn aggregate_health(
+pub(in crate::api::grpc::scaleupfabricmanager_handlers::handlers_v2) fn aggregate_health(
     states: impl IntoIterator<Item = rm::ScaleUpFabricReportedStatus>,
 ) -> rm::ScaleUpFabricReportedStatus {
     use rm::ScaleUpFabricReportedStatus as Health;
@@ -147,8 +151,8 @@ fn aggregate_health(
 }
 
 /// Excludes administratively DOWN and FNM/HCA ports from link status.
-fn operational_link_health(
-    port: &crate::libnmxc::nmxc_model::NmxPortTopoInfo,
+pub(in crate::api::grpc::scaleupfabricmanager_handlers::handlers_v2) fn operational_link_health(
+    port: &crate::libnmxc::nmxc_model::PortTopoInfo,
 ) -> Option<rm::ScaleUpFabricReportedStatus> {
     use rm::ScaleUpFabricReportedStatus as Health;
 
@@ -205,8 +209,8 @@ fn operational_link_health(
 /// Node lists alone cannot establish NORMAL component or link status.
 /// Positive-count rows retain faults even without a usable physical identity.
 fn health_without_topology(
-    switch_nodes: Option<&crate::libnmxc::nmxc_model::NmxGetSwitchNodeInfoListResponse>,
-    compute_nodes: Option<&crate::libnmxc::nmxc_model::NmxGetComputeNodeInfoListResponse>,
+    switch_nodes: Option<&crate::libnmxc::nmxc_model::GetSwitchNodeInfoListResponse>,
+    compute_nodes: Option<&crate::libnmxc::nmxc_model::GetComputeNodeInfoListResponse>,
 ) -> (
     rm::ScaleUpFabricReportedStatus,
     rm::ScaleUpFabricReportedStatus,
@@ -247,9 +251,9 @@ fn health_without_topology(
 
 /// Combines device, node-list, and port status. Missing GPU identities contribute UNKNOWN.
 fn data_plane_health(
-    topology: Option<&crate::libnmxc::nmxc_model::NmxFmTopologyInfo>,
-    switch_nodes: Option<&crate::libnmxc::nmxc_model::NmxGetSwitchNodeInfoListResponse>,
-    compute_nodes: Option<&crate::libnmxc::nmxc_model::NmxGetComputeNodeInfoListResponse>,
+    topology: Option<&crate::libnmxc::nmxc_model::FmTopologyInfo>,
+    switch_nodes: Option<&crate::libnmxc::nmxc_model::GetSwitchNodeInfoListResponse>,
+    compute_nodes: Option<&crate::libnmxc::nmxc_model::GetComputeNodeInfoListResponse>,
     expected_switches: &[ObservedIdentity],
     expected_computes: &[ObservedIdentity],
 ) -> (
@@ -257,7 +261,7 @@ fn data_plane_health(
     rm::ScaleUpFabricReportedStatus,
     rm::ScaleUpFabricReportedStatus,
 ) {
-    use crate::libnmxc::nmxc_model::nmx_device_topo_info::Device;
+    use crate::libnmxc::nmxc_model::device_topo_info::Device;
     use rm::ScaleUpFabricReportedStatus as Health;
 
     let Some(topology) = topology else {

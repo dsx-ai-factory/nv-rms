@@ -19,7 +19,6 @@ use std::collections::BTreeSet;
 use super::layout_planner as planner;
 use crate::api::grpc::server::RackManagerServiceImpl;
 use crate::api::grpc::switch_scope::request_switch_scopes;
-use crate::config::fabric_layout::{validate_static_config_key, validate_static_config_value};
 use crate::domain::node::{NodeKind, NodeType};
 use crate::orchestrator::fabric_operation::FabricOperationIntent;
 use crate::orchestrator::job_lifecycle::{JobError, JobFailure, JobScope};
@@ -39,18 +38,14 @@ struct ValidatedLayoutRequest<'a> {
 }
 
 /// Validates caller-owned settings before discovery or complete-file writes.
+///
+/// The syntax rules live in `validate_scale_up_fabric_config`, which every
+/// `ConfigureScaleUpFabricManager` arm shares. This adds only the ordering the
+/// layout path depends on.
 fn validate_managed_config(
     config: rm_v2::ScaleUpFabricConfig,
 ) -> Result<rm_v2::ScaleUpFabricConfig, tonic::Status> {
     let mut config = super::validate_scale_up_fabric_config(config)?;
-    validate_static_config_value(&config.topology_type).map_err(tonic::Status::invalid_argument)?;
-
-    for entry in &config.extra_static_configs {
-        validate_static_config_key(&entry.config_file_name, &entry.key)
-            .map_err(tonic::Status::invalid_argument)?;
-
-        validate_static_config_value(&entry.value).map_err(tonic::Status::invalid_argument)?;
-    }
 
     config.extra_static_configs.sort_by(|left, right| {
         (&left.config_file_name, &left.key).cmp(&(&right.config_file_name, &right.key))
@@ -749,6 +744,7 @@ mod tests {
                     value: "2".into(),
                 },
             ],
+            ha_config: None,
         };
 
         let normalized = validate_managed_config(config.clone()).unwrap();

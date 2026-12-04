@@ -51,10 +51,10 @@ use tokio_util::sync::CancellationToken;
 
 use librms::protos::rack_manager as rm;
 
-use crate::api::grpc::conversions::proto_node_type_to_domain;
+use crate::api::grpc::node_type_resolver::normalize_node_info;
 use crate::api::grpc::power_handlers::build_ephemeral_power_node;
 use crate::api::grpc::scaleupfabricmanager_handlers::EphemeralSwitch;
-use crate::domain::node::{Node, NodeKind, PowerOp, PowerState, PowerTargetType};
+use crate::domain::node::{Node, NodeKind, NodeType, PowerOp, PowerState, PowerTargetType};
 use crate::nodes::NodeInstance;
 use crate::orchestrator::job_lifecycle::{JobError, JobFailure};
 use crate::orchestrator::job_tracker::{JobType, RmsJobHandle};
@@ -212,7 +212,7 @@ impl RackManagerServiceImpl {
         let switch_count = targets.switch_bmcs.len() as u32;
 
         // ── 4. Acquire the registered rack power guard for each registered rack ──
-        // (Blocks SetPowerState / registered node CRUD.)
+        // Serialize cold reboot operations for registered racks.
         let mut rack_guards: Vec<OwnedMutexGuard<()>> = Vec::new();
         for rack_id in &distinct_rack_ids {
             if let Some(rack) = self.rack_manager.find_rack(rack_id) {
@@ -340,10 +340,10 @@ impl RackManagerServiceImpl {
         Ok(cold_reboot_response(batch, total_nodes, total_nodes, 0))
     }
 
-    /// Classifies each device by node type and materializes the handles the
-    /// worker needs. Any device with an unknown type, or that cannot be built,
-    /// is recorded as a per-node failure in `batch`; if *any* device fails, the
-    /// whole admission is rejected (returns `Err`) so no partial reboot runs.
+    /// Resolves each device's enum or descriptor selector and builds the handles
+    /// the worker needs. Records invalid selectors and construction errors as
+    /// per-node failures in `batch`. Returns `Err` if any device fails, before
+    /// the caller reserves nodes or starts power operations.
     async fn build_cold_reboot_targets(
         &self,
         devices: Vec<rm::NodeInfo>,
@@ -365,21 +365,31 @@ impl RackManagerServiceImpl {
             });
         };
 
-        for device in &devices {
+        for mut device in devices {
             let node_id = device.node_id.clone();
-            let kind = match proto_node_type_to_domain(device.r#type.unwrap_or(0)) {
-                Some(node_type) => node_type.kind(),
-                None => {
-                    fail(batch, &node_id, "unknown or unsupported node type".into());
-                    had_error = true;
-                    continue;
-                }
+
+            // The NVUE constructor needs enum values for descriptor-based switches.
+            let Ok(node_type) = normalize_node_info(&mut device) else {
+                fail(batch, &node_id, "unknown or unsupported node type".into());
+
+                had_error = true;
+                continue;
             };
 
-            match kind {
+            if node_type == NodeType::ComputeLp30Nvidia {
+                fail(
+                    batch,
+                    &node_id,
+                    "LP30 compute trays do not support rack cold reboot".into(),
+                );
+                had_error = true;
+                continue;
+            }
+
+            match node_type.kind() {
                 NodeKind::Powershelf => {
                     match build_ephemeral_power_node(
-                        device,
+                        &device,
                         &self.hardware_profiles,
                         self.insecure_bmc,
                     ) {
@@ -392,7 +402,7 @@ impl RackManagerServiceImpl {
                 }
                 NodeKind::Compute => {
                     match build_ephemeral_power_node(
-                        device,
+                        &device,
                         &self.hardware_profiles,
                         self.insecure_bmc,
                     ) {
@@ -407,11 +417,15 @@ impl RackManagerServiceImpl {
                     // Switch trays need a BMC handle (reachability gating) and a
                     // separate NVUE handle (NVOS readiness gating). Require both.
                     let bmc = build_ephemeral_power_node(
-                        device,
+                        &device,
                         &self.hardware_profiles,
                         self.insecure_bmc,
                     );
-                    let nvue = self.build_ephemeral_switch(device, domain.as_deref()).await;
+
+                    let nvue = self
+                        .build_ephemeral_switch(&device, domain.as_deref())
+                        .await;
+
                     match (bmc, nvue) {
                         (Ok(node), Ok(switch)) => {
                             switch_bmcs.push(NamedNode { id: node_id, node });
@@ -1059,15 +1073,8 @@ async fn sleep_cancellable(dur: Duration, cancel: &CancellationToken) {
 mod tests {
     use super::*;
 
-    use std::collections::HashMap;
-    use std::path::PathBuf;
-    use std::sync::Mutex;
-
     use super::super::server::SwitchTlsRoots;
-    use crate::orchestrator::job_tracker::JobTracker;
-    use crate::orchestrator::rack_manager::RackManager;
-    use crate::persistence::Backends;
-    use crate::transport::ssh::SshUploadOptions;
+    use crate::api::grpc::node_type_resolver::domain_node_type_to_descriptor;
 
     const RACK: &str = "rack-01";
 
@@ -1079,31 +1086,11 @@ mod tests {
 
     fn test_service() -> RackManagerServiceImpl {
         RackManagerServiceImpl {
-            rack_manager: Arc::new(RackManager::new()),
-            job_tracker: Arc::new(JobTracker::new()),
-            firmware_download_cancellations: Arc::new(Mutex::new(HashMap::new())),
-            backends: Backends::memory(),
-            firmware_dir: PathBuf::from("firmware"),
-            artifact_require_sha256: false,
-            insecure_bmc: true,
-            artifact_download_policy:
-                crate::api::grpc::artifact_download::ArtifactDownloadPolicy::default(),
             switch_tls_roots: SwitchTlsRoots {
                 insecure_switch: true,
                 ..SwitchTlsRoots::default()
             },
-            sftp_upload_options: SshUploadOptions::default(),
-            nmx_gateway_id: crate::libnmxc::DEFAULT_NMX_C_GATEWAY_ID.to_owned(),
-            expected_inventory_catalog: crate::config::ExpectedInventoryCatalog::default(),
-            workflow_timings: crate::config::WorkflowTimings::default(),
-            recovery_profiles: crate::config::RecoveryProfiles::default(),
-            fabric_operations: std::sync::Arc::new(Default::default()),
-            fabric_layout_catalog: std::sync::Arc::new(
-                crate::config::fabric_layout::FabricLayoutCatalog::default(),
-            ),
-            hardware_profiles: std::sync::Arc::new(
-                crate::config::hardware_profiles::HardwareProfileCatalog::built_in().unwrap(),
-            ),
+            ..RackManagerServiceImpl::new_for_test()
         }
     }
 
@@ -1180,28 +1167,231 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_unknown_node_type() {
+    async fn descriptor_nodes_reach_busy_admission() {
+        use librms::protos::rack_manager::rack_manager_server::RackManager;
+
+        for (compute_type, shelf_type, switch_type) in [
+            (
+                NodeType::ComputeGb200Wiwynn,
+                NodeType::PowershelfGb200Liteon,
+                NodeType::SwitchGb200Nvidia,
+            ),
+            (
+                NodeType::ComputeGb200Dell,
+                NodeType::PowershelfGb200Liteon,
+                NodeType::SwitchGb200Nvidia,
+            ),
+            (
+                NodeType::ComputeGb300Supermicro,
+                NodeType::PowershelfGb300Delta,
+                NodeType::SwitchGb300Nvidia,
+            ),
+            (
+                NodeType::ComputeVrnvl72Nvidia,
+                NodeType::PowershelfVrnvl72Liteon,
+                NodeType::SwitchVrnvl72Nvidia,
+            ),
+            (
+                NodeType::ComputeVrnvl72Nvidia,
+                NodeType::PowershelfVrnvl72Delta,
+                NodeType::SwitchVrnvl72Nvidia,
+            ),
+            (
+                NodeType::ComputeGb200Nvidia,
+                NodeType::PowershelfGb200Liteon,
+                NodeType::SwitchGb200Nvidia,
+            ),
+        ] {
+            for proto_type in [None, Some(rm::NodeType::Unspecified as i32)] {
+                let svc = test_service();
+
+                // Keep the first node busy to verify target preparation without power operations.
+                let hold = svc
+                    .job_tracker
+                    .create_job_if_node_idle(RACK, "c-01", JobType::FirmwareUpdate)
+                    .expect("reserve c-01");
+
+                let mut nodes = vec![
+                    compute_node("c-01"),
+                    powershelf_node("ps-01"),
+                    switch_node("sw-01"),
+                ];
+
+                for (node, node_type) in
+                    nodes
+                        .iter_mut()
+                        .zip([compute_type, shelf_type, switch_type])
+                {
+                    node.r#type = proto_type;
+                    node.node_descriptor = Some(domain_node_type_to_descriptor(node_type));
+                }
+
+                let response = RackManager::execute_cold_reboot(&svc, reboot_request(nodes))
+                    .await
+                    .unwrap()
+                    .into_inner();
+
+                let batch = response.response.unwrap();
+
+                assert_eq!(batch.status, failure());
+                assert!(batch.job_id.is_empty());
+
+                assert!(
+                    batch.message.contains(hold.id().as_ref()),
+                    "{compute_type}/{shelf_type}, type={proto_type:?}: {batch:?}"
+                );
+
+                assert!(batch.node_results.is_empty());
+
+                let stats = batch.stats.unwrap();
+
+                assert_eq!(stats.total_nodes, 3);
+                assert_eq!(stats.failed_nodes, 3);
+                assert_eq!(stats.successful_nodes, 0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_mixed_rack_with_lp30_before_reserving_any_node() {
+        for proto_type in [None, Some(rm::NodeType::Unspecified as i32)] {
+            let svc = test_service();
+            let mut lp30 = compute_node("lp30-01");
+            lp30.r#type = proto_type;
+            lp30.node_descriptor =
+                Some(domain_node_type_to_descriptor(NodeType::ComputeLp30Nvidia));
+
+            let batch = svc
+                .handle_execute_cold_reboot(reboot_request(vec![
+                    compute_node("c-01"),
+                    switch_node("sw-01"),
+                    powershelf_node("ps-01"),
+                    lp30,
+                ]))
+                .await
+                .unwrap()
+                .into_inner()
+                .response
+                .unwrap();
+
+            assert_eq!(batch.status, failure());
+            assert!(batch.job_id.is_empty());
+            let stats = batch.stats.unwrap();
+            assert_eq!(
+                (
+                    stats.total_nodes,
+                    stats.successful_nodes,
+                    stats.failed_nodes
+                ),
+                (4, 0, 4)
+            );
+            assert_eq!(batch.node_results.len(), 1);
+            let result = &batch.node_results[0];
+            assert_eq!(result.node_id, "lp30-01");
+            assert_eq!(result.status, failure());
+            assert_eq!(
+                result.error_message,
+                "LP30 compute trays do not support rack cold reboot"
+            );
+            for node in ["c-01", "sw-01", "ps-01", "lp30-01"] {
+                let reservation = svc
+                    .job_tracker
+                    .create_job_if_node_idle(RACK, node, JobType::ColdRebootSequence)
+                    .expect("rejected requests must leave every node unreserved");
+                assert!(svc.job_tracker.remove_queued_job(reservation.id().as_ref()));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn concrete_enum_takes_precedence_over_descriptor() {
+        use librms::protos::rack_manager::rack_manager_server::RackManager;
+
         let svc = test_service();
-        // A device with an unspecified/unknown type must be rejected, and the
-        // whole admission fails fast without reserving anything.
-        let mut bad = compute_node("x-01");
-        bad.r#type = Some(0);
-        let resp = svc
-            .handle_execute_cold_reboot(reboot_request(vec![bad]))
+
+        let hold = svc
+            .job_tracker
+            .create_job_if_node_idle(RACK, "c-01", JobType::FirmwareUpdate)
+            .expect("reserve c-01");
+
+        let mut compute = compute_node("c-01");
+
+        compute.node_descriptor = Some(domain_node_type_to_descriptor(
+            NodeType::PowershelfVrnvl72Delta,
+        ));
+
+        let response = RackManager::execute_cold_reboot(
+            &svc,
+            reboot_request(vec![
+                compute,
+                powershelf_node("ps-01"),
+                switch_node("sw-01"),
+            ]),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+
+        let batch = response.response.unwrap();
+
+        assert_eq!(batch.status, failure());
+        assert!(batch.job_id.is_empty());
+        assert!(batch.message.contains(hold.id().as_ref()), "{batch:?}");
+        assert!(batch.node_results.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rejects_unknown_node_type() {
+        use librms::protos::rack_manager::rack_manager_server::RackManager;
+
+        let valid_descriptor = domain_node_type_to_descriptor(NodeType::ComputeGb200Wiwynn);
+        let mut unsupported_descriptor = valid_descriptor.clone();
+        unsupported_descriptor
+            .attributes
+            .insert("vendor".into(), "unsupported".into());
+
+        for (proto_type, descriptor) in [
+            (None, None),
+            (Some(rm::NodeType::Unspecified as i32), None),
+            (Some(999), Some(valid_descriptor)),
+            (None, Some(rm::NodeDescriptor::default())),
+            (None, Some(unsupported_descriptor)),
+        ] {
+            let svc = test_service();
+            let mut bad = compute_node("x-01");
+            bad.r#type = proto_type;
+            bad.node_descriptor = descriptor;
+
+            let response = RackManager::execute_cold_reboot(
+                &svc,
+                reboot_request(vec![powershelf_node("ps-01"), bad, switch_node("sw-01")]),
+            )
             .await
             .unwrap()
             .into_inner();
-        let batch = resp.response.unwrap();
-        assert_eq!(batch.status, failure());
-        assert!(batch.job_id.is_empty());
-        assert!(
-            batch
-                .node_results
-                .iter()
-                .any(|n| n.node_id == "x-01" && n.status == failure()),
-            "expected x-01 to be reported as failed: {:?}",
-            batch.node_results
-        );
+
+            let batch = response.response.unwrap();
+
+            assert_eq!(batch.status, failure());
+            assert!(batch.job_id.is_empty());
+            assert_eq!(batch.node_results.len(), 1);
+            assert_eq!(batch.node_results[0].node_id, "x-01");
+            assert_eq!(batch.node_results[0].status, failure());
+
+            assert_eq!(
+                batch.node_results[0].error_message,
+                "unknown or unsupported node type"
+            );
+
+            for node in ["ps-01", "x-01", "sw-01"] {
+                let reservation = svc
+                    .job_tracker
+                    .create_job_if_node_idle(RACK, node, JobType::ColdRebootSequence)
+                    .expect("rejected requests must not reserve nodes");
+
+                assert!(svc.job_tracker.remove_queued_job(reservation.id().as_ref()));
+            }
+        }
     }
 
     #[tokio::test]

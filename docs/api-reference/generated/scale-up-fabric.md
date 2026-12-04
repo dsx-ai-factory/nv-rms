@@ -9,6 +9,8 @@ Configure and inspect the scale-up fabric manager on switches.
 | [`ConfigureScaleUpFabricManager`](#configurescaleupfabricmanager) | Synchronous | ConfigureScaleUpFabricManager performs complete ScaleUpFabricManager configuration on a switch. |
 | [`GetScaleUpFabricStatus`](#getscaleupfabricstatus) | Synchronous | GetScaleUpFabricStatus synchronously inspects the fabric without changing anything and returns the observed scale-up configuration: per-switch state, topology, and static configuration reported by the fabric manager. |
 | [`InspectScaleUpFabrics`](#inspectscaleupfabrics) | Synchronous | InspectScaleUpFabrics discovers enabled controllers and reports their live compute and switch members, control-plane state, and sampled component status. |
+| [`BatchSetScaleUpFabricLinkConfig`](#batchsetscaleupfabriclinkconfig) | Synchronous | BatchSetScaleUpFabricLinkConfig synchronously sets and saves administrative link states on caller-supplied switches. |
+| [`BatchGetScaleUpFabricLinkConfig`](#batchgetscaleupfabriclinkconfig) | Synchronous | BatchGetScaleUpFabricLinkConfig synchronously reads effective administrative states for all supported fabric link interfaces on each supplied switch. |
 | [`BatchResetSwitchSdnFactoryDefault`](#batchresetswitchsdnfactorydefault) | Asynchronous, parent and child jobs | BatchResetSwitchSdnFactoryDefault submits asynchronous SDN factory-default resets. |
 | [`BatchSetScaleUpFabricState`](#batchsetscaleupfabricstate) | Synchronous | BatchSetScaleUpFabricState synchronously sets ScaleUpFabric state and saves config across all supplied switches. |
 | [`BatchGetScaleUpFabricServiceStatus`](#batchgetscaleupfabricservicestatus) | Synchronous | BatchGetScaleUpFabricServiceStatus retrieves cluster health and fabric-manager status for a caller-supplied list of switches using switch Rest APIs. |
@@ -40,7 +42,7 @@ This is the single-switch version. For declarative configuration of a whole fabr
 | Field | Type | Description |
 | --- | --- | --- |
 | `node` | [`NodeInfo`](types-rack-manager.md#nodeinfo) | Target switch identity and direct connection information |
-| `topology_type` | `string` | Topology to be set for ScaleUpFabric |
+| `topology_type` | `string` | Topology to be set for ScaleUpFabric. Required, and the reserved value "unknown" is rejected. The value is written verbatim into a fabric manager configuration file, so it must be a single unquoted literal: no control characters and none of the characters \ ' " # ; . Unlike rack_manager_v2.ScaleUpFabricConfig.topology_type, this field is not trimmed, so surrounding whitespace is rejected rather than removed. Requests that violate any of these rules are refused before the switch is contacted. |
 | `domain` | optional `string` | Optional site selector; defaults to --default-switch-domain when unset. |
 
 **Response:** [`ConfigureScaleUpFabricManagerResponse`](types-rack-manager.md#configurescaleupfabricmanagerresponse)
@@ -232,10 +234,6 @@ grpcurl $RMS_GRPCURL_FLAGS \
 
 InspectScaleUpFabrics discovers enabled controllers and reports their live compute and switch members, control-plane state, and sampled component status. Compute BMCs provide physical identities for correlating observed GPUs with caller node IDs; compute hosts are not configured or tested. No devices are changed. Results do not verify a desired configuration, end-to-end communication, or bandwidth.
 
-<Warning>
-This server returns UNIMPLEMENTED for live multi-fabric inspection.
-</Warning>
-
 | Property | Value |
 | --- | --- |
 | Execution | **Synchronous.** The response carries the full result. |
@@ -247,7 +245,7 @@ This server returns UNIMPLEMENTED for live multi-fabric inspection.
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `nodes` | [`NodeSet`](types-rack-manager.md#nodeset) | Include the switches to inspect and, optionally, compute trays to identify in the results. At least one switch is required. Node IDs must be nonempty and unique. RMS uses NodeInfo.type when set to a value other than NODE_TYPE_UNSPECIFIED. Otherwise, RMS uses node_descriptor to identify the node's role. Unknown or unsupported node roles are rejected. Each switch needs host_endpoint and credentials. Each compute entry represents one tray and needs bmc_endpoint and credentials to read chassis and tray positions. RMS reads compute BMCs for discovery; it does not configure compute hosts. Without compute entries, RMS cannot match observed computes to caller node IDs. Unresolved nodes are reported as collection errors rather than silently omitted. |
+| `nodes` | [`NodeSet`](types-rack-manager.md#nodeset) | Include the switches to inspect and, optionally, compute trays to identify in the results. At least one switch is required. Node IDs must be nonempty and unique. RMS uses NodeInfo.type when set to a value other than NODE_TYPE_UNSPECIFIED. Otherwise, RMS uses node_descriptor to identify the node's role. Unknown or unsupported node roles are rejected. Each switch needs host_endpoint and credentials. Each compute entry represents one tray and needs bmc_endpoint and credentials to read chassis and tray positions. RMS reads compute BMCs for discovery; it does not configure compute hosts. Compute entries are optional. Without them, RMS does not match GPU observations to caller node IDs. Those GPUs appear in each fabric's unassociated_devices; omitting compute entries is not an error. When compute entries are supplied, failed or ambiguous matches appear in inspection_errors or discovery_errors. |
 | `domain` | optional `string` | Selects the CA and RMS client credentials for all switches in this request. If omitted, RMS uses --default-switch-domain. TLS server-name verification uses each endpoint's identity or the configured DNS override, not this value. |
 
 **Response:** [`InspectScaleUpFabricsResponse`](types-rack-manager.md#inspectscaleupfabricsresponse)
@@ -261,7 +259,8 @@ This server returns UNIMPLEMENTED for live multi-fabric inspection.
 
 **Errors:** Refer to [Conventions](../conventions.md#error-handling) for how RMS reports failures. This RPC also returns these gRPC errors:
 
-- `UNIMPLEMENTED`: Live multi-fabric inspection is not implemented by this server.
+- `INVALID_ARGUMENT`: The grpc-timeout metadata is malformed.
+- `DEADLINE_EXCEEDED`: The grpc-timeout leaves no time for inspection.
 
 <Accordion title="Example request">
 
@@ -331,6 +330,227 @@ grpcurl $RMS_GRPCURL_FLAGS \
   "domain": "<domain>"
 }' \
   "$RMS_ADDR" rack_manager.RackManager/InspectScaleUpFabrics
+```
+
+</Accordion>
+
+## BatchSetScaleUpFabricLinkConfig
+
+`rack_manager.RackManager/BatchSetScaleUpFabricLinkConfig`
+
+BatchSetScaleUpFabricLinkConfig synchronously sets and saves administrative link states on caller-supplied switches. Only selected interfaces' applied link states change. Saving persists the switch's complete applied configuration, including any unsaved changes outside the selected interfaces. Each switch uses at most 1 configuration revision and succeeds or fails independently. Matching applied and saved settings require no writes.
+
+<Warning>
+This server returns UNIMPLEMENTED without validating the request or contacting switches.
+</Warning>
+
+| Property | Value |
+| --- | --- |
+| Execution | **Synchronous.** The response carries the full result. |
+| Target | **Caller-supplied nodes.** The request carries each node's endpoints and credentials, and RMS does not store them. |
+| Behavior details | [Operations guide](../../operations/switch-management.md) |
+| Protobuf reference | [`BatchSetScaleUpFabricLinkConfig`](/rms/api-reference/protobuf-reference/rack-manager/rack-manager/rack-manager-batch-set-scale-up-fabric-link-config) |
+
+**Request:** [`BatchSetScaleUpFabricLinkConfigRequest`](types-rack-manager.md#batchsetscaleupfabriclinkconfigrequest)
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `switches` | repeated [`ScaleUpFabricSwitchLinkConfig`](types-rack-manager.md#scaleupfabricswitchlinkconfig) | At least 1 switch, with unique node IDs. Each entry supplies that switch's connection information and link settings; settings may differ between switches. |
+| `domain` | optional `string` | Switch certificate domain; uses the server's configured default when absent. |
+
+**Response:** [`BatchSetScaleUpFabricLinkConfigResponse`](types-rack-manager.md#batchsetscaleupfabriclinkconfigresponse)
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `response` | [`NodeBatchResponse`](types-rack-manager.md#nodebatchresponse) | response.job_id is unused and left empty. |
+
+**Errors:** Refer to [Conventions](../conventions.md#error-handling) for how RMS reports failures. This RPC also returns these gRPC errors:
+
+- `UNIMPLEMENTED`: Batch link configuration is not implemented by this server.
+
+<Accordion title="Example request">
+
+Replace each `<placeholder>` with a real value. Define `RMS_GRPCURL_FLAGS` and `RMS_ADDR` as described in [Getting started](../getting-started.md#call-an-rpc-with-grpcurl).
+
+```bash
+grpcurl $RMS_GRPCURL_FLAGS \
+  -d '{
+  "switches": [
+    {
+      "node": {
+        "node_id": "<node_id>",
+        "rack_id": "<rack_id>",
+        "type": "COMPUTE_GB200_NVIDIA",
+        "bmc_endpoint": {
+          "interface": {
+            "ip_address": "<ip_address>",
+            "mac_address": "<mac_address>",
+            "host_name": "<host_name>"
+          },
+          "port": 0,
+          "credentials": {
+            "user_pass": {
+              "username": "<username>",
+              "password": "<password>"
+            }
+          }
+        },
+        "host_endpoint": {
+          "interface": {
+            "ip_address": "<ip_address>",
+            "mac_address": "<mac_address>",
+            "host_name": "<host_name>"
+          },
+          "port": 0,
+          "credentials": {
+            "user_pass": {
+              "username": "<username>",
+              "password": "<password>"
+            }
+          }
+        },
+        "node_descriptor": {
+          "attributes": {
+            "<key>": "<attributes>"
+          }
+        },
+        "additional_host_endpoints": [
+          {
+            "interface": {
+              "ip_address": "<ip_address>",
+              "mac_address": "<mac_address>",
+              "host_name": "<host_name>"
+            },
+            "port": 0,
+            "credentials": {
+              "user_pass": {
+                "username": "<username>",
+                "password": "<password>"
+              }
+            }
+          }
+        ]
+      },
+      "links": [
+        {
+          "interface_ids": [
+            "<interface_ids>"
+          ],
+          "state": "SCALE_UP_FABRIC_LINK_STATE_UP"
+        }
+      ]
+    }
+  ],
+  "domain": "<domain>"
+}' \
+  "$RMS_ADDR" rack_manager.RackManager/BatchSetScaleUpFabricLinkConfig
+```
+
+</Accordion>
+
+## BatchGetScaleUpFabricLinkConfig
+
+`rack_manager.RackManager/BatchGetScaleUpFabricLinkConfig`
+
+BatchGetScaleUpFabricLinkConfig synchronously reads effective administrative states for all supported fabric link interfaces on each supplied switch. Callers do not provide interface IDs. No configuration is changed. Administrative state does not establish operational connectivity or health.
+
+<Warning>
+In the example, use a switch type such as SWITCH_GB200_NVIDIA and omit node_descriptor, or omit type and supply a switch node_descriptor. Set host_endpoint to the NVUE management IP and provide username/password credentials. Omit bmc_endpoint and additional_host_endpoints for this read.
+</Warning>
+
+| Property | Value |
+| --- | --- |
+| Execution | **Synchronous.** The response carries the full result. |
+| Target | **Caller-supplied nodes.** The request carries each node's endpoints and credentials, and RMS does not store them. |
+| Behavior details | [Operations guide](../../operations/switch-management.md) |
+| Protobuf reference | [`BatchGetScaleUpFabricLinkConfig`](/rms/api-reference/protobuf-reference/rack-manager/rack-manager/rack-manager-batch-get-scale-up-fabric-link-config) |
+
+**Request:** [`BatchGetScaleUpFabricLinkConfigRequest`](types-rack-manager.md#batchgetscaleupfabriclinkconfigrequest)
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `nodes` | [`NodeSet`](types-rack-manager.md#nodeset) | Nonempty switch inventory with unique node IDs. |
+| `domain` | optional `string` | Switch certificate domain; uses the server's configured default when absent. |
+
+**Response:** [`BatchGetScaleUpFabricLinkConfigResponse`](types-rack-manager.md#batchgetscaleupfabriclinkconfigresponse)
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `response` | [`NodeBatchResponse`](types-rack-manager.md#nodebatchresponse) | Per-switch read results; response.job_id is empty. |
+| `switch_statuses` | repeated [`ScaleUpFabricSwitchLinkStatus`](types-rack-manager.md#scaleupfabricswitchlinkstatus) | Successfully read switches; failed reads appear only in response.node_results. |
+
+**Errors:** Refer to [Conventions](../conventions.md#error-handling) for how RMS reports failures. This RPC also returns these gRPC errors:
+
+- `INVALID_ARGUMENT`: The switch inventory is absent or empty, or a node ID is blank or duplicated. RMS rejects the batch before contacting any switch.
+
+<Accordion title="Example request">
+
+Replace each `<placeholder>` with a real value. Define `RMS_GRPCURL_FLAGS` and `RMS_ADDR` as described in [Getting started](../getting-started.md#call-an-rpc-with-grpcurl).
+
+```bash
+grpcurl $RMS_GRPCURL_FLAGS \
+  -d '{
+  "nodes": {
+    "nodes": [
+      {
+        "node_id": "<node_id>",
+        "rack_id": "<rack_id>",
+        "type": "COMPUTE_GB200_NVIDIA",
+        "bmc_endpoint": {
+          "interface": {
+            "ip_address": "<ip_address>",
+            "mac_address": "<mac_address>",
+            "host_name": "<host_name>"
+          },
+          "port": 0,
+          "credentials": {
+            "user_pass": {
+              "username": "<username>",
+              "password": "<password>"
+            }
+          }
+        },
+        "host_endpoint": {
+          "interface": {
+            "ip_address": "<ip_address>",
+            "mac_address": "<mac_address>",
+            "host_name": "<host_name>"
+          },
+          "port": 0,
+          "credentials": {
+            "user_pass": {
+              "username": "<username>",
+              "password": "<password>"
+            }
+          }
+        },
+        "node_descriptor": {
+          "attributes": {
+            "<key>": "<attributes>"
+          }
+        },
+        "additional_host_endpoints": [
+          {
+            "interface": {
+              "ip_address": "<ip_address>",
+              "mac_address": "<mac_address>",
+              "host_name": "<host_name>"
+            },
+            "port": 0,
+            "credentials": {
+              "user_pass": {
+                "username": "<username>",
+                "password": "<password>"
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "domain": "<domain>"
+}' \
+  "$RMS_ADDR" rack_manager.RackManager/BatchGetScaleUpFabricLinkConfig
 ```
 
 </Accordion>
@@ -960,7 +1180,11 @@ grpcurl $RMS_GRPCURL_FLAGS \
         "key": "<key>",
         "value": "<value>"
       }
-    ]
+    ],
+    "ha_config": {
+      "selection_strategy": "HA_SELECTION_STRATEGY_DEFAULT",
+      "size": 0
+    }
   },
   "layout": {
     "fabrics": [

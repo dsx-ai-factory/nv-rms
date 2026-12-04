@@ -15,8 +15,9 @@ mod controller;
 #[cfg(test)]
 pub(crate) mod test_support;
 
-pub(crate) use crate::libnmxc::managed_config::validate_static_config_value;
-pub(crate) use controller::validate_static_config_key;
+pub(crate) use crate::libnmxc::managed_config::{
+    validate_static_config_key, validate_static_config_value,
+};
 
 pub use calculation::{FabricGrouping, FabricLinkCalculation};
 pub use controller::{FabricControllerRule, FabricStaticConfigAction, FabricStaticConfigTarget};

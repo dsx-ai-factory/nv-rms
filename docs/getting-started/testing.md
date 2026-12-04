@@ -64,6 +64,10 @@ cargo test --release --test tracing_export
 cargo test --lib
 ```
 
+Reconciliation tests inject controller and SSH failures, and identity deadline
+coverage advances Tokio's paused clock. Upload timeout coverage checks the
+actual HTTP request's configured deadline without waiting for that deadline.
+
 ## Integration tests
 
 | Binary | Command | What it covers |
@@ -74,6 +78,11 @@ cargo test --lib
 | `mockup_server_test` | `cargo test --test mockup_server_test` | Redfish-simulator and service-facing tests for TLS startup, JSON serving, multi-port binding, action validation, firmware task simulation, and node APIs. |
 | `persistence` | `cargo test --test persistence` | Cross-backend behavioral tests for the firmware-object store. The memory backend always runs; the Postgres backend requires `DATABASE_URL` (and panics otherwise). Filter with `memory::` to run only the memory backend. |
 | `tracing_export` | `cargo test --test tracing_export` | Exports spans through RMS's logging setup to a TLS gRPC Collector and checks partial-success handling: the rejected-span counter, a bounded warning that honors the log filter, and no Collector-supplied text in RMS output. |
+
+The four GB200 firmware-object apply tests load a temporary copy of the shipped
+hardware profile with short polling intervals and activation/verification waits.
+They still activate firmware and run post-activation version verification.
+The production profile and the other integration tests keep their normal settings.
 
 ### The Redfish simulator
 
@@ -93,17 +102,16 @@ sessions - matching production, where each node talks to a different BMC.
 
 | Benchmark | What it measures |
 | --- | --- |
-| `add_nodes` | gRPC + rack/node registration throughput (no Redfish calls). |
-| `concurrent_power_state` | N parallel `GetPowerState` RPCs, each hitting a unique BMC over HTTPS. |
-| `concurrent_firmware_inventory` | N parallel firmware-inventory queries (~20 sequential GETs per node). |
-| `parallel_firmware_updates` | Async firmware job lifecycle: concurrent uploads + task polling + status tracking. |
+| `concurrent_batch_power_state` | N parallel one-node `BatchGetPowerState` RPCs, each hitting a unique BMC over HTTPS. |
+| `concurrent_batch_firmware_inventory` | N parallel one-node `BatchGetFirmwareInventory` queries (~20 sequential GETs per node). |
+| `parallel_batch_firmware_updates` | One-node `BatchUpdateFirmware` jobs: concurrent uploads + task polling + status tracking. |
 
 ```bash
 # Run all benchmarks
 cargo bench
 
 # Run a specific benchmark
-cargo bench --bench scale -- "concurrent_power_state"
+cargo bench --bench scale -- "concurrent_batch_power_state"
 
 # List all benchmarks
 cargo bench --bench scale -- --list

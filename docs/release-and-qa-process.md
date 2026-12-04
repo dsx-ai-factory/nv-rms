@@ -24,18 +24,20 @@ release.
 | --- | --- | --- |
 | `vX.Y.0` | Final monthly minor release | `v0.12.0` |
 | `vX.Y.Z` where `Z > 0` | Final patch release | `v0.12.1` |
-| `vX.Y.Z-rcN` | Release candidate awaiting final approval | `v0.12.0-rc2` |
+| `vX.Y.Z-rc.N` | Release candidate awaiting final approval | `v0.13.0-rc.1` |
 
-Release-candidate numbers begin with `rc1` and increase whenever the candidate
+Release-candidate numbers begin with `rc.1` and increase whenever the candidate
 source or artifacts change. Every RC tag identifies a distinct candidate; tags
-are immutable and are never moved or reused. A final release drops the `-rcN`
-suffix while retaining the approved `X.Y.Z` version.
+are immutable and are never moved or reused. A final release drops the `-rc.N`
+suffix while retaining the approved `X.Y.Z` version. An RC tag publishes its own
+image `vX.Y.Z-rc.N` and chart `X.Y.Z-rc.N`.
 
 ## Monthly release flow
 
 1. NVIDIA prepares a versioned release candidate and completes the planned
    validation for that release.
-1. QA approves the exact source and artifacts selected for publication.
+1. QA approves the exact source and candidate artifacts. The final release tag
+   rebuilds the artifacts from that approved source.
 1. NVIDIA opens a public pull request containing the approved release content.
 1. The pull request completes the required public checks and review.
 1. NVIDIA merges the pull request and publishes the corresponding final release.
@@ -70,7 +72,7 @@ other significant issue.
 
 Each patch goes through validation appropriate to its changes:
 
-1. NVIDIA prepares a `vX.Y.Z-rcN` patch candidate.
+1. NVIDIA prepares a `vX.Y.Z-rc.N` patch candidate.
 1. QA validates the candidate source and artifacts, including the affected
    regression and upgrade paths when applicable.
 1. Any candidate change receives a new RC number and the affected validation is
@@ -118,12 +120,11 @@ Within a major version, existing clients and configurations can continue using
 these interfaces. New optional functionality may be added in a
 backward-compatible way.
 
-The Helm chart has an independent `MAJOR.MINOR.PATCH` version. Compatibility of
-documented Helm values and templates is governed by the **chart major version**,
-not the RMS application major version. A breaking value rename or removal, or a
-removed template, requires a new chart major version. Chart and RMS major
-versions do not need to match. See [Kubernetes deployment
-versioning](deployment/kubernetes.md#versioning) for the two version axes.
+The Helm chart version is the RMS release version without the `v`, so the
+**RMS major version** also governs compatibility of documented Helm values and
+templates. A breaking value rename or removal, or a removed template, requires
+a new major version. See [Kubernetes deployment
+versioning](deployment/kubernetes.md#versioning) for how builds are versioned.
 
 ### Interfaces not covered by the guarantee
 
@@ -147,7 +148,7 @@ and each applicable artifact, including:
 
 - the RMS application tag and final commit,
 - the container image digest,
-- the independently versioned Helm chart version,
+- the Helm chart version, which is the RMS version without the `v`,
 - the bundled or separately published NVFWUPD version,
 - the compatible NICo version or version range, and
 - the software bill of materials (SBOM) or its published location.

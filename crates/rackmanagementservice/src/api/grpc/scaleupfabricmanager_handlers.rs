@@ -29,12 +29,14 @@ use std::time::Duration;
 
 use futures::future::join_all;
 use librms::protos::rack_manager as rm;
+use nvue_client::interface::{InterfaceCollection, InterfaceLinkState};
 use tokio_util::sync::CancellationToken;
 
 use super::server::RackManagerServiceImpl;
 use crate::api::grpc::conversions::{flatten_node_info, proto_node_type_to_domain};
 use crate::domain::node::{NodeKind, NodeType};
 use crate::domain::rack::NodeConfig;
+use crate::libnmxc::managed_config::{StaticConfigEntry, validate_static_config_value};
 use crate::libnmxc::{
     Endpoint, NMX_C_FM_CONFIG_FILE, NMX_C_TOPOLOGY_KEY, Nmxc, NmxcClientPool, NmxcError,
     NmxcTlsConfig, find_static_config_value,
@@ -48,9 +50,39 @@ use crate::utilities::special_purpose_ip::{PrivateUse, is_special_purpose_ip};
 use crate::utilities::url::grpc_target_uri;
 
 mod handlers_v2;
+mod link_config;
 mod sdn_reset;
 
 pub(super) use handlers_v2::normalize_v2_node_set;
+
+/// Distinguishes absent link state from an unknown or ambiguous NVUE state.
+fn explicit_link_state(
+    collection: &InterfaceCollection,
+    id: &str,
+) -> std::result::Result<Option<InterfaceLinkState>, String> {
+    let Some(state) = collection
+        .get(id)
+        .and_then(|interface| interface.link.state.as_ref())
+    else {
+        return Ok(None);
+    };
+
+    if state.is_empty() {
+        return Ok(None);
+    }
+
+    if state.len() == 1 && state.contains_key("up") {
+        return Ok(Some(InterfaceLinkState::Up));
+    }
+
+    if state.len() == 1 && state.contains_key("down") {
+        return Ok(Some(InterfaceLinkState::Down));
+    }
+
+    Err(format!(
+        "interface '{id}' reports unknown or ambiguous administrative state"
+    ))
+}
 
 // ── NMX controller helpers ────────────────────────────────────────────
 
@@ -68,6 +100,28 @@ const NMX_CONTROLLER_READY_POLL_DELAY: Duration = Duration::ZERO;
 
 #[cfg(not(test))]
 const NMX_CONTROLLER_READY_POLL_DELAY: Duration = Duration::from_secs(10);
+
+#[derive(Debug, thiserror::Error)]
+#[error("NMX-C Hello version mismatch (sent {major_version}.{minor_version})")]
+struct NmxHelloVersionMismatch {
+    major_version: i32,
+    minor_version: i32,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum NmxControllerConnectError {
+    #[error("NMX Controller Hello failed: {0}")]
+    HelloVersionMismatch(NmxHelloVersionMismatch),
+
+    #[error("{0}")]
+    Other(String),
+}
+
+impl From<String> for NmxControllerConnectError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NmxSetStaticConfigResult {
@@ -378,15 +432,15 @@ async fn call_nmx_set_static_config(
     }
 
     // Use the NMX client to set the topology directly.
-    let set_returned_err = match client
-        .set_static_config(
-            NMX_C_FM_CONFIG_FILE,
-            NMX_C_TOPOLOGY_KEY,
-            topology,
-            gateway_id,
-        )
-        .await
-    {
+    let topology_entry = match StaticConfigEntry::topology(topology) {
+        Ok(entry) => entry,
+        Err(error) => {
+            tracing::error!(topology, %error, "invalid topology value");
+            return NmxSetStaticConfigResult::Failed;
+        }
+    };
+
+    let set_returned_err = match client.set_static_config(&topology_entry, gateway_id).await {
         Ok(_) => {
             tracing::info!(
                 config_file_name = NMX_C_FM_CONFIG_FILE,
@@ -460,11 +514,13 @@ async fn call_nmx_set_static_config(
 /// error after applying the requested value.
 async fn set_nmx_static_config(
     client: &mut dyn Nmxc,
-    config_file_name: &str,
-    key: &str,
-    desired_value: &str,
+    entry: &StaticConfigEntry,
     gateway_id: &str,
 ) -> NmxSetStaticConfigResult {
+    let config_file_name = entry.config_file_name();
+    let key = entry.key();
+    let desired_value = entry.value();
+
     let previous_value =
         get_nmx_static_config_value(client, config_file_name, key, gateway_id).await;
 
@@ -479,10 +535,7 @@ async fn set_nmx_static_config(
         return NmxSetStaticConfigResult::AlreadyConfigured;
     }
 
-    if let Err(error) = client
-        .set_static_config(config_file_name, key, desired_value, gateway_id)
-        .await
-    {
+    if let Err(error) = client.set_static_config(entry, gateway_id).await {
         tracing::warn!(
             config_file_name,
             key,
@@ -514,14 +567,14 @@ async fn set_nmx_static_config(
 /// The caller enters this path only after a `SetStaticConfig` attempt failed to
 /// produce confirmed topology state. Recovery restarts NMX-C and re-runs the
 /// idempotent config helper, which verifies current state, sets the topology
-/// when needed, and post-validates.
+/// when needed, and post-validates. A Hello version mismatch stops recovery.
 async fn recover_nmx_topology_after_static_config_failure(
     switch: &dyn SwitchScaleUpManagement,
     client: &mut dyn Nmxc,
     switch_target: &str,
     topology: &str,
     gateway_id: &str,
-) -> NmxSetStaticConfigResult {
+) -> std::result::Result<NmxSetStaticConfigResult, NmxHelloVersionMismatch> {
     const WAIT_TIME: Duration = Duration::from_secs(2);
 
     for attempt in 1..=NMX_POST_VALIDATION_SOFT_RESET_ATTEMPTS {
@@ -557,8 +610,20 @@ async fn recover_nmx_topology_after_static_config_failure(
 
         // The controller restarted, so re-establish the NMX session before
         // retrying the idempotent configuration flow.
-        if let Err(e) = client.hello(gateway_id).await {
-            tracing::warn!(attempt, error = %e, "NMX Hello failed after soft reset");
+        if let Err(error) = client.hello(gateway_id).await {
+            tracing::warn!(attempt, switch_target, error = %error, "NMX Hello failed after soft reset");
+
+            if let NmxcError::HelloVersionMismatch {
+                major_version,
+                minor_version,
+            } = error
+            {
+                return Err(NmxHelloVersionMismatch {
+                    major_version,
+                    minor_version,
+                });
+            }
+
             continue;
         }
 
@@ -572,7 +637,7 @@ async fn recover_nmx_topology_after_static_config_failure(
                     "NMX topology configuration succeeded after soft reset"
                 );
 
-                return result;
+                return Ok(result);
             }
             result => tracing::warn!(
                 attempt,
@@ -583,7 +648,7 @@ async fn recover_nmx_topology_after_static_config_failure(
         }
     }
 
-    NmxSetStaticConfigResult::Failed
+    Ok(NmxSetStaticConfigResult::Failed)
 }
 
 /// Sets topology and extra static config sequentially on one NMX-C client.
@@ -618,6 +683,7 @@ async fn configure_nmx_fabric_static_config(
             gateway_id,
         )
         .await
+        .map_err(|error| format!("NMX Controller Hello failed after soft reset: {error}"))?
     } else {
         config_result
     };
@@ -633,14 +699,15 @@ async fn configure_nmx_fabric_static_config(
     // Each entry is read back before advancing. A mismatch stops later writes;
     // earlier confirmed entries remain applied.
     for entry in extra_static_configs {
-        let result = set_nmx_static_config(
-            client,
-            &entry.config_file_name,
-            &entry.key,
-            &entry.value,
-            gateway_id,
-        )
-        .await;
+        let validated = StaticConfigEntry::new(&entry.config_file_name, &entry.key, &entry.value)
+            .map_err(|error| {
+            format!(
+                "rejected NMX Controller static config {}/{}: {error}",
+                entry.config_file_name, entry.key
+            )
+        })?;
+
+        let result = set_nmx_static_config(client, &validated, gateway_id).await;
 
         if !result.is_success() {
             return Err(format!(
@@ -701,51 +768,58 @@ fn nmx_controller_grpc_ready_for_config(grpc_status: &serde_json::Value) -> bool
 
 /// Completes NMX-C Hello, optionally waiting through transient startup errors.
 ///
-/// Only `Unavailable` is treated as a controller-startup signal. Other status
-/// codes fail immediately.
+/// Only `Unavailable` is treated as a controller-startup signal. Without
+/// retries, only a version mismatch adds detail to the returned message.
 async fn hello_nmx_controller(
     client: &mut dyn Nmxc,
+    switch_target: &str,
     gateway_id: &str,
     retry_unavailable: bool,
-) -> std::result::Result<(), String> {
-    if !retry_unavailable {
-        return client
-            .hello(gateway_id)
-            .await
-            .map(|_| ())
-            .map_err(|_| "NMX Controller Hello failed".to_owned());
-    }
+) -> std::result::Result<(), NmxControllerConnectError> {
+    let max_attempts = NMX_CONTROLLER_READY_POLL_ATTEMPTS + 1;
+    let mut attempt = 1;
 
-    let mut last_error = String::new();
+    loop {
+        let Err(error) = client.hello(gateway_id).await else {
+            return Ok(());
+        };
 
-    for attempt in 0..=NMX_CONTROLLER_READY_POLL_ATTEMPTS {
-        match client.hello(gateway_id).await {
-            Ok(_) => return Ok(()),
-            Err(error) => {
-                if !matches!(
-                    &error,
-                    NmxcError::Status(status) if status.code() == tonic::Code::Unavailable
-                ) {
-                    return Err(format!("NMX Controller Hello failed: {error}"));
-                }
-
-                last_error = error.to_string();
-
+        match &error {
+            NmxcError::HelloVersionMismatch {
+                major_version,
+                minor_version,
+            } => {
                 tracing::warn!(
-                    attempt = attempt + 1,
-                    max_attempts = NMX_CONTROLLER_READY_POLL_ATTEMPTS + 1,
-                    error = %error,
-                    "NMX Controller Hello is not ready"
+                    switch_target = %switch_target,
+                    sent_major_version = major_version,
+                    sent_minor_version = minor_version,
+                    "NMX-C Hello version mismatch"
                 );
+
+                return Err(NmxControllerConnectError::HelloVersionMismatch(
+                    NmxHelloVersionMismatch {
+                        major_version: *major_version,
+                        minor_version: *minor_version,
+                    },
+                ));
             }
+            _ if !retry_unavailable => {
+                return Err("NMX Controller Hello failed".to_owned().into());
+            }
+            NmxcError::Status(status) if status.code() == tonic::Code::Unavailable => {
+                tracing::warn!(attempt, max_attempts, error = %error, "NMX Controller Hello is not ready");
+
+                if attempt < max_attempts {
+                    tokio::time::sleep(NMX_CONTROLLER_READY_POLL_DELAY).await;
+                    attempt += 1;
+                    continue;
+                }
+            }
+            _ => {}
         }
 
-        if attempt < NMX_CONTROLLER_READY_POLL_ATTEMPTS {
-            tokio::time::sleep(NMX_CONTROLLER_READY_POLL_DELAY).await;
-        }
+        return Err(format!("NMX Controller Hello failed: {error}").into());
     }
-
-    Err(format!("NMX Controller Hello failed: {last_error}"))
 }
 
 pub(super) async fn wait_for_nmx_controller_ready_for_config(
@@ -886,7 +960,7 @@ impl RackManagerServiceImpl {
         switch_tls_server_name: &str,
         request_domain: Option<&str>,
         retry_unavailable_hello: bool,
-    ) -> std::result::Result<Box<dyn Nmxc>, String> {
+    ) -> std::result::Result<Box<dyn Nmxc>, NmxControllerConnectError> {
         let use_tls = !self.switch_tls_roots.insecure_switch;
 
         let nmx_tls = if use_tls {
@@ -918,6 +992,7 @@ impl RackManagerServiceImpl {
 
         hello_nmx_controller(
             client.as_mut(),
+            switch_target,
             &self.nmx_gateway_id,
             retry_unavailable_hello,
         )
@@ -1019,9 +1094,9 @@ impl RackManagerServiceImpl {
             .await
         {
             Ok(client) => client,
-            Err(message) => {
-                tracing::error!(node = node_id, error = %message, "failed to connect to NMX Controller");
-                response.message = message;
+            Err(error) => {
+                tracing::error!(node = node_id, %error, "failed to connect to NMX Controller");
+                response.message = error.to_string();
                 rollback_external_grpc(switch, node_id, &mut response).await;
                 return response;
             }
@@ -1187,6 +1262,22 @@ impl RackManagerServiceImpl {
 
         if r.topology_type.is_empty() {
             resp.message = "topology_type is required".into();
+            return Ok(tonic::Response::new(resp));
+        }
+
+        // `call_nmx_set_static_config` refuses the sentinel, so this request can
+        // only fail. Reject it before `set_cluster_state` and the external gRPC
+        // port, which would otherwise mutate the switch and then soft-reset the
+        // controller on the way to that failure.
+        if r.topology_type == NMX_TOPOLOGY_UNKNOWN {
+            resp.message = "topology_type must identify a configured topology".into();
+            return Ok(tonic::Response::new(resp));
+        }
+
+        // Reject here so the caller sees why, rather than at the controller
+        // write where the failure reads as a device problem.
+        if let Err(error) = validate_static_config_value(&r.topology_type) {
+            resp.message = format!("topology_type is invalid: {error}");
             return Ok(tonic::Response::new(resp));
         }
 
@@ -1496,9 +1587,6 @@ mod tests {
     use crate::libnmxc::test_support::FakeNmxc;
     use crate::libnmxc::{NmxcError, nmxc_model};
     use crate::nodes::switch_gb200_nvidia::SwitchGb200Nvidia;
-    use crate::orchestrator::job_tracker::JobTracker;
-    use crate::orchestrator::rack_manager::RackManager;
-    use crate::persistence::Backends;
     use crate::utilities::error::ErrorCode;
 
     #[derive(Default)]
@@ -1849,36 +1937,6 @@ mod tests {
             .into_inner()
     }
 
-    fn test_service(job_tracker: Arc<JobTracker>) -> RackManagerServiceImpl {
-        RackManagerServiceImpl {
-            rack_manager: Arc::new(RackManager::new()),
-            job_tracker,
-            firmware_download_cancellations: Arc::new(Mutex::new(HashMap::new())),
-            backends: Backends::memory(),
-            firmware_dir: std::path::PathBuf::from("firmware"),
-            artifact_require_sha256: false,
-            insecure_bmc: true,
-            artifact_download_policy:
-                crate::api::grpc::artifact_download::ArtifactDownloadPolicy::default(),
-            switch_tls_roots: SwitchTlsRoots {
-                insecure_switch: true,
-                ..SwitchTlsRoots::default()
-            },
-            sftp_upload_options: crate::transport::ssh::SshUploadOptions::default(),
-            nmx_gateway_id: crate::libnmxc::DEFAULT_NMX_C_GATEWAY_ID.to_owned(),
-            expected_inventory_catalog: crate::config::ExpectedInventoryCatalog::default(),
-            workflow_timings: crate::config::WorkflowTimings::default(),
-            recovery_profiles: crate::config::RecoveryProfiles::default(),
-            fabric_layout_catalog: std::sync::Arc::new(
-                crate::config::fabric_layout::FabricLayoutCatalog::default(),
-            ),
-            hardware_profiles: Arc::new(
-                crate::config::hardware_profiles::HardwareProfileCatalog::built_in().unwrap(),
-            ),
-            fabric_operations: std::sync::Arc::new(Default::default()),
-        }
-    }
-
     fn switch_node_info_with_type(
         host_ip_address: &str,
         host_name: Option<&str>,
@@ -1969,7 +2027,14 @@ mod tests {
 
     #[tokio::test]
     async fn batch_reset_switch_sdn_factory_default_rejects_invalid_targets() {
-        let service = test_service(Arc::new(JobTracker::new()));
+        let service = RackManagerServiceImpl {
+            switch_tls_roots: SwitchTlsRoots {
+                insecure_switch: true,
+                ..SwitchTlsRoots::default()
+            },
+            ..RackManagerServiceImpl::new_for_test()
+        };
+
         let mut node = switch_node_info("10.0.0.11", Some("switch.example.com"));
         node.rack_id = " ".into();
 
@@ -2543,13 +2608,49 @@ mod tests {
             "topology-b",
             crate::libnmxc::DEFAULT_NMX_C_GATEWAY_ID,
         )
-        .await;
+        .await
+        .unwrap();
 
         assert_eq!(result, NmxSetStaticConfigResult::SetSucceeded);
         assert_eq!(switch.restart_calls.load(Ordering::SeqCst), 2);
         assert_eq!(switch.app_status_calls.load(Ordering::SeqCst), 2);
         assert_eq!(switch.grpc_status_calls.load(Ordering::SeqCst), 2);
         assert_eq!(client.set_calls.len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn static_config_recovery_retries_after_unavailable_hello() {
+        let switch = FakeScaleUpSwitch::default();
+        let gateway_id = crate::libnmxc::DEFAULT_NMX_C_GATEWAY_ID;
+
+        let mut client = FakeNmxc {
+            hello_results: VecDeque::from([
+                Err(NmxcError::Status(tonic::Status::unavailable(
+                    "controller is starting",
+                ))),
+                Ok(FakeNmxc::hello_response()),
+            ]),
+            get_static_config_results: VecDeque::from([Ok(FakeNmxc::static_config_response(
+                NMX_C_FM_CONFIG_FILE,
+                NMX_C_TOPOLOGY_KEY,
+                "topology-b",
+            ))]),
+            ..FakeNmxc::default()
+        };
+
+        let result = recover_nmx_topology_after_static_config_failure(
+            &switch,
+            &mut client,
+            "10.0.0.11",
+            "topology-b",
+            gateway_id,
+        )
+        .await
+        .expect("a transient Hello failure should allow the next recovery attempt");
+
+        assert_eq!(result, NmxSetStaticConfigResult::AlreadyConfigured);
+        assert_eq!(switch.restart_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(client.hello_calls, [gateway_id, gateway_id]);
     }
 
     #[tokio::test]
@@ -2577,7 +2678,8 @@ mod tests {
             "topology-b",
             crate::libnmxc::DEFAULT_NMX_C_GATEWAY_ID,
         )
-        .await;
+        .await
+        .unwrap();
 
         assert_eq!(result, NmxSetStaticConfigResult::Failed);
         assert_eq!(switch.restart_calls.load(Ordering::SeqCst), 2);
@@ -2622,7 +2724,8 @@ mod tests {
             "topology-b",
             crate::libnmxc::DEFAULT_NMX_C_GATEWAY_ID,
         )
-        .await;
+        .await
+        .unwrap();
 
         assert_eq!(result, NmxSetStaticConfigResult::SetSucceeded);
         assert_eq!(switch.restart_calls.load(Ordering::SeqCst), 1);
@@ -2961,6 +3064,48 @@ mod tests {
         assert_eq!(client.set_calls[1].0, crate::libnmxc::NMX_C_SM_CONFIG_FILE);
         assert_eq!(client.set_calls[1].1, "ROUTING_MODE");
         assert_eq!(switch.restart_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn fabric_static_config_stops_recovery_on_hello_version_mismatch() {
+        let switch = FakeScaleUpSwitch::default();
+        let gateway_id = crate::libnmxc::DEFAULT_NMX_C_GATEWAY_ID;
+
+        let mut client = FakeNmxc {
+            get_static_config_results: VecDeque::from([
+                Ok(FakeNmxc::empty_static_config_response()),
+                Ok(FakeNmxc::empty_static_config_response()),
+            ]),
+            set_results: VecDeque::from([Ok(FakeNmxc::success_return_code())]),
+            hello_results: VecDeque::from([
+                Err(NmxcError::HelloVersionMismatch {
+                    major_version: 2,
+                    minor_version: 60,
+                }),
+                Ok(FakeNmxc::hello_response()),
+            ]),
+            ..FakeNmxc::default()
+        };
+
+        let error = configure_nmx_fabric_static_config(
+            &switch,
+            &mut client,
+            "10.0.0.11",
+            "topology-b",
+            &[],
+            gateway_id,
+        )
+        .await
+        .expect_err("Hello version mismatch must stop recovery");
+
+        assert_eq!(
+            error,
+            "NMX Controller Hello failed after soft reset: NMX-C Hello version mismatch (sent 2.60)"
+        );
+
+        assert_eq!(switch.restart_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(client.hello_calls, [gateway_id]);
+        assert_eq!(client.set_calls.len(), 1);
     }
 
     #[tokio::test]

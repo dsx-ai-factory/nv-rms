@@ -21,4 +21,4 @@
 //! using `transport::ssh_client` without refactoring.
 
 /// SSH client, endpoint, and upload option types retained at the compatibility path.
-pub use super::ssh::{SshClient, SshEndpoint, SshUploadOptions};
+pub use super::ssh::{PasswordChangeOutcome, SshClient, SshEndpoint, SshUploadOptions};

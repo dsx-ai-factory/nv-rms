@@ -8,6 +8,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
 
+// Catalog role groups follow this order, with node declaration order within each group.
+const DEVICE_ROLES: [(NodeKind, &str); 3] = [
+    (NodeKind::Compute, COMPUTE_LOOKUP_KEY),
+    (NodeKind::Powershelf, POWER_SHELF_LOOKUP_KEY),
+    (NodeKind::Switch, SWITCH_LOOKUP_KEY),
+];
+
 #[cfg(test)]
 pub(super) fn from_manifest(
     manifest: &FirmwareManifest,
@@ -19,18 +26,24 @@ pub(super) fn from_manifest_with_profiles(
     manifest: &FirmwareManifest,
     profiles: Option<&crate::config::hardware_profiles::HardwareProfileCatalog>,
 ) -> Result<rm::FirmwareObjectMetadata, String> {
-    let boards = &manifest
-        .single_milestone()
-        .map_err(|e| e.to_string())?
-        .board_skus;
+    let milestone = manifest.single_milestone().map_err(|e| e.to_string())?;
+
+    let boards = &milestone.board_skus;
+
     let channels: BTreeSet<_> = boards
         .iter()
         .flat_map(|board| &board.components.firmware)
         .filter_map(|component| plan::channel(manifest, component))
         .map(|channel| channel.trim().to_ascii_lowercase())
         .collect();
+
     let mut device_components = Vec::new();
-    for (node_type, role) in firmware_node_type_lookup_keys() {
+
+    for (node_type, role) in DEVICE_ROLES.into_iter().flat_map(|(kind, role)| {
+        NodeType::ALL
+            .iter()
+            .filter_map(move |&node_type| (node_type.kind() == kind).then_some((node_type, role)))
+    }) {
         let mut components: BTreeMap<String, rm::FirmwareObjectComponent> = BTreeMap::new();
         for channel in &channels {
             let selected = match plan::select_components_with_profile(

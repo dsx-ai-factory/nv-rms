@@ -1,0 +1,72 @@
+suite: API server log collection
+templates:
+  - templates/api-server-config.yaml
+  - templates/api-server-deployment.yaml
+tests:
+  - it: leaves log collection to RMS's defaults when it is off
+    template: templates/api-server-config.yaml
+    set:
+      global.image.tag: test
+    asserts:
+      - notMatchRegex:
+          path: data["config.toml"]
+          pattern: '\[log_collection\]'
+
+  - it: renders the section when it is on
+    template: templates/api-server-config.yaml
+    set:
+      global.image.tag: test
+      apiServer.logCollection.enabled: true
+      apiServer.logCollection.nvdebugPath: /opt/nvdebug/nvdebug
+    asserts:
+      - matchRegex:
+          path: data["config.toml"]
+          pattern: '\[log_collection\]\nenabled = true\nnvdebug_path = "/opt/nvdebug/nvdebug"\noutput_root = "/var/lib/rms/log-bundles"\ntimeout_seconds = 600'
+
+  - it: mounts a log bundle claim at the output root
+    template: templates/api-server-deployment.yaml
+    set:
+      global.image.tag: test
+      apiServer.tls.enabled: false
+      apiServer.logCollection.enabled: true
+      apiServer.logCollection.nvdebugPath: /opt/nvdebug/nvdebug
+      apiServer.logCollection.persistentVolumeClaim: rms-log-bundles
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: log-bundles
+            persistentVolumeClaim:
+              claimName: rms-log-bundles
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: log-bundles
+            mountPath: /var/lib/rms/log-bundles
+            readOnly: false
+
+  - it: leaves the log bundle claim out when collection is off
+    template: templates/api-server-deployment.yaml
+    set:
+      global.image.tag: test
+      apiServer.tls.enabled: false
+      apiServer.logCollection.persistentVolumeClaim: rms-log-bundles
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: log-bundles
+            persistentVolumeClaim:
+              claimName: rms-log-bundles
+      - notContains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: log-bundles
+            mountPath: /var/lib/rms/log-bundles
+            readOnly: false

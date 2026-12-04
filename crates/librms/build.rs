@@ -21,16 +21,23 @@ const FABRIC_SERDE_FIELD_ATTRIBUTES: &[(&str, &[&str])] = &[
         &[
             "rack_manager.ScaleUpFabricInspectionObservation.component_status",
             "rack_manager_v2.ConfigureScaleUpFabricManagerRequest.layout",
+            "rack_manager_v2.ScaleUpFabricConfig.ha_config",
             "rack_manager_v2.ScaleUpFabricSpec.primary_switch_node_id",
         ],
     ),
     (
         r#"#[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Vec::is_empty"))]"#,
         &[
+            "rack_manager.ScaleUpFabricInspectionObservation.nodes",
+            "rack_manager.ScaleUpFabricInspectionObservation.unassociated_devices",
             "rack_manager_v2.ConfigureScaleUpFabricManagerResponse.selected_fabrics",
             "rack_manager_v2.ScaleUpFabricMembers.compute_node_ids",
             "rack_manager_v2.ScaleUpFabricMembers.switch_node_ids",
         ],
+    ),
+    (
+        r#"#[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "String::is_empty"))]"#,
+        &["rack_manager.ScaleUpFabricInspectionObservation.status_reason"],
     ),
 ];
 
@@ -63,6 +70,55 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ".rack_manager_v2",
             "#[cfg_attr(feature = \"serde\", derive(serde::Deserialize, serde::Serialize))]",
         )
+        .type_attribute(
+            ".rack_manager.CompareFirmwareObjectByPLDMRequest",
+            "#[cfg_attr(feature = \"serde\", serde(default))]",
+        )
+        .type_attribute(
+            ".rack_manager.PLDMComparisonDetails",
+            "#[cfg_attr(feature = \"serde\", serde(default))]",
+        )
+        .type_attribute(
+            ".rack_manager.PLDMComponentComparison",
+            "#[cfg_attr(feature = \"serde\", serde(default))]",
+        )
+        .field_attribute(
+            "rack_manager.CompareFirmwareObjectRequest.config_json",
+            "#[cfg_attr(feature = \"serde\", serde(default))]",
+        )
+        .field_attribute(
+            "rack_manager.CompareFirmwareObjectRequest.object_id",
+            "#[cfg_attr(feature = \"serde\", serde(default, skip_serializing_if = \"String::is_empty\"))]",
+        )
+        .field_attribute(
+            "rack_manager.CompareFirmwareObjectRequest.inventory_components",
+            "#[cfg_attr(feature = \"serde\", serde(default, skip_serializing_if = \"Vec::is_empty\"))]",
+        )
+        .field_attribute(
+            "rack_manager.FirmwareManifestComponentComparison.inventory_path",
+            "#[cfg_attr(feature = \"serde\", serde(default, skip_serializing_if = \"String::is_empty\"))]",
+        )
+        .field_attribute(
+            "rack_manager.FirmwareManifestComponentComparison.bundle",
+            "#[cfg_attr(feature = \"serde\", serde(default, skip_serializing_if = \"String::is_empty\"))]",
+        )
+        .type_attribute(
+            "rack_manager.ScaleUpFabricNodeObservation",
+            "#[cfg_attr(feature = \"serde\", serde(default))]",
+        )
+        .type_attribute(
+            "rack_manager.ScaleUpFabricDeviceObservation",
+            "#[cfg_attr(feature = \"serde\", serde(default))]",
+        )
+        .type_attribute(
+            "rack_manager.ScaleUpFabricPortObservation",
+            "#[cfg_attr(feature = \"serde\", serde(default))]",
+        )
+        // List filters and pagination use the protobuf defaults when omitted.
+        .type_attribute(
+            "rack_manager.ListJobsRequest",
+            "#[cfg_attr(feature = \"serde\", serde(default))]",
+        )
         // Preserve the serialized shape for callers that do not use the additive field.
         .field_attribute(
             "rack_manager.NodeInfo.additional_host_endpoints",
@@ -88,14 +144,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "#[cfg_attr(feature = \"serde\", serde(default, with = \"crate::timestamp_serde\"))]",
         )
         .field_attribute(
-            "rack_manager.GetFirmwareJobStatusResponse.created_at",
-            "#[cfg_attr(feature = \"serde\", serde(default, with = \"crate::timestamp_serde\"))]",
-        )
-        .field_attribute(
-            "rack_manager.GetFirmwareJobStatusResponse.updated_at",
-            "#[cfg_attr(feature = \"serde\", serde(default, with = \"crate::timestamp_serde\"))]",
-        )
-        .field_attribute(
             "rack_manager.GetSwitchSystemImageJobStatusResponse.created_at",
             "#[cfg_attr(feature = \"serde\", serde(default, with = \"crate::timestamp_serde\"))]",
         )
@@ -109,6 +157,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .field_attribute(
             "rack_manager.GetConfigureSwitchCertificateJobStatusResponse.updated_at",
+            "#[cfg_attr(feature = \"serde\", serde(default, with = \"crate::timestamp_serde\"))]",
+        )
+        .field_attribute(
+            "rack_manager.JobSummary.created_at",
+            "#[cfg_attr(feature = \"serde\", serde(default, with = \"crate::timestamp_serde\"))]",
+        )
+        .field_attribute(
+            "rack_manager.JobSummary.updated_at",
             "#[cfg_attr(feature = \"serde\", serde(default, with = \"crate::timestamp_serde\"))]",
         )
         .field_attribute(

@@ -1,13 +1,160 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use super::super::tests::test_service;
 use super::*;
 use crate::orchestrator::job_lifecycle::JobSpec;
 use crate::utilities::error::ErrorCode;
 use std::time::Duration;
 
 mod hardware_profiles;
+
+#[tokio::test]
+async fn firmware_object_counts_advance_during_preparation_and_survive_failures() {
+    use rm::FirmwareObjectPreparationState::{Failed, Preparing, Ready};
+
+    for (response, required, expected, downloaded) in [
+        (axum::http::StatusCode::OK, true, Ready, 2),
+        (axum::http::StatusCode::NOT_FOUND, true, Failed, 1),
+        (axum::http::StatusCode::NOT_FOUND, false, Ready, 1),
+    ] {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let handler_release = Arc::clone(&release);
+
+        let app = axum::Router::new().route(
+            "/pending.fwpkg",
+            axum::routing::get(move || {
+                let release = Arc::clone(&handler_release);
+
+                async move {
+                    release.notified().await;
+
+                    (response, b"firmware fixture".as_slice())
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut servers = tokio::task::JoinSet::new();
+
+        servers.spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("ready.fwpkg");
+
+        tokio::fs::write(&source, b"firmware fixture")
+            .await
+            .unwrap();
+
+        let mut service = RackManagerServiceImpl::new_for_test();
+        service.firmware_dir = temp.path().to_path_buf();
+
+        let config = serde_json::json!({
+            "ProductName": "GB200", "Milestones": [{"Name": "counts", "BoardSKUs": [{
+                "Type": "Compute Node", "Components": {"Firmware": [{
+                    "Component": "BMC", "Type": "Prod", "Locations": [
+                        {"Location": source, "LocationType": "file", "Type": "Firmware"},
+                        {"Location": format!("http://{address}/pending.fwpkg"),
+                         "LocationType": "http", "Type": "Firmware", "Required": required},
+                        {"FileName": "metadata-only.fwpkg", "Type": "Firmware"}
+                    ]
+                }]}
+            }]}]
+        });
+
+        let added = service
+            .handle_add_firmware_object(tonic::Request::new(rm::AddFirmwareObjectRequest {
+                config_json: config.to_string(),
+                hardware_type: "gb200".to_owned(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .object
+            .unwrap();
+
+        let initial = added.artifact_status.unwrap();
+
+        assert_eq!(initial.state(), Preparing);
+        assert_eq!(initial.total_artifacts, 2);
+        assert_eq!(initial.downloaded_artifacts, 0);
+        assert!(initial.error_summary.is_empty());
+
+        let partial = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let firmware = service
+                    .backends
+                    .firmware_objects
+                    .find_by_id(&added.id)
+                    .await
+                    .unwrap();
+
+                let catalog = stored_catalog(&firmware).unwrap().unwrap();
+                let object = firmware_object_to_proto_with_profiles(firmware, None);
+
+                if object
+                    .artifact_status
+                    .as_ref()
+                    .unwrap()
+                    .downloaded_artifacts
+                    == 1
+                {
+                    assert_eq!(catalog.ready_artifacts.len(), 1);
+
+                    break object;
+                }
+
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let progress = partial.artifact_status.unwrap();
+
+        assert_eq!(progress.state(), Preparing);
+        assert_eq!(progress.total_artifacts, 2);
+        assert!(progress.error_summary.is_empty());
+        assert!(!partial.available);
+
+        release.notify_one();
+
+        let completed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let firmware = service
+                    .backends
+                    .firmware_objects
+                    .find_by_id(&added.id)
+                    .await
+                    .unwrap();
+
+                let object = firmware_object_to_proto_with_profiles(firmware, None);
+
+                if object.artifact_status.as_ref().unwrap().state() == expected {
+                    break object;
+                }
+
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let status = completed.artifact_status.unwrap();
+
+        assert_eq!(status.total_artifacts, 2);
+        assert_eq!(status.downloaded_artifacts, downloaded);
+
+        if expected == Failed {
+            assert!(status.error_summary.contains("404"));
+            assert!(status.error_summary.contains("pending.fwpkg"));
+        } else {
+            assert!(status.error_summary.is_empty());
+        }
+
+        assert_eq!(completed.available, expected == Ready);
+
+        servers.shutdown().await;
+    }
+}
 
 fn compute_selections() -> Result<HashMap<NodeType, FirmwareObjectComponentSelection>, String> {
     Ok(HashMap::from([(
@@ -19,7 +166,7 @@ fn compute_selections() -> Result<HashMap<NodeType, FirmwareObjectComponentSelec
 #[tokio::test]
 async fn inline_and_stored_linkx_apply_preserve_rollout_policy() {
     let temp = tempfile::tempdir().unwrap();
-    let service = test_service();
+    let service = RackManagerServiceImpl::new_for_test();
     let mut manifest = super::super::tests::linkx_manifest();
     let path = temp.path().join("module.bin");
     tokio::fs::write(&path, b"firmware fixture").await.unwrap();
@@ -74,7 +221,8 @@ async fn switch_dispatch_distinguishes_missing_cache_from_invalid_filename() {
         ("", JobError::InvalidArgument),
         ("nvos-amd64-25.02.4440.bin", JobError::FileNotFound),
     ] {
-        let service = test_service();
+        let service = RackManagerServiceImpl::new_for_test();
+
         let parent = service
             .job_tracker
             .create_parent_job("rack", JobType::SwitchSystemImageUpdate)
@@ -141,6 +289,7 @@ async fn store_ready_manifest(
         false,
         &service.artifact_download_policy,
         &CancellationToken::new(),
+        None,
     )
     .await
     .unwrap();
@@ -173,7 +322,7 @@ async fn store_ready_manifest(
 async fn inline_and_stored_firmware_and_nvos_infer_the_same_channel() {
     for channel in ["Prod", "Dev"] {
         let temp = tempfile::tempdir().unwrap();
-        let service = test_service();
+        let service = RackManagerServiceImpl::new_for_test();
         let manifest = local_manifest(temp.path(), channel).await;
         let stored_cache = temp.path().join("stored");
         let firmware = store_ready_manifest(&service, &manifest, &stored_cache).await;
@@ -226,7 +375,7 @@ async fn inline_and_stored_firmware_and_nvos_infer_the_same_channel() {
 #[tokio::test]
 async fn inline_and_stored_apply_materialize_every_hmc_and_bmc_location() {
     let temp = tempfile::tempdir().unwrap();
-    let service = test_service();
+    let service = RackManagerServiceImpl::new_for_test();
     let mut manifest = local_manifest(temp.path(), "Prod").await;
     manifest.milestones[0].board_skus.truncate(1);
     let mut components = Vec::new();
@@ -323,7 +472,8 @@ async fn ambiguous_default_fails_before_materializing_any_artifacts() {
     let mut manifest = local_manifest(temp.path(), "Prod").await;
     manifest.milestones[0].board_skus[1].components.software[0].channel = Some("Dev".to_owned());
     let cache = temp.path().join("must-not-exist");
-    let service = test_service();
+    let service = RackManagerServiceImpl::new_for_test();
+
     let apply = FirmwareApply {
         source: FirmwareSource::Inline(Ok(manifest)),
         selections: compute_selections(),
@@ -388,7 +538,7 @@ async fn store_uncatalogued_object(service: &RackManagerServiceImpl, id: &str) -
 #[tokio::test]
 async fn uncatalogued_stored_objects_require_reimport() {
     let temp = tempfile::tempdir().unwrap();
-    let mut service = test_service();
+    let mut service = RackManagerServiceImpl::new_for_test();
     service.firmware_dir = temp.path().to_path_buf();
     let firmware = store_uncatalogued_object(&service, "uncatalogued").await;
     let cache = firmware_object_cache_dir(&service.firmware_dir, &firmware.id);
@@ -440,7 +590,7 @@ async fn uncatalogued_stored_objects_require_reimport() {
 
 #[tokio::test]
 async fn stored_switch_image_apply_rejects_uncatalogued_object() {
-    let service = test_service();
+    let service = RackManagerServiceImpl::new_for_test();
     let firmware = store_uncatalogued_object(&service, "uncatalogued").await;
     let status = service
         .handle_apply_stored_switch_system_image(tonic::Request::new(
@@ -470,7 +620,7 @@ async fn preparation_failure_codes_reach_the_child_job() {
         (503, JobError::ServerError),
     ] {
         let temp = tempfile::tempdir().unwrap();
-        let service = test_service();
+        let service = RackManagerServiceImpl::new_for_test();
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(status))
@@ -528,7 +678,7 @@ async fn validation_checksum_and_cache_failures_are_permanent_and_distinct() {
         ("missing", JobError::FileNotFound),
     ] {
         let temp = tempfile::tempdir().unwrap();
-        let service = test_service();
+        let service = RackManagerServiceImpl::new_for_test();
         let mut manifest = local_manifest(temp.path(), "Prod").await;
         let cache = temp.path().join("cache");
         let bmc = &mut manifest.milestones[0].board_skus[0].components.firmware[0];
@@ -567,7 +717,7 @@ async fn validation_checksum_and_cache_failures_are_permanent_and_distinct() {
 async fn history_deadline_records_success_without_waiting_forever_for_stuck_jobs() {
     for running in [false, true] {
         let temp = tempfile::tempdir().unwrap();
-        let mut service = test_service();
+        let mut service = RackManagerServiceImpl::new_for_test();
         service.workflow_timings.apply_history_timeout = Duration::from_millis(20);
         let manifest = local_manifest(temp.path(), "Prod").await;
         let firmware = store_ready_manifest(&service, &manifest, &temp.path().join("cache")).await;
@@ -641,7 +791,7 @@ async fn history_deadline_records_success_without_waiting_forever_for_stuck_jobs
 #[tokio::test]
 async fn stored_catalog_version_marks_uncatalogued_and_rejects_future_formats() {
     let temp = tempfile::tempdir().unwrap();
-    let service = test_service();
+    let service = RackManagerServiceImpl::new_for_test();
     let manifest = local_manifest(temp.path(), "Prod").await;
     let mut firmware = store_ready_manifest(&service, &manifest, &temp.path().join("cache")).await;
     assert_eq!(
@@ -667,7 +817,7 @@ async fn stored_catalog_version_marks_uncatalogued_and_rejects_future_formats() 
 #[tokio::test]
 async fn apply_returns_the_inferred_channel_for_successful_history() {
     let temp = tempfile::tempdir().unwrap();
-    let service = test_service();
+    let service = RackManagerServiceImpl::new_for_test();
     let manifest = local_manifest(temp.path(), "Dev").await;
     let cache = temp.path().join("cache");
     let firmware = store_ready_manifest(&service, &manifest, &cache).await;
@@ -760,7 +910,7 @@ fn assert_bundles_under(bundles: &RecoveryBundles, cache: &Path, tag: &str) {
 #[tokio::test]
 async fn prepared_apply_carries_recovery_bundles_from_its_own_manifest() {
     let temp = tempfile::tempdir().unwrap();
-    let mut service = test_service();
+    let mut service = RackManagerServiceImpl::new_for_test();
     service.firmware_dir = temp.path().to_path_buf();
     let manifest = recovery_manifest(temp.path(), "a").await;
     let hardware = RackHardwareType("gb200-nvl72".to_owned());
@@ -821,7 +971,9 @@ async fn manifest_without_a_recovery_package_prepares_no_recovery_bundles() {
         ]}]
     }))
     .unwrap();
-    let service = test_service();
+
+    let service = RackManagerServiceImpl::new_for_test();
+
     let apply = FirmwareApply {
         source: FirmwareSource::Inline(Ok(manifest)),
         selections: gb200_all(),
@@ -841,7 +993,7 @@ async fn manifest_without_a_recovery_package_prepares_no_recovery_bundles() {
 #[tokio::test]
 async fn objectless_resolution_takes_the_latest_object_and_skips_uncached_older_ones() {
     let temp = tempfile::tempdir().unwrap();
-    let mut service = test_service();
+    let mut service = RackManagerServiceImpl::new_for_test();
     service.firmware_dir = temp.path().to_path_buf();
     let hardware = RackHardwareType("gb200-nvl72".to_owned());
     let manifest = recovery_manifest(temp.path(), "old").await;
@@ -879,7 +1031,7 @@ async fn objectless_resolution_takes_the_latest_object_and_skips_uncached_older_
 #[tokio::test]
 async fn objectless_resolution_fails_closed_on_mixed_hardware_types() {
     let temp = tempfile::tempdir().unwrap();
-    let mut service = test_service();
+    let mut service = RackManagerServiceImpl::new_for_test();
     service.firmware_dir = temp.path().to_path_buf();
     for (id, hardware) in [("obj-a", "gb200-nvl72"), ("obj-b", "gb300-nvl72")] {
         let manifest = recovery_manifest(temp.path(), id).await;
@@ -929,7 +1081,7 @@ async fn objectless_resolution_fails_closed_on_mixed_hardware_types() {
 #[tokio::test]
 async fn uncatalogued_objects_carry_no_recovery_packages() {
     let temp = tempfile::tempdir().unwrap();
-    let mut service = test_service();
+    let mut service = RackManagerServiceImpl::new_for_test();
     service.firmware_dir = temp.path().to_path_buf();
     store_uncatalogued_object(&service, "uncatalogued").await;
     let store = service.backends.firmware_objects.as_ref();

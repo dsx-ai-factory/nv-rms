@@ -5,6 +5,8 @@
 
 //! Reads switch state and physical identities without changing devices.
 
+use std::future::Future;
+
 use super::super::build_ephemeral_switch;
 use super::{
     ComputeEvidence, FabricSamples, ObservedIdentity, ReadEvidence, SwitchEvidence, collect_read,
@@ -14,10 +16,13 @@ use crate::api::grpc::server::RackManagerServiceImpl;
 use crate::utilities::error::ErrorCode;
 
 use librms::protos::rack_manager as rm;
-use nvue_client::DEFAULT_TIMEOUT;
+use nvue_client::platform::ChassisLocation;
+use nvue_client::{ClientError, DEFAULT_TIMEOUT};
 
 use serde::Deserialize;
 use tokio::time::{Instant, timeout_at};
+
+type ChassisLocationResult = Result<ChassisLocation, ClientError>;
 
 #[derive(Deserialize)]
 struct ComputeIdentity {
@@ -119,51 +124,22 @@ impl RackManagerServiceImpl {
                 }
             }
 
-            if observed.enabled == Some(true) {
+            let samples = if observed.enabled == Some(true) {
                 self.inspect_controller(&prepared, domain, deadline, &mut observed.reads)
                     .await
             } else {
                 None
-            }
+            };
+
+            (observed, samples)
         };
 
-        let (samples, identity) = tokio::join!(
+        collect_switch_reads(
             controller,
-            timeout_at(deadline, nvue.get_chassis_location(DEFAULT_TIMEOUT))
-        );
-
-        if let Some(identity) = collect_read(identity, "identity", &mut observed.reads) {
-            observed.location = identity
-                .chassis_sn
-                .filter(|serial| !serial.trim().is_empty())
-                .zip(
-                    identity
-                        .tray_index
-                        .as_deref()
-                        .and_then(|value| value.parse().ok()),
-                )
-                .map(|(serial, tray_index)| ObservedIdentity {
-                    node_id: node.node_id.clone(),
-                    chassis_serial_number: serial,
-                    tray_index,
-                });
-
-            if observed.location.is_none() {
-                record_read_error(
-                    &mut observed.reads,
-                    "identity",
-                    "physical identity is incomplete",
-                );
-
-                observed
-                    .reads
-                    .entry("identity".into())
-                    .or_default()
-                    .collected = false;
-            }
-        }
-
-        (observed, samples)
+            nvue.get_chassis_location(DEFAULT_TIMEOUT),
+            deadline,
+        )
+        .await
     }
 
     /// Reads physical identity through the compute BMC; no host login is needed.
@@ -247,4 +223,48 @@ impl RackManagerServiceImpl {
 
         observed
     }
+}
+
+/// Keeps completed controller samples when physical identity collection times out.
+/// Both reads must run concurrently so identity discovery cannot delay the controller.
+pub(super) async fn collect_switch_reads(
+    controller: impl Future<Output = (SwitchEvidence, Option<FabricSamples>)>,
+    identity: impl Future<Output = ChassisLocationResult>,
+    deadline: Instant,
+) -> (SwitchEvidence, Option<FabricSamples>) {
+    let ((mut observed, samples), identity) =
+        tokio::join!(controller, timeout_at(deadline, identity));
+
+    if let Some(identity) = collect_read(identity, "identity", &mut observed.reads) {
+        observed.location = identity
+            .chassis_sn
+            .filter(|serial| !serial.trim().is_empty())
+            .zip(
+                identity
+                    .tray_index
+                    .as_deref()
+                    .and_then(|value| value.parse().ok()),
+            )
+            .map(|(serial, tray_index)| ObservedIdentity {
+                node_id: observed.node_id.clone(),
+                chassis_serial_number: serial,
+                tray_index,
+            });
+
+        if observed.location.is_none() {
+            record_read_error(
+                &mut observed.reads,
+                "identity",
+                "physical identity is incomplete",
+            );
+
+            observed
+                .reads
+                .entry("identity".into())
+                .or_default()
+                .collected = false;
+        }
+    }
+
+    (observed, samples)
 }

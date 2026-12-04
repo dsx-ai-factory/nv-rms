@@ -127,7 +127,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         proto_files: vec!["proto/my_service.proto".to_string()],
         // Your include paths
         include_paths: vec!["proto".to_string()],
-        // Where the generated types live within your crate (not including 
+        // Protobuf types you map to your own Rust types with
+        // `tonic_prost_build::Builder::extern_path`, so the wrapper refers to
+        // the same types. Empty when you customize none.
+        extern_paths: vec![],
+        // Where the generated types live within your crate (not including
         // `crate::`, or the service name)
         generated_types_path_within_crate: "protos".to_string(),
     };
@@ -135,9 +139,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let code_generator = codegen::CodeGenerator::new(config)?;
 
     // Emit the wrapper itself
-    client_wrapper_generator.write_rpc_client_wrapper("src/protos/my_api_client.rs")?;
+    code_generator.write_rpc_client_wrapper("src/protos/my_api_client.rs")?;
     // Emit convenience converters
-    client_wrapper_generator
+    code_generator
         .write_rpc_convenience_converters("src/protos/convenience_converters.rs")?;
     Ok(())
 }

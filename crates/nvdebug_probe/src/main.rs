@@ -19,7 +19,7 @@
 //! executable, `dry-run` needs a reachable configuration, `collect` needs the
 //! rack. The BMC password comes from an environment variable, never argv.
 
-use std::os::unix::process::ExitStatusExt;
+use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -27,7 +27,8 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand};
 use eyre::{WrapErr, eyre};
 use nvdebug_cli::{
-    Bmc, BmcHost, CancellationToken, CollectRequest, CollectorId, Executable, Target,
+    Bmc, BmcTls, CancellationToken, CollectRequest, CollectorId, Executable, Exit, Host, Login,
+    Target,
 };
 
 use secrecy::SecretString;
@@ -77,7 +78,16 @@ struct CollectArgs {
 
     /// BMC IP address or DNS name, without brackets, port or IPv6 zone id.
     #[arg(long)]
-    bmc: BmcHost,
+    bmc: Host,
+
+    /// BMC Redfish port.
+    #[arg(long, default_value = "443")]
+    bmc_port: NonZeroU16,
+
+    /// Verify the BMC's certificate against the host's trust store. Off,
+    /// nvdebug accepts any certificate, as it does by default.
+    #[arg(long)]
+    verify_bmc_cert: bool,
 
     /// BMC user. The password is read from NVDEBUG_PROBE_PASSWORD.
     #[arg(long)]
@@ -175,11 +185,11 @@ async fn run(cli: Cli, password: Option<SecretString>) -> eyre::Result<ExitCode>
         }
         Command::DryRun(args) => {
             let request = request(args, password)?;
-            Ok(report(exe.dry_run(&request, &cancel).await?))
+            report(exe.dry_run(&request, &cancel).await)
         }
         Command::Collect(args) => {
             let request = request(args, password)?;
-            Ok(report(exe.collect(&request, &cancel).await?))
+            report(exe.collect(&request, &cancel).await)
         }
     }
 }
@@ -188,7 +198,15 @@ async fn run(cli: Cli, password: Option<SecretString>) -> eyre::Result<ExitCode>
 /// must have been in the environment at start.
 fn request(args: CollectArgs, password: Option<SecretString>) -> eyre::Result<CollectRequest> {
     let password = password.ok_or_else(|| eyre!("set {PASSWORD_ENV} to the BMC password"))?;
-    let bmc = Bmc::new(args.bmc, args.user, password)?;
+    let tls = if args.verify_bmc_cert {
+        BmcTls::SystemCa
+    } else {
+        BmcTls::Insecure
+    };
+    let bmc = Bmc::new(
+        Login::new(args.bmc, args.bmc_port, args.user, password)?,
+        tls,
+    );
     let target = Target::new(args.name, bmc, args.baseboard)?;
     let collectors = args
         .collectors
@@ -207,18 +225,26 @@ fn request(args: CollectArgs, password: Option<SecretString>) -> eyre::Result<Co
 /// Prints what came back and exits with nvdebug's own code, so a shell can
 /// read it the way it would read nvdebug directly. A signal death becomes
 /// 128 plus the signal, the shell's own convention, so a kill does not read
-/// as nvdebug's runtime failure code 1.
-fn report(collection: nvdebug_cli::Collection) -> ExitCode {
-    println!("{}", collection.status);
-    println!("output dir: {}", collection.output_dir.display());
-    if let Ok(since_epoch) = collection.started.duration_since(std::time::UNIX_EPOCH) {
-        println!("started: {} s since epoch", since_epoch.as_secs());
-    }
-
-    let code = match (collection.status.code(), collection.status.signal()) {
-        (Some(code), _) => code,
-        (None, Some(signal)) => 128 + signal,
-        (None, None) => 1,
+/// as nvdebug's runtime failure code 1. Any other error is the probe's.
+fn report(result: Result<nvdebug_cli::Collection, nvdebug_cli::Error>) -> eyre::Result<ExitCode> {
+    let exit = match result {
+        Ok(collection) => {
+            println!("output dir: {}", collection.output_dir.display());
+            if let Ok(since_epoch) = collection.started.duration_since(std::time::UNIX_EPOCH) {
+                println!("started: {} s since epoch", since_epoch.as_secs());
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+        Err(nvdebug_cli::Error::Exited(exit)) => exit,
+        Err(error) => return Err(error.into()),
     };
-    ExitCode::from(u8::try_from(code).unwrap_or(1))
+
+    println!("{exit}");
+    let code = match exit {
+        Exit::CollectionFailed => 3,
+        Exit::Internal => 1,
+        Exit::Killed(signal) => 128 + signal,
+        Exit::Other(code) => code,
+    };
+    Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)))
 }

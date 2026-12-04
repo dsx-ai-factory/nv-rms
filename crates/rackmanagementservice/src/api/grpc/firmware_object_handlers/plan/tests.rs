@@ -5,6 +5,7 @@ use super::super::get_firmware_component_mappings_for_node_type;
 use super::*;
 
 mod hardware_profiles;
+mod lp30;
 mod switch_erot;
 
 /// Model the API boundary: resolve one channel before entering any planner.
@@ -42,8 +43,103 @@ fn compute_manifest() -> FirmwareManifest {
 }
 
 #[test]
+fn gpu_comparison_packages_use_selected_bundle_payloads_only() {
+    let mut manifest = compute_manifest();
+    manifest.milestones[0].board_skus[0].components.firmware[1].locations =
+        serde_json::from_value(serde_json::json!([
+            {"Location":"https://example.test/hmc.fwpkg", "LocationType":"HTTPS", "Type":"Firmware"},
+            {"Location":"https://example.test/hmc_recovery.fwpkg", "LocationType":"HTTPS", "Type":"Recovery"},
+            {"Location":"https://example.test/hmc.corim", "LocationType":"HTTPS", "Type":"Attestation"},
+            {"Location":"https://example.test/readme.txt", "LocationType":"HTTPS", "Type":"Documentation"}
+        ])).unwrap();
+    let artifacts =
+        gpu_comparison_artifacts(&manifest, NodeType::ComputeGb200Nvidia, "prod", "hmc", None)
+            .unwrap();
+    assert_eq!(artifacts.len(), 1);
+    let catalog = catalog_artifacts(&manifest).unwrap();
+    assert!(
+        catalog
+            .iter()
+            .any(|artifact| artifact.id == artifacts[0].id)
+    );
+    assert!(
+        gpu_comparison_artifacts(&manifest, NodeType::ComputeGb200Nvidia, "dev", "hmc", None,)
+            .is_err()
+    );
+    assert!(
+        gpu_comparison_artifacts(&manifest, NodeType::SwitchGb200Nvidia, "prod", "hmc", None,)
+            .is_err()
+    );
+}
+
+#[test]
+fn comparison_preserves_unscoped_gpu_candidates_but_rejects_other_conflicts() {
+    for (component, sku, allowed) in [
+        ("GPU", "", true),
+        ("GPU", "0x1234", false),
+        ("BMC", "", false),
+    ] {
+        let mut manifest = compute_manifest();
+        manifest.milestones[0].board_skus[0].components.firmware[1].subcomponents =
+            serde_json::from_value(serde_json::json!([
+                {"Component":component, "Version":"1", "SKUID":sku},
+                {"Component":component, "Version":"2", "SKUID":sku},
+                {"Component":component, "Version":"1", "SKUID":sku}
+            ]))
+            .unwrap();
+        let result = expectations(
+            &manifest,
+            NodeType::ComputeGb200Nvidia,
+            "prod",
+            &FirmwareObjectComponentSelection::default_only(),
+        );
+        if allowed {
+            let result = result.unwrap();
+            let mut by_target: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+            for row in result.iter().filter(|row| row.component == "GPU") {
+                by_target.entry(&row.target).or_default().push(&row.version);
+            }
+            assert!(!by_target.is_empty());
+            for versions in by_target.values() {
+                assert_eq!(versions, &["1", "2"]);
+            }
+            assert!(result.iter().any(|row| row.component == "BMC"));
+        } else {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("conflicting versions")
+            );
+        }
+    }
+}
+
+#[test]
+fn comparison_includes_top_level_nics_without_enabling_new_update_targets() {
+    for (node_type, component) in [
+        (NodeType::ComputeGb300Nvidia, "CX8"),
+        (NodeType::ComputeVrnvl72Nvidia, "CX9"),
+    ] {
+        let mut manifest = compute_manifest();
+        manifest.milestones[0].board_skus[0].components.firmware = vec![
+            serde_json::from_value(serde_json::json!({
+                "Component":component, "Version":"1.0", "Type":"Prod"
+            }))
+            .unwrap(),
+        ];
+        let selection = FirmwareObjectComponentSelection::components(vec![component.into()]);
+        let compared = expectations(&manifest, node_type, "prod", &selection).unwrap();
+        assert_eq!(compared.len(), 1);
+        assert_eq!(compared[0].component, component);
+        assert!(compared[0].target.is_empty()); // Not an invented flash target.
+        assert!(firmware_plan(&manifest, node_type, "prod", &selection).is_err());
+    }
+}
+
+#[test]
 fn every_supported_firmware_target_preserves_all_eligible_locations_in_order() {
-    for (node_type, _) in super::super::firmware_node_type_lookup_keys() {
+    for &node_type in NodeType::ALL {
         for mapping in get_firmware_component_mappings_for_node_type(node_type) {
             // LinkX's rollout policy permits exactly one image, tested separately.
             if mapping.target_key == "LINKX" {
@@ -94,6 +190,7 @@ fn every_supported_firmware_target_preserves_all_eligible_locations_in_order() {
                 "Location": null, "FileName": "metadata-only.bin", "Type": "Firmware"
             }));
             let mut manifest = compute_manifest();
+            manifest.product_name = node_type.product_family().model().to_owned();
             let board = &mut manifest.milestones[0].board_skus[0];
             board.board_type = match node_type.kind() {
                 NodeKind::Compute => "Compute Node",
@@ -187,7 +284,8 @@ fn linkx_plan_is_opt_in_vr_only_and_resolves_rollout_policy() {
         ),
         Err(PlanError::NoComponents(_))
     ));
-    for (other, _) in super::super::firmware_node_type_lookup_keys() {
+
+    for &other in NodeType::ALL {
         if other != node_type {
             assert!(plan_request(&manifest, other, "prod", &selection).is_err());
         }

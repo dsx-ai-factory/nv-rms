@@ -25,7 +25,7 @@
 #                                            work continues in the background.
 #   poll_with         Method that reports job progress. Required for async-*.
 #   target            registered | ephemeral | none. Required.
-#                       registered  Acts on nodes added with CreateNodes.
+#                       registered  Looks up nodes in the RMS registry.
 #                       ephemeral   Acts on nodes supplied in the request.
 #                                   RMS does not store them.
 #                       none        Acts on the service or a catalog.
@@ -34,6 +34,9 @@
 #   grpc_errors       Map of gRPC status code to the condition, when verified.
 #   note              Extra caution for readers, rendered as a callout.
 #   client_command    rack_manager_client arguments after <host> <port>.
+#   example_omit_fields
+#                     Top-level request fields to omit from the generated example.
+#                     Use for optional filters or mutually exclusive input sources.
 #   summary           One-line summary for the catalog. Defaults to the first
 #                     sentence of the proto comment. Required when that
 #                     sentence is longer than 220 characters.
@@ -50,7 +53,7 @@ summary = "Read and change node power state, and run the coordinated rack cold r
 
 [categories.inventory]
 title = "Inventory and Device Info"
-summary = "Register nodes, list racks and nodes, and read tray and chassis location data."
+summary = "Read tray and chassis location data for caller-supplied nodes."
 
 [categories.firmware-inventory]
 title = "Firmware Inventory"
@@ -84,15 +87,6 @@ summary = "Start NVSSVT system validation scans on nodes."
 title = "Utility and Jobs"
 summary = "Read the server version and poll asynchronous jobs."
 
-[rpcs."RackManager/SetPowerState"]
-category = "power-control"
-execution = "sync"
-target = "registered"
-operations_page = "operations/power-control.md"
-client_command = "power <rack_id> <node_id> <operation>"
-[rpcs."RackManager/SetPowerState".grpc_errors]
-INVALID_ARGUMENT = "The `operation` value is not a valid `PowerOperation`."
-
 [rpcs."RackManager/BatchSetPowerState"]
 category = "power-control"
 execution = "sync"
@@ -101,13 +95,6 @@ operations_page = "operations/power-control.md"
 client_command = "batch_set_power_state <nodes.csv> <operation>"
 [rpcs."RackManager/BatchSetPowerState".grpc_errors]
 INVALID_ARGUMENT = "The `operation` value is not a valid `PowerOperation`."
-
-[rpcs."RackManager/GetPowerState"]
-category = "power-control"
-execution = "sync"
-target = "registered"
-operations_page = "operations/power-control.md"
-client_command = "status <rack_id> <node_id>"
 
 [rpcs."RackManager/BatchGetPowerState"]
 category = "power-control"
@@ -126,67 +113,12 @@ poll_with = "GetJobStatus"
 result_json = "the full per-stage timeline of the reboot sequence, written on completion or failure"
 note = "The sequence stops at the first failed stage and does not roll back. The response `job_id` identifies the coordinator job."
 
-[rpcs."RackManager/ListNodeInventory"]
-category = "inventory"
-execution = "sync"
-target = "registered"
-operations_page = "operations/inventory.md"
-client_command = "list_node_inventory"
-
-[rpcs."RackManager/CreateNodes"]
-category = "inventory"
-execution = "sync"
-target = "registered"
-operations_page = "operations/inventory.md"
-client_command = "add_nodes <devices.csv>"
-
-[rpcs."RackManager/UpdateNode"]
-category = "inventory"
-execution = "sync"
-target = "registered"
-operations_page = "operations/inventory.md"
-note = "Not implemented. The server always returns `RETURN_CODE_FAILURE` with the message \"UpdateNode not yet implemented\"."
-
-[rpcs."RackManager/DeleteNode"]
-category = "inventory"
-execution = "sync"
-target = "registered"
-operations_page = "operations/inventory.md"
-
-[rpcs."RackManager/ListRacks"]
-category = "inventory"
-execution = "sync"
-target = "registered"
-operations_page = "operations/inventory.md"
-client_command = "list_racks"
-
-[rpcs."RackManager/GetNodeDeviceInfo"]
-category = "inventory"
-execution = "sync"
-target = "registered"
-operations_page = "operations/inventory.md"
-client_command = "switch device_info <rack_id> <node_id>"
-
-[rpcs."RackManager/ListNodeDeviceInfoByNodeType"]
-category = "inventory"
-execution = "sync"
-target = "registered"
-operations_page = "operations/inventory.md"
-client_command = "switch device_info_by_type <rack_id> <node_type>"
-
 [rpcs."RackManager/BatchGetNodeDeviceInfo"]
 category = "inventory"
 execution = "sync"
 target = "ephemeral"
 operations_page = "operations/inventory.md"
 client_command = "switch device_info_batch <nodes.csv>"
-
-[rpcs."RackManager/GetNodeFirmwareInventory"]
-category = "firmware-inventory"
-execution = "sync"
-target = "registered"
-operations_page = "operations/firmware.md"
-client_command = "firmware_inventory_node <rack_id> <node_id>"
 
 [rpcs."RackManager/BatchGetFirmwareInventory"]
 category = "firmware-inventory"
@@ -201,12 +133,16 @@ execution = "sync"
 target = "ephemeral"
 operations_page = "operations/firmware.md"
 client_command = "compare_firmware_object <nodes.csv> <manifest.json> <firmware_type>"
+note = "Provide exactly one of `config_json` or `object_id`. The example uses inline JSON; to compare a stored object, replace `config_json` with `object_id`. GPU applicability is an exception to the metadata-only behavior described in the pinned proto comments: RMS may read or download selected firmware packages to resolve GPU hardware identities omitted from the manifest. Authenticated sources require a previously downloaded stored object with manifest SHA256 hashes. No firmware is flashed and no update job is started. See the operations guide for filtering and package-access details."
+example_omit_fields = ["object_id", "component_filters", "node_descriptor_component_filters", "inventory_components"]
 
-[rpcs."RackManager/GetRackFirmwareInventory"]
+[rpcs."RackManager/CompareFirmwareObjectByPLDM"]
 category = "firmware-inventory"
 execution = "sync"
-target = "registered"
+target = "ephemeral"
 operations_page = "operations/firmware.md"
+note = "Provide exactly one of `config_json` or `object_id`. The manifest selects PLDM packages; expected versions come from package metadata, not SOT versions. RMS may download selected packages but never flashes or activates devices. Results preserve native NVFWUPD semantics: `matched` means no detected mismatches and may be true with unverified rows. Inspect `details.all_targets_matched`, status, and individual components. See the operations guide for artifact access and package-selection limitations."
+example_omit_fields = ["object_id", "component_filters", "node_descriptor_component_filters"]
 
 [rpcs."RackManager/AddFirmwareObject"]
 category = "firmware-objects"
@@ -245,27 +181,11 @@ execution = "sync"
 target = "none"
 operations_page = "operations/firmware.md"
 
-[rpcs."RackManager/UpdateFirmware"]
-category = "firmware-updates"
-execution = "async-job"
-target = "registered"
-poll_with = "GetFirmwareJobStatus"
-operations_page = "operations/firmware.md"
-client_command = "update_firmware <rack_id> <node_id> <target:filename>..."
-
-[rpcs."RackManager/BatchUpdateFirmwareByNodeType"]
-category = "firmware-updates"
-execution = "async-batch"
-target = "registered"
-poll_with = "GetFirmwareJobStatus"
-operations_page = "operations/firmware.md"
-client_command = "batch_update_firmware_by_node_type <rack_id> <node_type> <target:filename>..."
-
 [rpcs."RackManager/BatchUpdateFirmware"]
 category = "firmware-updates"
 execution = "async-batch"
 target = "ephemeral"
-poll_with = "GetFirmwareJobStatus"
+poll_with = "GetJobStatus"
 operations_page = "operations/firmware.md"
 client_command = "batch_update_firmware <nodes.csv> <targets.csv>"
 
@@ -273,14 +193,14 @@ client_command = "batch_update_firmware <nodes.csv> <targets.csv>"
 category = "firmware-updates"
 execution = "async-batch"
 target = "ephemeral"
-poll_with = "GetFirmwareJobStatus"
+poll_with = "GetJobStatus"
 operations_page = "operations/firmware.md"
 
 [rpcs."RackManager/ApplyFirmwareObject"]
 category = "firmware-updates"
 execution = "async-batch"
 target = "ephemeral"
-poll_with = "GetFirmwareJobStatus"
+poll_with = "GetJobStatus"
 operations_page = "operations/firmware.md"
 
 [rpcs."RackManager/ListSwitchFirmware"]
@@ -363,9 +283,27 @@ category = "scale-up-fabric"
 execution = "sync"
 target = "ephemeral"
 operations_page = "operations/switch-management.md"
-note = "This server returns UNIMPLEMENTED for live multi-fabric inspection."
 [rpcs."RackManager/InspectScaleUpFabrics".grpc_errors]
-UNIMPLEMENTED = "Live multi-fabric inspection is not implemented by this server."
+INVALID_ARGUMENT = "The grpc-timeout metadata is malformed."
+DEADLINE_EXCEEDED = "The grpc-timeout leaves no time for inspection."
+
+[rpcs."RackManager/BatchSetScaleUpFabricLinkConfig"]
+category = "scale-up-fabric"
+execution = "sync"
+target = "ephemeral"
+operations_page = "operations/switch-management.md"
+note = "This server returns UNIMPLEMENTED without validating the request or contacting switches."
+[rpcs."RackManager/BatchSetScaleUpFabricLinkConfig".grpc_errors]
+UNIMPLEMENTED = "Batch link configuration is not implemented by this server."
+
+[rpcs."RackManager/BatchGetScaleUpFabricLinkConfig"]
+category = "scale-up-fabric"
+execution = "sync"
+target = "ephemeral"
+operations_page = "operations/switch-management.md"
+note = "In the example, use a switch type such as SWITCH_GB200_NVIDIA and omit node_descriptor, or omit type and supply a switch node_descriptor. Set host_endpoint to the NVUE management IP and provide username/password credentials. Omit bmc_endpoint and additional_host_endpoints for this read."
+[rpcs."RackManager/BatchGetScaleUpFabricLinkConfig".grpc_errors]
+INVALID_ARGUMENT = "The switch inventory is absent or empty, or a node ID is blank or duplicated. RMS rejects the batch before contacting any switch."
 
 [rpcs."RackManager/BatchResetSwitchSdnFactoryDefault"]
 category = "scale-up-fabric"
@@ -455,13 +393,23 @@ client_command = "job_status <job_id> [--include-child-job-states]"
 INVALID_ARGUMENT = "The `job_id` is empty."
 NOT_FOUND = "No tracked job has the supplied `job_id`."
 
-[rpcs."RackManager/GetFirmwareJobStatus"]
-override_async_check = true
+[rpcs."RackManager/ListActiveJobs"]
 category = "utility-jobs"
 execution = "sync"
 target = "none"
-operations_page = "operations/firmware.md"
-client_command = "firmware_job_status <job_id>"
+operations_page = "operations/utility.md"
+client_command = "list_active_jobs [--rack-id RACK] [--node-id NODE] [--workflow-type TYPE] [--page-size N] [--page-token TOKEN]"
+[rpcs."RackManager/ListActiveJobs".grpc_errors]
+INVALID_ARGUMENT = "The workflow type is unknown or the page token is invalid for the requested RPC and filters."
+
+[rpcs."RackManager/ListJobHistory"]
+category = "utility-jobs"
+execution = "sync"
+target = "none"
+operations_page = "operations/utility.md"
+client_command = "list_job_history [--rack-id RACK] [--node-id NODE] [--workflow-type TYPE] [--page-size N] [--page-token TOKEN]"
+[rpcs."RackManager/ListJobHistory".grpc_errors]
+INVALID_ARGUMENT = "The workflow type is unknown or the page token is invalid for the requested RPC and filters."
 
 [rpcs."RackManager/GetSwitchSystemImageJobStatus"]
 override_async_check = true

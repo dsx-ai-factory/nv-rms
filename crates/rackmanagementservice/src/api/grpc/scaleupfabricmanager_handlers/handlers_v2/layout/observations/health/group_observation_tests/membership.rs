@@ -114,14 +114,15 @@ async fn readiness_and_healthy_membership_accept_multiple_asics_at_one_switch_po
 
 #[tokio::test]
 async fn offline_node_rows_do_not_establish_membership_or_healthy_switches() {
-    let placeholder = nmx::NmxSwitchNodeInfo {
-        loc: Some(nmx::NmxLocationInfo {
+    let placeholder = nmx::SwitchNodeInfo {
+        loc: Some(nmx::LocationInfo {
             chassis_serial_number: String::new(),
             tray_index: u64::MAX,
             location: None,
         }),
         num_switches: 2,
         node_health: 1,
+        ..Default::default()
     };
 
     let mut client = healthy_client();
@@ -133,7 +134,7 @@ async fn offline_node_rows_do_not_establish_membership_or_healthy_switches() {
         .retain(|device| {
             matches!(
                 device.device,
-                Some(nmx::nmx_device_topo_info::Device::SwitchTopoInfo(_))
+                Some(nmx::device_topo_info::Device::SwitchTopoInfo(_))
             )
         });
 
@@ -168,12 +169,12 @@ async fn offline_node_rows_do_not_establish_membership_or_healthy_switches() {
 async fn missing_or_foreign_or_unknown_live_switch_positions_do_not_match() {
     for location in [
         None,
-        Some(nmx::NmxLocationInfo {
+        Some(nmx::LocationInfo {
             chassis_serial_number: "foreign".into(),
             tray_index: 5,
             location: None,
         }),
-        Some(nmx::NmxLocationInfo {
+        Some(nmx::LocationInfo {
             chassis_serial_number: "rack-A01".into(),
             tray_index: u64::MAX,
             location: None,
@@ -184,8 +185,7 @@ async fn missing_or_foreign_or_unknown_live_switch_positions_do_not_match() {
         let topology = scripted_response_mut(&mut client.topology_results);
 
         for device in &mut topology.device_topo_info {
-            if let Some(nmx::nmx_device_topo_info::Device::SwitchTopoInfo(switch)) =
-                &mut device.device
+            if let Some(nmx::device_topo_info::Device::SwitchTopoInfo(switch)) = &mut device.device
             {
                 switch.loc = location.clone();
             }
@@ -217,7 +217,7 @@ async fn missing_or_foreign_or_unknown_live_switch_positions_do_not_match() {
 async fn foreign_or_unknown_gpu_locations_fail_only_with_expected_compute_membership() {
     for location in [
         None,
-        Some(nmx::NmxLocationInfo {
+        Some(nmx::LocationInfo {
             chassis_serial_number: "rack-A01".into(),
             tray_index: 99,
             location: None,
@@ -232,7 +232,7 @@ async fn foreign_or_unknown_gpu_locations_fail_only_with_expected_compute_member
                 .device_topo_info
                 .iter_mut()
                 .find_map(|device| match device.device.as_mut() {
-                    Some(nmx::nmx_device_topo_info::Device::GpuTopoInfo(gpu)) => Some(gpu),
+                    Some(nmx::device_topo_info::Device::GpuTopoInfo(gpu)) => Some(gpu),
                     _ => None,
                 })
                 .unwrap();
@@ -258,12 +258,12 @@ async fn incomplete_gpu_discovery_is_unknown_without_using_unverified_slot_ids()
         .device_topo_info
         .iter_mut()
         .find_map(|device| match device.device.as_mut() {
-            Some(nmx::nmx_device_topo_info::Device::GpuTopoInfo(gpu)) => Some(gpu),
+            Some(nmx::device_topo_info::Device::GpuTopoInfo(gpu)) => Some(gpu),
             _ => None,
         })
         .unwrap();
 
-    gpu.loc.as_mut().unwrap().location = Some(nmx::NmxLocation {
+    gpu.loc.as_mut().unwrap().location = Some(nmx::Location {
         slot_id: 777,
         ..Default::default()
     });

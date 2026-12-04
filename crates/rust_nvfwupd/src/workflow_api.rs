@@ -28,7 +28,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nvue_client::Client as NvueClient;
-use redfish_client::RedfishClient;
+use redfish_client::{RedfishClient, ResetType};
 use reqwest::header::HeaderValue;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -45,20 +45,24 @@ use crate::gh_rftarget::GHRFTarget;
 use crate::hgxb100_rftarget::{HGXB100RFTarget, HGXRUBINRFTarget};
 use crate::pldm::{self, FirmwarePkg};
 use crate::powershelf_rftarget::{is_powershelf_on_reset_handoff_task, PowerShelfRFTarget};
-use crate::rf_target::{CmdArgs, PkgParser, RFTarget, UpdatePreconditionMode};
+use crate::rf_target::{
+    message_has_structured_failure, CmdArgs, PkgParser, RFTarget, UpdatePreconditionMode,
+};
 use crate::util::TraceFlags;
 use crate::utils::Util as NvUtils;
 use crate::workflow::{
-    ActivationMode, ActivationRequest, ActivationSummary, FirmwareComponent, FirmwareUpdateOutcome,
-    FirmwareUpdateRequest, FirmwareVersionCheckRequest, FirmwareVersionCheckSummary,
-    FirmwareVersionCheckTarget, FlintFirmwareUpdateRequest, FlintFirmwareVersionCheckRequest,
-    HostTargetConfig, NvFwUpdError, Result, ServerType, StagedMode, TargetConfig, TaskHandle,
-    TaskState, TaskStatus, UpdateSummary,
+    ActivationCommand, ActivationMode, ActivationRequest, ActivationSummary, FirmwareComponent,
+    FirmwareUpdateOutcome, FirmwareUpdateRequest, FirmwareVersionCheckRequest,
+    FirmwareVersionCheckSummary, FirmwareVersionCheckTarget, FlintFirmwareUpdateRequest,
+    FlintFirmwareVersionCheckRequest, HostTargetConfig, NvFwUpdError, Result, ServerType,
+    StagedMode, TargetConfig, TaskHandle, TaskState, TaskStatus, UpdateSummary,
 };
 
-use crate::compute_power::ComputePowerPaths;
+use crate::compute_power::{ComputePowerPaths, ComputeResetResource};
 use crate::compute_timing::ComputeFirmwareTiming;
 
+mod metadata_comparison;
+pub use metadata_comparison::instance_identity as firmware_component_instance_identity;
 mod switch_bmc;
 
 const DEFAULT_REDFISH_TIMEOUT_SECS: u64 = 900;
@@ -113,7 +117,7 @@ const ACTIVATION_RECOVERY_PROBE_TIMEOUT_SECS: u64 = 5;
 #[cfg(test)]
 const ACTIVATION_RECOVERY_PROBE_TIMEOUT_SECS: u64 = 1;
 
-/// Additive workflow facade for callers that own NVUE and/or switch BMC transports.
+/// Additive workflow facade for caller-owned transports and compute reset policies.
 ///
 /// The process CLI and existing library callers can continue using the free
 /// workflow functions. Hosted switch callers can attach request-scoped NVUE
@@ -123,6 +127,9 @@ pub struct WorkflowContext {
     nvue_client: Option<Arc<NvueClient>>,
     compute_timing: Option<ComputeFirmwareTiming>,
     compute_power_paths: ComputePowerPaths,
+    compute_reset: Option<(ComputeResetResource, ResetType)>,
+    compute_reset_stabilization: Duration,
+    version_check_excluded_inventory: Vec<String>,
     switch_bmc_client: Option<RedfishClient>,
 }
 
@@ -150,6 +157,68 @@ impl WorkflowContext {
     /// Empty paths retain existing resource and action discovery.
     pub fn with_compute_power_paths(mut self, paths: ComputePowerPaths) -> Self {
         self.compute_power_paths = paths;
+        self
+    }
+
+    /// Observe one standard Redfish reset through the existing single-command mode.
+    ///
+    /// Supplied endpoints replace this context's paths. An omitted reset path
+    /// uses the selected resource's advertised action; a configured path must
+    /// match that action when advertised. The resource selects recovery rules;
+    /// the reset type selects the POST payload. A state path must be configured.
+    /// Completion requires a successful Task or Task Monitor result followed by
+    /// resource recovery; a missing receipt cannot prove completion. Polling and recovery
+    /// share the selected resource's attempt budget, which must be nonzero.
+    /// A lost submission response does not prove rejection; verify target state before retrying.
+    /// Existing callers without this opt-in retain their current command behavior.
+    ///
+    /// ```
+    /// use nvfwupd::compute_power::{ComputePowerPaths, ComputeResetResource};
+    /// use nvfwupd::workflow_api::WorkflowContext;
+    /// use redfish_client::ResetType;
+    /// let workflow = WorkflowContext::new().with_compute_reset(
+    ///     ComputeResetResource::Manager,
+    ///     ResetType::ForceRestart,
+    ///     ComputePowerPaths {
+    ///         system_state_path: Some("/redfish/v1/Managers/Controller".into()),
+    ///         ..ComputePowerPaths::default()
+    ///     },
+    /// );
+    /// ```
+    pub fn with_compute_reset(
+        mut self,
+        resource: ComputeResetResource,
+        reset_type: ResetType,
+        paths: ComputePowerPaths,
+    ) -> Self {
+        self.compute_reset = Some((resource, reset_type));
+        self.compute_power_paths = paths;
+
+        self
+    }
+
+    /// Wait after submitting a reset before beginning read-only recovery probes.
+    /// The default is zero; this delay does not consume polling attempts.
+    pub fn with_compute_reset_stabilization(mut self, delay: Duration) -> Self {
+        self.compute_reset_stabilization = delay;
+        self
+    }
+
+    /// Exclude inventory members whose activation is pending from package version checks.
+    ///
+    /// Paths match exact inventory resources, ignoring ASCII case and a trailing slash.
+    /// Expected-inventory checks still use the complete inventory. Excluded explicit
+    /// targets become unverified rows, and `verification_deferred` marks a result
+    /// whose only missing evidence is excluded. An empty list keeps the existing check.
+    ///
+    /// ```
+    /// use nvfwupd::workflow_api::WorkflowContext;
+    /// let workflow = WorkflowContext::new().with_version_check_excluded_inventory(vec![
+    ///     "/redfish/v1/UpdateService/FirmwareInventory/FW_BMC_0".to_owned(),
+    /// ]);
+    /// ```
+    pub fn with_version_check_excluded_inventory(mut self, paths: Vec<String>) -> Self {
+        self.version_check_excluded_inventory = paths;
         self
     }
 
@@ -181,6 +250,38 @@ impl WorkflowContext {
         target: TargetConfig,
     ) -> Result<Vec<FirmwareComponent>> {
         get_firmware_inventory_with_context(self, target).await
+    }
+
+    /// Compare caller-supplied version metadata using this target's identity rules.
+    ///
+    /// Reads inventory and, where required, related hardware identifiers. Does not
+    /// download, parse, upload, or activate firmware packages.
+    ///
+    /// ```no_run
+    /// # async fn example(target: nvfwupd::workflow::TargetConfig) -> nvfwupd::workflow::Result<()> {
+    /// use nvfwupd::workflow::FirmwareVersionMetadata;
+    /// let comparisons = nvfwupd::workflow_api::WorkflowContext::new()
+    ///     .compare_firmware_metadata(target, &[FirmwareVersionMetadata {
+    ///         component: "BMC".into(), version: "1.2.3".into(),
+    ///         bundle: "BMC".into(), ..Default::default()
+    ///     }]).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn compare_firmware_metadata(
+        &self,
+        target: TargetConfig,
+        metadata: &[crate::workflow::FirmwareVersionMetadata],
+    ) -> Result<Vec<crate::workflow::FirmwareMetadataComparison>> {
+        let rf_target = self.target_builder(&target).build_target()?;
+        let inventory = fetch_firmware_inventory_map(&rf_target, &target.ip, None).await?;
+        Ok(metadata_comparison::compare(
+            rf_target.as_rf_target(),
+            target.server_type,
+            &inventory,
+            metadata,
+        )
+        .await)
     }
 
     /// Retrieve all installed instances of one logical switch firmware component.
@@ -696,6 +797,7 @@ struct WorkflowTargetBuilder<'a> {
     compute_timing: Option<ComputeFirmwareTiming>,
     compute_power_paths: ComputePowerPaths,
     switch_bmc_client: Option<&'a RedfishClient>,
+    disable_redirects: bool,
 }
 
 impl<'a> WorkflowTargetBuilder<'a> {
@@ -706,6 +808,7 @@ impl<'a> WorkflowTargetBuilder<'a> {
             compute_timing: None,
             compute_power_paths: ComputePowerPaths::default(),
             switch_bmc_client: None,
+            disable_redirects: false,
         }
     }
 
@@ -719,6 +822,7 @@ impl<'a> WorkflowTargetBuilder<'a> {
             compute_timing: None,
             compute_power_paths: ComputePowerPaths::default(),
             switch_bmc_client: None,
+            disable_redirects: false,
         }
     }
 
@@ -838,7 +942,7 @@ impl<'a> WorkflowTargetBuilder<'a> {
             password,
             AccessType::Login,
             self.timeout_secs(),
-            session_token.is_some(),
+            session_token.is_some() || self.disable_redirects,
         )
     }
 
@@ -1506,6 +1610,16 @@ async fn verify_firmware_target_versions_with_expected_inventory_context(
     expected_inventory: Option<&[String]>,
     expected_inventory_mode: ExpectedInventoryVersionCheckMode,
 ) -> Result<FirmwareVersionCheckSummary> {
+    let included = |path: &str| {
+        !context
+            .version_check_excluded_inventory
+            .iter()
+            .any(|excluded| {
+                path.trim_end_matches('/')
+                    .eq_ignore_ascii_case(excluded.trim_end_matches('/'))
+            })
+    };
+
     let target_groups = group_firmware_version_check_targets(targets);
     let mut firmware_files = Vec::new();
     for (firmware_file, _) in &target_groups {
@@ -1522,8 +1636,25 @@ async fn verify_firmware_target_versions_with_expected_inventory_context(
 
     let mut parse_errors = Vec::new();
     let mut checks = Vec::new();
+
     for (firmware_file, grouped_targets) in target_groups {
-        let scope = firmware_version_check_scope(target.server_type, &grouped_targets);
+        let mut scope = firmware_version_check_scope(target.server_type, &grouped_targets);
+
+        // Explicit targets removed from the active scope remain part of the request,
+        // including excluded selectors grouped with a package-wide one.
+        let deferred_targets: Vec<_> = match &mut scope {
+            FirmwareVersionCheckScope::Components(targets) => {
+                targets.extract_if(.., |path| !included(path)).collect()
+            }
+            FirmwareVersionCheckScope::Package => grouped_targets
+                .iter()
+                .flat_map(|selector| {
+                    version_check_update_targets(target.server_type, &selector.component)
+                })
+                .filter(|path| is_firmware_inventory_target(path) && !included(path))
+                .collect(),
+        };
+
         let mut pkg_parser = pldm::get_pkg_parser(&firmware_file, false, false, None).await;
         let (status, message) = pkg_parser.parse_pkg(&firmware_file, None).await;
         if !status {
@@ -1536,7 +1667,8 @@ async fn verify_firmware_target_versions_with_expected_inventory_context(
                 if !parse_errors.contains(&parse_error) {
                     parse_errors.push(parse_error);
                 }
-                checks.push((scope, None, json!({}), false));
+
+                checks.push((scope, deferred_targets, None, json!({}), false));
                 continue;
             }
 
@@ -1558,6 +1690,7 @@ async fn verify_firmware_target_versions_with_expected_inventory_context(
         };
         checks.push((
             scope,
+            deferred_targets,
             pre_update_scope,
             json!(pkg_parser.apname_version_dict()),
             has_package_versions,
@@ -1567,8 +1700,20 @@ async fn verify_firmware_target_versions_with_expected_inventory_context(
 
     if checks
         .iter()
-        .all(|(_, _, _, has_package_versions)| !has_package_versions)
+        .all(|(_, _, _, _, has_package_versions)| !has_package_versions)
     {
+        let mut components = Vec::new();
+
+        merge_firmware_version_components(
+            &mut components,
+            checks
+                .iter()
+                .flat_map(|(_, deferred_targets, _, _, _)| deferred_targets)
+                .map(|target| deferred_firmware_component(target))
+                .collect(),
+            false,
+        );
+
         return Ok(FirmwareVersionCheckSummary {
             matched: true,
             details: json!({
@@ -1577,7 +1722,7 @@ async fn verify_firmware_target_versions_with_expected_inventory_context(
                 "reason": "no parseable package version metadata was available",
                 "packages": firmware_files,
                 "package_parse_errors": parse_errors,
-                "components": [],
+                "components": components,
                 "mismatches": [],
             }),
         });
@@ -1600,19 +1745,93 @@ async fn verify_firmware_target_versions_with_expected_inventory_context(
         }
     };
 
+    // Some(true) is active and Some(false) pending. With exclusions, a URI that
+    // cannot be resolved to this BMC is neither.
+    let unscoped = context.version_check_excluded_inventory.is_empty();
+
+    let inventory_included = |path: &str| {
+        if path.starts_with('/') {
+            return Some(included(path));
+        }
+
+        // OEM DataSourceUri can be absolute. Match only same-origin identities.
+        rf_target
+            .target_access()
+            .same_origin_request_path(path, "firmware inventory URI")
+            .ok()
+            .map(|path| included(&path))
+            .or(unscoped.then_some(true))
+    };
+
+    let package_count = checks.len();
+
+    let mut deferred_checks = Vec::new();
     let mut components = Vec::new();
     let mut all_targets_matched = true;
-    for (scope, pre_update_scope, package_versions, _) in checks {
+    let mut active_evidence_missing = false;
+
+    for (scope, deferred_targets, pre_update_scope, package_versions, parsed) in checks {
         let mut scoped_inventory = inventory.clone();
         let missing_components =
             scope_firmware_inventory(target.server_type, &scope, &mut scoped_inventory);
-        let checked_components = compare_inventory_to_package_versions(
+
+        let pending_inventory: Map<String, Value> = scoped_inventory
+            .iter()
+            .filter(|(path, _)| inventory_included(path) == Some(false))
+            .map(|(path, item)| (path.clone(), item.clone()))
+            .collect();
+
+        scoped_inventory.retain(|path, _| inventory_included(path) != Some(false));
+
+        let InventoryComparison {
+            components: mut checked_components,
+            identity_unavailable,
+        } = compare_inventory_to_package_versions(
             rf_target.as_rf_target(),
             &scoped_inventory,
             &package_versions,
             rf_target.switch_bmc_client().is_some(),
         )
         .await;
+
+        // In any scope, an unread identity leaves package applicability unresolved.
+        active_evidence_missing |= identity_unavailable;
+
+        // A member neither confirmed active nor pending gets no verdict, and its
+        // evidence gap is never attributed to pending activation.
+        for component in checked_components
+            .iter_mut()
+            .filter_map(Value::as_object_mut)
+        {
+            let path = component.get("inventory_path").and_then(Value::as_str);
+
+            if path.is_some_and(|path| inventory_included(path).is_none())
+                && component.get("status").and_then(Value::as_str) != Some("unverified")
+            {
+                let reason = "inventory URI could not be matched against pending activation";
+
+                component.insert("status".to_owned(), json!("unverified"));
+                component.insert("reason".to_owned(), json!(reason));
+
+                active_evidence_missing = true;
+            }
+        }
+
+        // Package-wide inventory may include APs outside this package. Only
+        // explicitly selected active targets establish an evidence gap here.
+        active_evidence_missing |= matches!(&scope, FirmwareVersionCheckScope::Components(_))
+            && checked_components.iter().any(|component| {
+                component.get("status").and_then(Value::as_str) == Some("unverified")
+            });
+
+        // An explicit excluded target ties its package to the pending work
+        // without an inventory probe, unless activation cannot repair its parse error.
+        let explicitly_deferred = parsed && !deferred_targets.is_empty();
+
+        if explicitly_deferred || !pending_inventory.is_empty() {
+            deferred_checks.push((pending_inventory, package_versions, explicitly_deferred));
+        }
+
         // Package completeness is required only to skip an update. Keep the
         // original scope and comparison rows for post-activation verification:
         // package APs absent from inventory must not become new mismatches.
@@ -1639,7 +1858,18 @@ async fn verify_firmware_target_versions_with_expected_inventory_context(
             checked_components,
             scope.replaces_concrete_with_unverified(),
         );
+
         merge_firmware_version_components(&mut components, missing_components, true);
+
+        // Deferred rows never replace version evidence from another package.
+        merge_firmware_version_components(
+            &mut components,
+            deferred_targets
+                .iter()
+                .map(|target| deferred_firmware_component(target))
+                .collect(),
+            false,
+        );
     }
 
     let mismatches: Vec<Value> = components
@@ -1672,18 +1902,71 @@ async fn verify_firmware_target_versions_with_expected_inventory_context(
         "matched"
     };
 
-    Ok(FirmwareVersionCheckSummary {
+    let mut summary = FirmwareVersionCheckSummary {
         matched,
         details: json!({
             "status": status,
-            "all_targets_matched": all_targets_matched,
+            "all_targets_matched": all_targets_matched && deferred_checks.is_empty(),
             "packages": firmware_files,
             "package_parse_errors": parse_errors,
             "comparable_components": comparable_count,
             "components": components,
             "mismatches": mismatches,
         }),
-    })
+    };
+
+    // Active version evidence settles the result without probing the identity of
+    // pending components. Without it, the gap is deferred only when every package
+    // excluded a member and no active explicit target lacks evidence.
+    let deferred = comparable_count == 0
+        && !active_evidence_missing
+        && !deferred_checks.is_empty()
+        && deferred_checks.len() == package_count
+        && excluded_members_cover_packages(&rf_target, deferred_checks).await;
+
+    if let Some(details) = summary.details.as_object_mut().filter(|_| deferred) {
+        details.insert("verification_deferred".to_owned(), Value::Bool(true));
+    }
+
+    Ok(summary)
+}
+
+/// Whether each package's excluded members fall within that package.
+///
+/// An explicitly excluded target ties its package to the pending work. A
+/// package-wide scope counts only when its versions cover an excluded inventory
+/// member, so an unrelated package's missing evidence is not deferred.
+async fn excluded_members_cover_packages(
+    rf_target: &WorkflowTarget,
+    deferred_checks: Vec<(Map<String, Value>, Value, bool)>,
+) -> bool {
+    for (pending_inventory, package_versions, explicitly_deferred) in deferred_checks {
+        if explicitly_deferred {
+            continue;
+        }
+
+        let components = compare_inventory_to_package_versions(
+            rf_target.as_rf_target(),
+            &pending_inventory,
+            &package_versions,
+            rf_target.switch_bmc_client().is_some(),
+        )
+        .await
+        .components;
+
+        let covered = components.iter().any(|component| {
+            matches!(
+                component.get("status").and_then(Value::as_str),
+                Some("matched" | "mismatched")
+            )
+        });
+
+        if !covered {
+            return false;
+        }
+    }
+
+    true
 }
 
 /// Start or run a firmware update through the NVFWUPD workflow facade.
@@ -2072,6 +2355,45 @@ async fn activate_firmware_with_context(
         return Err(NvFwUpdError::Message("activation cancelled".to_string()));
     }
 
+    if let Some((resource, reset_type)) = &context.compute_reset {
+        if request.mode != ActivationMode::SingleCommand(ActivationCommand::PowerCycle)
+            || is_switch(target.server_type)
+            || target.server_type == ServerType::PowerShelf
+        {
+            return Err(NvFwUpdError::Unsupported(
+                "compute reset requires a compute single power-cycle command",
+            ));
+        }
+
+        let timing = context.compute_timing();
+
+        let attempts = match resource {
+            ComputeResetResource::System => timing.power_on_attempts,
+            ComputeResetResource::Manager => timing.bmc_recovery_attempts,
+        };
+
+        if attempts == 0 {
+            return Err(NvFwUpdError::Message(
+                "compute reset recovery requires at least one attempt".to_owned(),
+            ));
+        }
+
+        // A redirect must not replay the reset POST against another action.
+        let mut builder = context.target_builder(&target);
+        builder.disable_redirects = true;
+
+        let access = builder.build_bmc_access()?;
+
+        return activate_compute_reset(
+            context,
+            &access,
+            *resource,
+            *reset_type,
+            request.cancellation.unwrap_or_default(),
+        )
+        .await;
+    }
+
     match request.mode {
         ActivationMode::FullGb200Compute => activate_full_compute(context, target).await,
         ActivationMode::SwitchPowerCycle => activate_switch_power_cycle(context, target).await,
@@ -2088,6 +2410,434 @@ async fn activate_firmware_with_context(
             })
         }
     }
+}
+
+/// Submit one reset once; all subsequent operations are read-only and cancellable.
+async fn activate_compute_reset(
+    context: &WorkflowContext,
+    access: &BmcAccess,
+    resource: ComputeResetResource,
+    reset_type: ResetType,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Result<ActivationSummary> {
+    if !matches!(reset_type, ResetType::PowerCycle | ResetType::ForceRestart) {
+        return Err(NvFwUpdError::Unsupported("compute reset type"));
+    }
+
+    let timing = context.compute_timing();
+    let paths = &context.compute_power_paths;
+
+    let path = paths
+        .system_state_path
+        .as_deref()
+        .ok_or_else(|| NvFwUpdError::InvalidResponse {
+            context: "compute reset resource",
+            message: "single-reset recovery requires a configured system_state_path".to_owned(),
+        })?;
+
+    let baseline = compute_reset_read(access, path, timing.recovery_probe_timeout);
+
+    let (status, before) =
+        cancel
+            .run_until_cancelled(baseline)
+            .await
+            .ok_or(NvFwUpdError::Cancelled {
+                operation: "compute reset baseline",
+            })??;
+
+    if status != reqwest::StatusCode::OK {
+        return Err(NvFwUpdError::Message(format!(
+            "compute reset baseline returned HTTP {status}"
+        )));
+    }
+
+    if resource == ComputeResetResource::System
+        && before.get("PowerState").and_then(Value::as_str) != Some("On")
+    {
+        return Err(NvFwUpdError::Message(
+            "host reset requires power On before submission".to_owned(),
+        ));
+    }
+
+    let action = match resource {
+        ComputeResetResource::System => "#ComputerSystem.Reset",
+        ComputeResetResource::Manager => "#Manager.Reset",
+    };
+
+    let advertised = before
+        .get("Actions")
+        .and_then(|actions| actions.get(action)?.get("target")?.as_str());
+
+    if let (Some(configured), Some(advertised)) = (paths.system_reset_path.as_deref(), advertised) {
+        let configured_url = access
+            .same_origin_request_url(configured, "compute reset action")
+            .map_err(NvFwUpdError::Message)?;
+
+        let advertised_url = access
+            .same_origin_request_url(advertised, "compute reset action")
+            .map_err(NvFwUpdError::Message)?;
+
+        if configured_url != advertised_url {
+            return Err(NvFwUpdError::InvalidResponse {
+                context: "compute reset action",
+                message: format!("configured reset path conflicts with the resource's {action}"),
+            });
+        }
+    }
+
+    let reset_path = paths
+        .system_reset_path
+        .as_deref()
+        .or(advertised)
+        .ok_or_else(|| NvFwUpdError::InvalidResponse {
+            context: "compute reset action",
+            message: format!("{action} was not advertised and no reset path was configured"),
+        })?;
+
+    if cancel.is_cancelled() {
+        return Err(NvFwUpdError::Cancelled {
+            operation: "compute reset before submission",
+        });
+    }
+
+    // Once the POST starts, await its response: cancellation cannot undo submission.
+    let response = access
+        .dispatch_response(
+            reqwest::Method::POST,
+            reset_path,
+            Some(&json!({"ResetType": reset_type})),
+            timing.request_timeout,
+        )
+        .await
+        .map_err(|message| NvFwUpdError::Transport {
+            operation: "compute reset submission (acceptance unconfirmed; verify target state before retrying)",
+            message,
+        })?;
+
+    if !response.status().is_success() {
+        return Err(NvFwUpdError::Message(format!(
+            "compute reset submission returned HTTP {}",
+            response.status()
+        )));
+    }
+
+    let location = response
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+
+    let body = response.json::<Value>().await.unwrap_or(Value::Null);
+
+    // Prefer a Task body; another resource must not hide the Location fallback.
+    let task = body
+        .get("@odata.id")
+        .filter(|_| is_compute_reset_task(&body))
+        .and_then(Value::as_str)
+        .filter(|path| !path.trim().is_empty())
+        .map(str::to_owned);
+
+    let is_monitor = task.is_none();
+
+    if cancel.is_cancelled() {
+        return Err(NvFwUpdError::Cancelled {
+            operation: "compute reset after submission; reset already submitted",
+        });
+    }
+
+    let task = task.or(location).filter(|path| !path.trim().is_empty()).ok_or_else(|| NvFwUpdError::InvalidResponse {
+        context: "compute reset receipt",
+        message: "reset request was accepted once; recovery remains unverified; verify target state before retrying. No usable task reference was returned".to_owned(),
+    })?;
+
+    if cancel
+        .run_until_cancelled(tokio::time::sleep(context.compute_reset_stabilization))
+        .await
+        .is_none()
+    {
+        return Err(NvFwUpdError::Cancelled {
+            operation: "compute reset stabilization; reset already submitted",
+        });
+    }
+
+    wait_for_compute_reset(context, access, resource, path, &task, is_monitor, &cancel).await
+}
+
+/// Preserve HTTP status so missing tasks, access failures, and outages stay distinct.
+async fn compute_reset_read(
+    access: &BmcAccess,
+    path: &str,
+    timeout: Duration,
+) -> Result<(reqwest::StatusCode, Value)> {
+    let response = access
+        .dispatch_response(reqwest::Method::GET, path, None, timeout)
+        .await
+        .map_err(|message| NvFwUpdError::Transport {
+            operation: "compute reset probe",
+            message,
+        })?;
+
+    let status = response.status();
+
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        return Err(NvFwUpdError::AuthFailed {
+            target: access.ip.clone(),
+            message: format!("reset probe returned HTTP {status}"),
+        });
+    }
+
+    // Pending and no-content responses do not require a JSON body.
+    let body = if status.is_success()
+        && !matches!(
+            status,
+            reqwest::StatusCode::ACCEPTED | reqwest::StatusCode::NO_CONTENT
+        ) {
+        response
+            .json::<Value>()
+            .await
+            .map_err(|error| NvFwUpdError::InvalidResponse {
+                context: "compute reset probe",
+                message: NvUtils::sanitize_log(&error.to_string()),
+            })?
+    } else {
+        Value::Null
+    };
+
+    Ok((status, body))
+}
+
+/// Use Task metadata when provided, otherwise require a task-specific state field.
+/// Submission and recovery share this rule without assuming a task URI layout.
+fn is_compute_reset_task(task: &Value) -> bool {
+    match task.get("@odata.type") {
+        Some(kind) => kind
+            .as_str()
+            .is_some_and(|kind| kind.starts_with("#Task.") && kind.ends_with(".Task")),
+        None => task.get("TaskState").and_then(Value::as_str).is_some(),
+    }
+}
+
+/// Validate Task health or the final reset action response from a Location monitor.
+fn compute_reset_task_completed(
+    task: &Value,
+    path: &str,
+    http_status: reqwest::StatusCode,
+    is_monitor: bool,
+) -> Result<bool> {
+    if http_status == reqwest::StatusCode::ACCEPTED {
+        return Ok(false);
+    }
+
+    if http_status == reqwest::StatusCode::NO_CONTENT {
+        return if is_monitor {
+            Ok(true)
+        } else {
+            Err(NvFwUpdError::InvalidResponse {
+                context: "compute reset task",
+                message: "reset already submitted; completion remains unverified: Task resource returned HTTP 204 without a completion document; verify target state before retrying".to_owned(),
+            })
+        };
+    }
+
+    if http_status != reqwest::StatusCode::OK {
+        if is_monitor
+            && http_status.is_client_error()
+            && !matches!(
+                http_status,
+                reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE
+            )
+        {
+            return Err(NvFwUpdError::TaskFailed {
+                task_id: Some(NvUtils::sanitize_log(path)),
+                message: format!("reset task monitor returned HTTP {http_status}"),
+            });
+        }
+
+        return Ok(false);
+    }
+
+    // Redfish action responses can report Success inside the error envelope.
+    let monitor_result = task
+        .get("error")
+        .filter(|_| is_monitor && !is_compute_reset_task(task));
+
+    let monitor_code = monitor_result.and_then(|result| result.get("code")?.as_str());
+
+    if !is_compute_reset_task(task) && monitor_code.is_none() {
+        return Err(NvFwUpdError::InvalidResponse {
+            context: "compute reset task",
+            message: "reset task response does not identify a Task resource".to_owned(),
+        });
+    }
+
+    let state = task.get("TaskState").and_then(Value::as_str);
+    let status = task.get("TaskStatus");
+
+    let unhealthy_message = task
+        .get("Messages")
+        .into_iter()
+        .chain(monitor_result.and_then(|result| result.get("@Message.ExtendedInfo")))
+        .filter_map(Value::as_array)
+        .flatten()
+        .any(|message| {
+            message_has_structured_failure(message)
+                || message
+                    .get("Severity")
+                    .or_else(|| message.get("MessageSeverity"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| value != "OK")
+        });
+
+    if unhealthy_message
+        || monitor_code.is_some_and(|code| code.rsplit('.').next() != Some("Success"))
+        || status.is_some_and(|value| value.as_str() != Some("OK"))
+        || matches!(
+            state,
+            Some(
+                "Exception"
+                    | "Failed"
+                    | "Aborted"
+                    | "Killed"
+                    | "Cancelled"
+                    | "Canceled"
+                    | "Interrupted"
+            )
+        )
+    {
+        return Err(NvFwUpdError::TaskFailed {
+            task_id: Some(NvUtils::sanitize_log(path)),
+            message: if let Some(code) = monitor_code {
+                let code = NvUtils::sanitize_log(code);
+
+                format!("reset task monitor failed: code={code}, unhealthy_messages={unhealthy_message}")
+            } else {
+                format!("reset task failed: state={state:?}, status={status:?}")
+            },
+        });
+    }
+
+    Ok(monitor_code.is_some() || state == Some("Completed"))
+}
+
+/// Complete only after the reset Task or monitor succeeds and its resource recovers.
+/// Probes never submit or retry a reset. Missing tasks cannot establish completion.
+/// Timeout diagnostics retain HTTP statuses and errors without resource bodies.
+async fn wait_for_compute_reset(
+    context: &WorkflowContext,
+    access: &BmcAccess,
+    resource: ComputeResetResource,
+    path: &str,
+    task: &str,
+    is_monitor: bool,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<ActivationSummary> {
+    let timing = context.compute_timing();
+
+    let (attempts, interval) = match resource {
+        ComputeResetResource::System => (timing.power_on_attempts, timing.power_on_interval),
+        ComputeResetResource::Manager => {
+            (timing.bmc_recovery_attempts, timing.bmc_recovery_interval)
+        }
+    };
+
+    let started = tokio::time::Instant::now();
+
+    let mut task_completed = false;
+    let mut last_observation = "no recovery probes completed".to_owned();
+
+    for attempt in 1..=attempts {
+        let outcome = cancel
+            .run_until_cancelled(async {
+                tokio::time::sleep(interval).await;
+
+                if !task_completed {
+                    match compute_reset_read(access, task, timing.recovery_probe_timeout).await {
+                        Ok((status, body)) => {
+                            task_completed =
+                                compute_reset_task_completed(&body, task, status, is_monitor)?;
+
+                            last_observation = format!(
+                                "task HTTP {status}, state={:?}, status={:?}",
+                                body.get("TaskState"),
+                                body.get("TaskStatus")
+                            );
+                        }
+                        Err(error @ NvFwUpdError::AuthFailed { .. }) => return Err(error),
+                        Err(error) => last_observation = error.to_string(),
+                    }
+                }
+
+                if !task_completed {
+                    return Ok(None);
+                }
+
+                // Always read after task completion rather than reuse earlier availability.
+                let body =
+                    match compute_reset_read(access, path, timing.recovery_probe_timeout).await {
+                        Ok((status, body)) if status == reqwest::StatusCode::OK => body,
+                        Err(error @ NvFwUpdError::AuthFailed { .. }) => return Err(error),
+                        Ok((status, _)) => {
+                            last_observation = format!("resource HTTP {status}");
+                            return Ok(None);
+                        }
+                        Err(error) => {
+                            last_observation = format!("resource: {error}");
+                            return Ok(None);
+                        }
+                    };
+
+                if resource == ComputeResetResource::System
+                    && body.get("PowerState").and_then(Value::as_str) != Some("On")
+                {
+                    last_observation = format!("host PowerState={:?}", body.get("PowerState"));
+                    return Ok(None);
+                }
+
+                if let Some(ready) = context
+                    .compute_power_paths
+                    .bmc_ready_path
+                    .as_deref()
+                    .filter(|_| resource == ComputeResetResource::Manager)
+                {
+                    match compute_reset_read(access, ready, timing.recovery_probe_timeout).await {
+                        Ok((status, _)) if status == reqwest::StatusCode::OK => {}
+                        Err(error @ NvFwUpdError::AuthFailed { .. }) => return Err(error),
+                        Ok((status, _)) => {
+                            last_observation = format!("BMC readiness HTTP {status}");
+                            return Ok(None);
+                        }
+                        Err(error) => {
+                            last_observation = format!("BMC readiness: {error}");
+                            return Ok(None);
+                        }
+                    }
+                }
+
+                Ok(Some(ActivationSummary {
+                    message: "reset task completed and resource recovered".to_owned(),
+                    details: json!({"recovery": {"endpoint": path, "attempts": attempt,
+                    "reset_task": task, "task_completed": true}}),
+                }))
+            })
+            .await
+            .ok_or(NvFwUpdError::Cancelled {
+                operation: "compute reset recovery; reset already submitted",
+            })??;
+
+        if let Some(summary) = outcome {
+            return Ok(summary);
+        }
+    }
+
+    tracing::warn!(endpoint = %NvUtils::sanitize_log(path), task = %NvUtils::sanitize_log(task),
+        observation = %NvUtils::sanitize_log(&last_observation),
+        "compute reset recovery timed out; reset will not be resubmitted");
+
+    Err(NvFwUpdError::Timeout {
+        operation:
+            "compute reset recovery (reset already submitted; verify target state before retrying)",
+        seconds: started.elapsed().as_secs(),
+    })
 }
 
 async fn activate_switch_power_cycle(
@@ -3211,6 +3961,80 @@ fn firmware_inventory_target_matches(
         .eq_ignore_ascii_case(inventory_path.trim_end_matches('/'))
 }
 
+/// Test whether a comparison row belongs to a known platform target/group.
+/// This is read-only selection, not permission to flash an individual AP.
+/// Exact AP selectors should be matched by callers before using group aliases.
+///
+/// ```
+/// use nvfwupd::workflow::{ServerType};
+/// assert!(nvfwupd::workflow_api::firmware_comparison_target_matches(
+///     ServerType::GB300, "BMC", "/redfish/v1/UpdateService/FirmwareInventory/FW_BMC_0"));
+/// ```
+pub fn firmware_comparison_target_matches(
+    server_type: ServerType,
+    target: &str,
+    inventory_path: &str,
+) -> bool {
+    let name = inventory_path.rsplit('/').next().unwrap_or(inventory_path);
+    if target.eq_ignore_ascii_case(inventory_path) || target.eq_ignore_ascii_case(name) {
+        return true;
+    }
+    if matches!(
+        server_type,
+        ServerType::GB200Switch | ServerType::GB300Switch | ServerType::VRNVL72Switch
+    ) {
+        let target = GB200SwitchRFTarget::normalize_inventory_component(target);
+        if target
+            .strip_prefix("cpld")
+            .is_some_and(|suffix| !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()))
+        {
+            // Indexed AP selection is exact even when the update operation uses
+            // CPLD1 as the selector for the entire switch CPLD bundle.
+            return target == GB200SwitchRFTarget::normalize_inventory_component(name);
+        }
+    }
+    if matches!(
+        server_type,
+        ServerType::GB200 | ServerType::GB300 | ServerType::VRNVL72 | ServerType::LP30
+    ) {
+        let family = match target.to_ascii_uppercase().as_str() {
+            "CX7" => "CX7",
+            "CX8" => "CX8",
+            "CX9" => "CX9",
+            "BF3_NIC" => "BF3",
+            _ => "",
+        };
+        if !family.is_empty() {
+            return name
+                .split('_')
+                .any(|part| part.eq_ignore_ascii_case(family));
+        }
+    }
+    if matches!(
+        server_type,
+        ServerType::GB200 | ServerType::GB300 | ServerType::VRNVL72 | ServerType::LP30
+    ) && target.eq_ignore_ascii_case("/redfish/v1/Chassis/HGX_Chassis_0")
+    {
+        return name.to_ascii_uppercase().starts_with("HGX_");
+    }
+    if server_type == ServerType::PowerShelf {
+        let group = match target.to_ascii_lowercase().as_str() {
+            "deltapmc" | "liteonpmc" => "pmc",
+            "deltapsu" | "liteonpsu" => "psu",
+            _ => "",
+        };
+        if !group.is_empty() {
+            return name
+                .split(['_', '-'])
+                .any(|part| part.eq_ignore_ascii_case(group));
+        }
+    }
+    version_check_update_targets(server_type, target)
+        .into_iter()
+        .flat_map(|target| version_check_components(server_type, target))
+        .any(|target| firmware_inventory_target_matches(server_type, &target, inventory_path))
+}
+
 fn normalize_switch_component(component: &str) -> String {
     let combined_cpld = component
         .trim_end_matches('/')
@@ -3239,6 +4063,18 @@ fn missing_firmware_component(target: &str) -> Value {
         "package_version": "selected target",
         "status": "mismatched",
         "reason": "selected firmware target was not present in inventory",
+    })
+}
+
+/// Report an explicit target excluded from comparison until its activation.
+fn deferred_firmware_component(target: &str) -> Value {
+    json!({
+        "name": target.trim_end_matches('/').rsplit('/').next().unwrap_or(target),
+        "inventory_path": target,
+        "system_version": "N/A",
+        "package_version": "selected target",
+        "status": "unverified",
+        "reason": "version verification deferred until the component is activated",
     })
 }
 
@@ -3276,17 +4112,31 @@ fn same_firmware_component(left: &Value, right: &Value) -> bool {
     string_field_matches("inventory_path") || string_field_matches("name")
 }
 
+/// Version rows for compared inventory members.
+struct InventoryComparison {
+    /// One row per compared inventory member.
+    components: Vec<Value>,
+    /// A fungible member's identity could not be read, so package applicability is unknown.
+    identity_unavailable: bool,
+}
+
 async fn compare_inventory_to_package_versions(
     rf_target: &(dyn RFTarget + Send + Sync),
     inventory: &serde_json::Map<String, Value>,
     package_versions: &Value,
     switch_bmc_inventory: bool,
-) -> Vec<Value> {
+) -> InventoryComparison {
     let mut components = Vec::new();
+    let mut identity_unavailable = false;
 
     for (dev_url, val) in inventory {
         let ap_inv_name = if !dev_url.contains("OSFP") {
-            dev_url.rsplit('/').next().unwrap_or(dev_url).to_string()
+            dev_url
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or(dev_url)
+                .to_string()
         } else {
             dev_url.clone()
         };
@@ -3297,25 +4147,46 @@ async fn compare_inventory_to_package_versions(
             .unwrap_or("unknown")
             .to_string();
 
-        let package_version = if rf_target.is_fungible_component(&ap_name) {
-            match rf_target.get_identifier_from_chassis(dev_url).await {
-                Some(identifier) => rf_target
-                    .get_version_sku(&identifier.to_lowercase(), package_versions, &ap_name)
-                    .unwrap_or_else(|| "N/A".to_string()),
-                None => "N/A".to_string(),
-            }
+        let fungible_component = rf_target.is_fungible_component(&ap_name);
+
+        let device_identity = if fungible_component {
+            rf_target.get_identifier_from_chassis(dev_url).await
+        } else {
+            None
+        };
+
+        let identifier = device_identity
+            .as_deref()
+            .map(str::trim)
+            .filter(|identifier| !identifier.is_empty());
+
+        identity_unavailable |= fungible_component && identifier.is_none();
+
+        let package_version = if fungible_component {
+            identifier.and_then(|identifier| {
+                rf_target.get_version_sku(&identifier.to_lowercase(), package_versions, &ap_name)
+            })
         } else {
             rf_target
                 .get_component_version(package_versions, &ap_name, None)
                 .await
-                .unwrap_or_else(|| "N/A".to_string())
-        };
+        }
+        .unwrap_or_else(|| "N/A".to_string());
 
         let (status, reason) = if package_version_is_unknown(&package_version) {
-            (
-                "unverified",
-                Some("package does not contain a comparable version for this component"),
-            )
+            let reason = match (fungible_component, identifier) {
+                (true, Some(identifier)) => format!(
+                    "package does not contain a comparable version for {ap_inv_name} with device identity {identifier}"
+                ),
+                (true, None) => format!(
+                    "device identity unavailable for {ap_inv_name}: required chassis identity metadata could not be read"
+                ),
+                (false, _) => {
+                    "package does not contain a comparable version for this component".to_string()
+                }
+            };
+
+            ("unverified", Some(reason))
         } else if if switch_bmc_inventory {
             switch_firmware_versions_match(&ap_name, &package_version, &system_version)
         } else {
@@ -3325,7 +4196,7 @@ async fn compare_inventory_to_package_versions(
         } else {
             (
                 "mismatched",
-                Some("installed version does not match package version"),
+                Some("installed version does not match package version".to_string()),
             )
         };
 
@@ -3342,7 +4213,10 @@ async fn compare_inventory_to_package_versions(
         components.push(component);
     }
 
-    components
+    InventoryComparison {
+        components,
+        identity_unavailable,
+    }
 }
 
 fn package_version_is_unknown(version: &str) -> bool {
@@ -4046,6 +4920,1022 @@ mod tests {
 
     use super::*;
 
+    #[tokio::test]
+    async fn compute_reset_rejects_zero_recovery_attempts_before_submission() {
+        for (resource, power_on_attempts, bmc_recovery_attempts) in [
+            (ComputeResetResource::System, 0, 1),
+            (ComputeResetResource::Manager, 1, 0),
+        ] {
+            let server = MockServer::start().await;
+
+            let context = WorkflowContext::new()
+                .with_compute_timing(ComputeFirmwareTiming {
+                    power_on_attempts,
+                    bmc_recovery_attempts,
+                    ..ComputeFirmwareTiming::default()
+                })
+                .with_compute_reset(
+                    resource,
+                    ResetType::ForceRestart,
+                    ComputePowerPaths {
+                        system_state_path: Some("/resource".into()),
+                        system_reset_path: Some("/reset".into()),
+                        ..ComputePowerPaths::default()
+                    },
+                );
+
+            let target = TargetConfig {
+                ip: "127.0.0.1".into(),
+                username: "test-user".into(),
+                password: "test-password".into(),
+                session_token: None,
+                port: Some(server.address().port()),
+                server_type: ServerType::DGX,
+                verify_tls: false,
+                allow_http: false,
+                ssh_known_hosts: None,
+                ssh_host_key_mode: Default::default(),
+            };
+
+            let result = context
+                .activate_firmware(
+                    target,
+                    ActivationRequest {
+                        mode: ActivationMode::SingleCommand(ActivationCommand::PowerCycle),
+                        cancellation: None,
+                    },
+                )
+                .await;
+
+            assert!(
+                matches!(result, Err(NvFwUpdError::Message(ref message))
+                    if message == "compute reset recovery requires at least one attempt"),
+                "{resource:?}: {result:?}"
+            );
+
+            assert!(server.received_requests().await.unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn compute_reset_recovery_can_complete_on_the_final_attempt() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for resource in [ComputeResetResource::System, ComputeResetResource::Manager] {
+            let server = MockServer::start().await;
+            let access = BmcAccess::mock_with_base_url(server.uri(), "test-compute");
+
+            let context = WorkflowContext::new().with_compute_timing(ComputeFirmwareTiming {
+                power_on_attempts: 2,
+                power_on_interval: Duration::ZERO,
+                bmc_recovery_attempts: 2,
+                bmc_recovery_interval: Duration::ZERO,
+                ..ComputeFirmwareTiming::default()
+            });
+
+            let task_reads = AtomicUsize::new(0);
+
+            Mock::given(method("GET"))
+                .and(path("/task"))
+                .respond_with(move |_: &wiremock::Request| {
+                    let state = if task_reads.fetch_add(1, Ordering::Relaxed) == 0 {
+                        "Running"
+                    } else {
+                        "Completed"
+                    };
+
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"TaskState": state, "TaskStatus": "OK"}))
+                })
+                .expect(2)
+                .mount(&server)
+                .await;
+
+            Mock::given(method("GET"))
+                .and(path("/resource"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"PowerState": "On"})))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let summary = wait_for_compute_reset(
+                &context,
+                &access,
+                resource,
+                "/resource",
+                "/task",
+                false,
+                &Default::default(),
+            )
+            .await
+            .expect("a completed Task must allow recovery checks in the same attempt");
+
+            assert_eq!(summary.details["recovery"]["attempts"], 2, "{resource:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn compute_reset_monitor_completion_still_requires_resource_recovery() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for resource in [ComputeResetResource::System, ComputeResetResource::Manager] {
+            for (terminal_status, delayed_recovery) in
+                [(204, false), (204, true), (200, false), (200, true)]
+            {
+                let server = MockServer::start().await;
+                let access = BmcAccess::mock_with_base_url(server.uri(), "test-compute");
+
+                let attempts = if delayed_recovery { 3 } else { 2 };
+
+                let context = WorkflowContext::new()
+                    .with_compute_timing(ComputeFirmwareTiming {
+                        power_on_attempts: attempts,
+                        power_on_interval: Duration::ZERO,
+                        bmc_recovery_attempts: attempts,
+                        bmc_recovery_interval: Duration::ZERO,
+                        ..ComputeFirmwareTiming::default()
+                    })
+                    .with_compute_power_paths(ComputePowerPaths {
+                        system_state_path: Some("/resource".into()),
+                        system_reset_path: Some("/reset".into()),
+                        bmc_ready_path: Some("/ready".into()),
+                        ..ComputePowerPaths::default()
+                    });
+
+                let resource_reads = AtomicUsize::new(0);
+
+                Mock::given(method("GET"))
+                    .and(path("/resource"))
+                    .respond_with(move |_: &wiremock::Request| {
+                        let power = if resource_reads.fetch_add(1, Ordering::Relaxed) == 1
+                            && delayed_recovery
+                        {
+                            "Off"
+                        } else {
+                            "On"
+                        };
+
+                        ResponseTemplate::new(200).set_body_json(json!({"PowerState": power}))
+                    })
+                    .expect(if delayed_recovery { 3 } else { 2 })
+                    .mount(&server)
+                    .await;
+
+                let ready_reads = AtomicUsize::new(0);
+
+                Mock::given(method("GET"))
+                    .and(path("/ready"))
+                    .respond_with(move |_: &wiremock::Request| {
+                        if ready_reads.fetch_add(1, Ordering::Relaxed) == 0 && delayed_recovery {
+                            ResponseTemplate::new(204)
+                        } else {
+                            ResponseTemplate::new(200).set_body_json(json!({}))
+                        }
+                    })
+                    .expect(match (resource, delayed_recovery) {
+                        (ComputeResetResource::Manager, true) => 2,
+                        (ComputeResetResource::Manager, false) => 1,
+                        (ComputeResetResource::System, _) => 0,
+                    })
+                    .mount(&server)
+                    .await;
+
+                Mock::given(method("POST"))
+                    .and(path("/reset"))
+                    .respond_with(
+                        ResponseTemplate::new(202).insert_header("Location", "/operation"),
+                    )
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+
+                let monitor_reads = AtomicUsize::new(0);
+
+                Mock::given(method("GET"))
+                    .and(path("/operation"))
+                    .respond_with(move |_: &wiremock::Request| {
+                        match monitor_reads.fetch_add(1, Ordering::Relaxed) {
+                            0 => ResponseTemplate::new(202),
+                            1 if terminal_status == 204 => ResponseTemplate::new(204),
+                            1 => ResponseTemplate::new(200).set_body_json(json!({
+                                "error": {"code": "Base.1.0.Success", "@Message.ExtendedInfo": [
+                                    {"MessageId": "Base.1.0.Success", "Severity": "OK"}
+                                ]}
+                            })),
+                            _ => ResponseTemplate::new(404),
+                        }
+                    })
+                    .expect(2)
+                    .mount(&server)
+                    .await;
+
+                let summary = activate_compute_reset(
+                    &context,
+                    &access,
+                    resource,
+                    ResetType::ForceRestart,
+                    Default::default(),
+                )
+                .await
+                .expect("monitor completion must allow the existing resource recovery checks");
+
+                assert_eq!(summary.details["recovery"]["attempts"], attempts);
+                assert_eq!(summary.details["recovery"]["reset_task"], "/operation");
+                assert_eq!(summary.details["recovery"]["task_completed"], true);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn compute_reset_monitor_failures_never_resubmit_or_establish_recovery() {
+        for (case, task_body, status, expected) in [
+            ("pending monitor", false, 202, "timeout"),
+            ("missing monitor", false, 404, "timeout"),
+            ("expired monitor", false, 410, "timeout"),
+            ("rejected monitor", false, 400, "failed"),
+            ("unauthorized monitor", false, 401, "auth"),
+            ("forbidden monitor", false, 403, "auth"),
+            ("Task URI returning no content", true, 204, "invalid"),
+        ] {
+            let server = MockServer::start().await;
+            let access = BmcAccess::mock_with_base_url(server.uri(), "test-compute");
+
+            let context = WorkflowContext::new()
+                .with_compute_timing(ComputeFirmwareTiming {
+                    bmc_recovery_attempts: 2,
+                    bmc_recovery_interval: Duration::ZERO,
+                    ..ComputeFirmwareTiming::default()
+                })
+                .with_compute_power_paths(ComputePowerPaths {
+                    system_state_path: Some("/resource".into()),
+                    system_reset_path: Some("/reset".into()),
+                    ..ComputePowerPaths::default()
+                });
+
+            Mock::given(method("GET"))
+                .and(path("/resource"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"Id": "Controller"})))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let response = ResponseTemplate::new(202).insert_header("Location", "/operation");
+
+            let response = if task_body {
+                response.set_body_json(
+                    json!({"@odata.id": "/task", "@odata.type": "#Task.v1_7_4.Task"}),
+                )
+            } else {
+                response
+            };
+
+            Mock::given(method("POST"))
+                .and(path("/reset"))
+                .respond_with(response)
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let selected = if task_body { "/task" } else { "/operation" };
+            let reads = if expected == "timeout" { 2 } else { 1 };
+
+            for endpoint in ["/operation", "/task"] {
+                Mock::given(method("GET"))
+                    .and(path(endpoint))
+                    .respond_with(ResponseTemplate::new(status))
+                    .expect(if endpoint == selected { reads } else { 0 })
+                    .mount(&server)
+                    .await;
+            }
+
+            let result = activate_compute_reset(
+                &context,
+                &access,
+                ComputeResetResource::Manager,
+                ResetType::ForceRestart,
+                Default::default(),
+            )
+            .await;
+
+            match expected {
+                "timeout" => assert!(
+                    matches!(result, Err(NvFwUpdError::Timeout { .. })),
+                    "{case}: {result:?}"
+                ),
+                "failed" => assert!(
+                    matches!(result, Err(NvFwUpdError::TaskFailed { .. })),
+                    "{case}: {result:?}"
+                ),
+                "auth" => assert!(
+                    matches!(result, Err(NvFwUpdError::AuthFailed { .. })),
+                    "{case}: {result:?}"
+                ),
+                "invalid" => assert!(
+                    matches!(result, Err(NvFwUpdError::InvalidResponse { context: "compute reset task", ref message })
+                        if message.contains("completion remains unverified")
+                            && message.contains("verify target state before retrying")),
+                    "{case}: {result:?}"
+                ),
+                _ => unreachable!("unknown monitor outcome"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn compute_reset_uses_only_the_selected_resources_paths_and_action() {
+        for (case, resource, state_path, reset_path, expected_error) in [
+            (
+                "manager discovery",
+                ComputeResetResource::Manager,
+                Some("/resource"),
+                None,
+                None,
+            ),
+            (
+                "host discovery",
+                ComputeResetResource::System,
+                Some("/resource"),
+                None,
+                None,
+            ),
+            (
+                "matching override",
+                ComputeResetResource::Manager,
+                Some("/resource"),
+                Some("/reset"),
+                None,
+            ),
+            (
+                "conflicting override",
+                ComputeResetResource::Manager,
+                Some("/resource"),
+                Some("/previous-reset"),
+                Some("compute reset action"),
+            ),
+            (
+                "missing resource",
+                ComputeResetResource::Manager,
+                None,
+                None,
+                Some("compute reset resource"),
+            ),
+        ] {
+            let server = MockServer::start().await;
+            let access = BmcAccess::mock_with_base_url(server.uri(), "test-compute");
+
+            let reset_type = match resource {
+                ComputeResetResource::System => ResetType::PowerCycle,
+                ComputeResetResource::Manager => ResetType::ForceRestart,
+            };
+
+            let action = match resource {
+                ComputeResetResource::System => "#ComputerSystem.Reset",
+                ComputeResetResource::Manager => "#Manager.Reset",
+            };
+
+            let context = WorkflowContext::new()
+                .with_compute_timing(ComputeFirmwareTiming {
+                    power_on_interval: Duration::ZERO,
+                    bmc_recovery_interval: Duration::ZERO,
+                    ..ComputeFirmwareTiming::default()
+                })
+                .with_compute_power_paths(ComputePowerPaths {
+                    system_state_path: Some("/previous-resource".into()),
+                    system_reset_path: Some("/previous-reset".into()),
+                    aux_power_cycle_path: Some("/previous-aux".into()),
+                    bmc_ready_path: Some("/previous-ready".into()),
+                })
+                .with_compute_reset(
+                    resource,
+                    reset_type,
+                    ComputePowerPaths {
+                        system_state_path: state_path.map(Into::into),
+                        system_reset_path: reset_path.map(Into::into),
+                        ..ComputePowerPaths::default()
+                    },
+                );
+
+            Mock::given(method("GET"))
+                .and(path("/resource"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "PowerState": "On",
+                    "Actions": {action: {"target": format!("{}/reset", server.uri())}},
+                })))
+                .expect(if expected_error.is_none() {
+                    2
+                } else if state_path.is_some() {
+                    1
+                } else {
+                    0
+                })
+                .mount(&server)
+                .await;
+
+            Mock::given(method("POST"))
+                .and(path("/reset"))
+                .and(wiremock::matchers::body_json(
+                    json!({"ResetType": reset_type}),
+                ))
+                .respond_with(ResponseTemplate::new(202).insert_header("Location", "/task"))
+                .expect(if expected_error.is_none() { 1 } else { 0 })
+                .mount(&server)
+                .await;
+
+            Mock::given(method("GET"))
+                .and(path("/task"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "TaskState": "Completed", "TaskStatus": "OK",
+                })))
+                .expect(if expected_error.is_none() { 1 } else { 0 })
+                .mount(&server)
+                .await;
+
+            Mock::given(wiremock::matchers::path_regex("^/previous"))
+                .respond_with(ResponseTemplate::new(500))
+                .expect(0)
+                .mount(&server)
+                .await;
+
+            let result =
+                activate_compute_reset(&context, &access, resource, reset_type, Default::default())
+                    .await;
+
+            match expected_error {
+                None => assert!(result.is_ok(), "{case}: {result:?}"),
+                Some(expected) => assert!(
+                    matches!(result, Err(NvFwUpdError::InvalidResponse { context, .. }) if context == expected),
+                    "{case}: {result:?}"
+                ),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn compute_reset_prefers_task_bodies_and_ignores_other_resource_references() {
+        for (case, body, expected_task) in [
+            (
+                "typed Task",
+                json!({"@odata.id": "/task-from-body", "@odata.type": "#Task.v1_7_4.Task"}),
+                "/task-from-body",
+            ),
+            (
+                "TaskState without type",
+                json!({"@odata.id": "/task-from-body", "TaskState": "Running"}),
+                "/task-from-body",
+            ),
+            (
+                "Manager body",
+                json!({"@odata.id": "/resource", "@odata.type": "#Manager.v1_18_0.Manager"}),
+                "/task-from-header",
+            ),
+            (
+                "Message body",
+                json!({"@odata.id": "/message", "@odata.type": "#Message.v1_1_1.Message"}),
+                "/task-from-header",
+            ),
+            (
+                "unidentified body",
+                json!({"@odata.id": "/unknown-resource"}),
+                "/task-from-header",
+            ),
+        ] {
+            let server = MockServer::start().await;
+            let access = BmcAccess::mock_with_base_url(server.uri(), "test-compute");
+
+            let context = WorkflowContext::new()
+                .with_compute_timing(ComputeFirmwareTiming {
+                    bmc_recovery_attempts: 2,
+                    bmc_recovery_interval: Duration::ZERO,
+                    ..ComputeFirmwareTiming::default()
+                })
+                .with_compute_reset(
+                    ComputeResetResource::Manager,
+                    ResetType::ForceRestart,
+                    ComputePowerPaths {
+                        system_state_path: Some("/resource".into()),
+                        ..ComputePowerPaths::default()
+                    },
+                );
+
+            Mock::given(method("GET"))
+                .and(path("/resource"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "Actions": {"#Manager.Reset": {"target": "/reset"}},
+                })))
+                .expect(2)
+                .mount(&server)
+                .await;
+
+            Mock::given(method("POST"))
+                .and(path("/reset"))
+                .and(wiremock::matchers::body_json(
+                    json!({"ResetType": "ForceRestart"}),
+                ))
+                .respond_with(
+                    ResponseTemplate::new(202)
+                        .insert_header("Location", "/task-from-header")
+                        .set_body_json(body),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            for task_path in ["/task-from-body", "/task-from-header"] {
+                Mock::given(method("GET"))
+                    .and(path(task_path))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                        "TaskState": "Completed", "TaskStatus": "OK",
+                    })))
+                    .expect(if task_path == expected_task { 1 } else { 0 })
+                    .mount(&server)
+                    .await;
+            }
+
+            let result = activate_compute_reset(
+                &context,
+                &access,
+                ComputeResetResource::Manager,
+                ResetType::ForceRestart,
+                Default::default(),
+            )
+            .await;
+
+            assert!(result.is_ok(), "{case}: {result:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn compute_reset_recovery_requires_task_completion_and_fresh_resource_reads() {
+        let cases = [
+            (
+                "host recovered",
+                ComputeResetResource::System,
+                200,
+                "Completed",
+                Some("OK"),
+                "On",
+                "success",
+            ),
+            (
+                "host without TaskStatus",
+                ComputeResetResource::System,
+                200,
+                "Completed",
+                None,
+                "On",
+                "success",
+            ),
+            (
+                "host remains off",
+                ComputeResetResource::System,
+                200,
+                "Completed",
+                None,
+                "Off",
+                "timeout",
+            ),
+            (
+                "manager without optional metadata",
+                ComputeResetResource::Manager,
+                200,
+                "Completed",
+                None,
+                "",
+                "success",
+            ),
+            (
+                "task still running",
+                ComputeResetResource::System,
+                200,
+                "Running",
+                None,
+                "On",
+                "timeout",
+            ),
+            (
+                "task disappeared",
+                ComputeResetResource::System,
+                404,
+                "",
+                None,
+                "On",
+                "timeout",
+            ),
+            (
+                "task access denied",
+                ComputeResetResource::System,
+                403,
+                "",
+                None,
+                "On",
+                "auth",
+            ),
+        ];
+
+        for (case, resource, task_http_status, task_state, completion_status, power, expected) in
+            cases
+        {
+            let server = MockServer::start().await;
+            let access = BmcAccess::mock_with_base_url(server.uri(), "test-compute");
+
+            let context = WorkflowContext::new().with_compute_timing(ComputeFirmwareTiming {
+                power_on_attempts: 2,
+                power_on_interval: Duration::ZERO,
+                bmc_recovery_attempts: 2,
+                bmc_recovery_interval: Duration::ZERO,
+                ..ComputeFirmwareTiming::default()
+            });
+
+            let body = if resource == ComputeResetResource::System {
+                json!({"PowerState": power})
+            } else {
+                json!({"Id": "Controller"})
+            };
+
+            Mock::given(method("GET"))
+                .and(path("/resource"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .expect(if expected == "success" {
+                    1
+                } else if power == "Off" {
+                    2
+                } else {
+                    0
+                })
+                .mount(&server)
+                .await;
+
+            let mut task_body = json!({"TaskState": task_state});
+
+            if let Some(status) = completion_status {
+                task_body["TaskStatus"] = json!(status);
+            }
+
+            Mock::given(method("GET"))
+                .and(path("/task"))
+                .respond_with(ResponseTemplate::new(task_http_status).set_body_json(task_body))
+                .mount(&server)
+                .await;
+
+            let result = wait_for_compute_reset(
+                &context,
+                &access,
+                resource,
+                "/resource",
+                "/task",
+                false,
+                &Default::default(),
+            )
+            .await;
+
+            match expected {
+                "success" => assert!(result.is_ok(), "{case}: {result:?}"),
+                "timeout" => assert!(
+                    matches!(result, Err(NvFwUpdError::Timeout { .. })),
+                    "{case}: {result:?}"
+                ),
+                "auth" => assert!(
+                    matches!(result, Err(NvFwUpdError::AuthFailed { .. })),
+                    "{case}: {result:?}"
+                ),
+                _ => unreachable!("unknown expected outcome"),
+            }
+        }
+    }
+
+    #[test]
+    fn compute_reset_completion_rejects_unhealthy_and_unrelated_results() {
+        for task in [
+            json!({"TaskState": "Exception"}),
+            json!({"TaskState": "Completed", "TaskStatus": "Critical"}),
+            json!({"TaskState": "Completed", "TaskStatus": null}),
+            json!({"TaskState": "Completed", "TaskStatus": "Warning"}),
+            json!({"TaskState": "Completed", "Messages": [{"MessageSeverity": "Critical"}]}),
+            json!({"TaskState": "Completed", "Messages": [{"Severity": "Warning"}]}),
+            json!({"TaskState": "Completed", "Messages": [{"MessageId": "TaskEvent.1.0.3.TaskAborted"}]}),
+            json!({"TaskState": "Completed", "TaskStatus": "OK", "Messages": [{
+                "MessageId": "TaskEvent.1.0.3.TaskAborted", "MessageSeverity": "OK",
+            }]}),
+        ] {
+            let result =
+                compute_reset_task_completed(&task, "/task", reqwest::StatusCode::OK, false);
+
+            assert!(
+                matches!(result, Err(NvFwUpdError::TaskFailed { .. })),
+                "{task}: {result:?}"
+            );
+        }
+
+        assert!(compute_reset_task_completed(
+            &json!({"TaskState": "Completed", "Messages": [{
+                "MessageId": "TaskEvent.1.0.3.TaskCompletedOK",
+            }]}),
+            "/task",
+            reqwest::StatusCode::OK,
+            false,
+        )
+        .unwrap());
+
+        let result = compute_reset_task_completed(
+            &json!({"@odata.type": "#Manager.v1_18_0.Manager", "PowerState": "On"}),
+            "/task",
+            reqwest::StatusCode::OK,
+            false,
+        );
+
+        assert!(matches!(
+            result,
+            Err(NvFwUpdError::InvalidResponse {
+                context: "compute reset task",
+                ..
+            })
+        ));
+
+        for (case, status, body, expected) in [
+            (
+                "action success",
+                200,
+                json!({"error": {"code": "Base.1.0.Success"}}),
+                "complete",
+            ),
+            (
+                "action failure",
+                200,
+                json!({"error": {"code": "Base.1.0.GeneralError"}}),
+                "failed",
+            ),
+            (
+                "unhealthy success",
+                200,
+                json!({"Messages": [], "error": {
+                    "code": "Base.1.0.Success", "@Message.ExtendedInfo": [{"Severity": "Critical"}]
+                }}),
+                "failed",
+            ),
+            (
+                "unrelated resource",
+                200,
+                json!({"@odata.type": "#Manager.v1_18_0.Manager"}),
+                "invalid",
+            ),
+            (
+                "running Task",
+                200,
+                json!({"TaskState": "Running", "TaskStatus": "OK"}),
+                "pending",
+            ),
+            (
+                "failed Task",
+                200,
+                json!({"TaskState": "Exception", "TaskStatus": "OK"}),
+                "failed",
+            ),
+            (
+                "pending monitor",
+                202,
+                json!({"TaskState": "Completed"}),
+                "pending",
+            ),
+        ] {
+            let result = compute_reset_task_completed(
+                &body,
+                "/operation",
+                reqwest::StatusCode::from_u16(status).unwrap(),
+                true,
+            );
+
+            match expected {
+                "complete" => assert!(matches!(result, Ok(true)), "{case}: {result:?}"),
+                "pending" => assert!(matches!(result, Ok(false)), "{case}: {result:?}"),
+                "failed" => assert!(
+                    matches!(result, Err(NvFwUpdError::TaskFailed { .. })),
+                    "{case}: {result:?}"
+                ),
+                "invalid" => assert!(
+                    matches!(result, Err(NvFwUpdError::InvalidResponse { .. })),
+                    "{case}: {result:?}"
+                ),
+                _ => unreachable!("unknown monitor outcome"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn compute_reset_submission_uses_the_request_deadline_instead_of_the_probe_deadline() {
+        for (case, probe_timeout, request_timeout, should_complete) in [
+            (
+                "slow accepted reset",
+                Duration::from_secs(1),
+                Duration::from_secs(3),
+                true,
+            ),
+            (
+                "unconfirmed submission",
+                Duration::from_secs(3),
+                Duration::from_millis(500),
+                false,
+            ),
+        ] {
+            let server = MockServer::start().await;
+            let access = BmcAccess::mock_with_base_url(server.uri(), "test-compute");
+
+            let context = WorkflowContext::new()
+                .with_compute_timing(ComputeFirmwareTiming {
+                    request_timeout,
+                    recovery_probe_timeout: probe_timeout,
+                    bmc_recovery_attempts: 2,
+                    bmc_recovery_interval: Duration::ZERO,
+                    ..ComputeFirmwareTiming::default()
+                })
+                .with_compute_reset(
+                    ComputeResetResource::Manager,
+                    ResetType::ForceRestart,
+                    ComputePowerPaths {
+                        system_state_path: Some("/manager".into()),
+                        ..ComputePowerPaths::default()
+                    },
+                );
+
+            Mock::given(method("GET"))
+                .and(path("/manager"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "Actions": {"#Manager.Reset": {"target": "/reset"}},
+                })))
+                .expect(if should_complete { 2 } else { 1 })
+                .mount(&server)
+                .await;
+
+            Mock::given(method("POST"))
+                .and(path("/reset"))
+                .and(wiremock::matchers::body_json(
+                    json!({"ResetType": "ForceRestart"}),
+                ))
+                .respond_with(
+                    ResponseTemplate::new(202)
+                        .insert_header("Location", "/task")
+                        .set_delay(Duration::from_millis(1200)),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            Mock::given(method("GET"))
+                .and(path("/task"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "TaskState": "Completed", "TaskStatus": "OK",
+                })))
+                .expect(if should_complete { 1 } else { 0 })
+                .mount(&server)
+                .await;
+
+            let result = activate_compute_reset(
+                &context,
+                &access,
+                ComputeResetResource::Manager,
+                ResetType::ForceRestart,
+                Default::default(),
+            )
+            .await;
+
+            if should_complete {
+                assert!(result.is_ok(), "{case}: {result:?}");
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        Err(NvFwUpdError::Transport { operation, .. })
+                            if operation.contains("acceptance unconfirmed")
+                                && operation.contains("verify target state before retrying")
+                    ),
+                    "{case}: {result:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn compute_reset_cancellation_and_submission_failures_never_resubmit() {
+        for case in [
+            "cancel baseline",
+            "cancel submission",
+            "cancel recovery",
+            "missing receipt",
+            "missing receipt 200",
+            "rejected submission",
+        ] {
+            let server = MockServer::start().await;
+            let access = BmcAccess::mock_with_base_url(server.uri(), "test-compute");
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let baseline_cancel = cancel.clone();
+            let submission_cancel = cancel.clone();
+            let recovery_cancel = cancel.clone();
+
+            let context = WorkflowContext::new()
+                .with_compute_timing(ComputeFirmwareTiming {
+                    bmc_recovery_interval: Duration::ZERO,
+                    ..ComputeFirmwareTiming::default()
+                })
+                .with_compute_reset(
+                    ComputeResetResource::Manager,
+                    ResetType::ForceRestart,
+                    ComputePowerPaths {
+                        system_state_path: Some("/manager".into()),
+                        ..ComputePowerPaths::default()
+                    },
+                )
+                .with_compute_reset_stabilization(if case == "cancel recovery" {
+                    Duration::ZERO
+                } else {
+                    Duration::from_secs(180)
+                });
+
+            Mock::given(method("GET"))
+                .and(path("/manager"))
+                .respond_with(move |_: &wiremock::Request| {
+                    if case == "cancel baseline" {
+                        baseline_cancel.cancel();
+                    }
+
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"Actions": {"#Manager.Reset": {"target": "/reset"}}}))
+                })
+                .mount(&server)
+                .await;
+
+            Mock::given(method("POST"))
+                .and(path("/reset"))
+                .and(wiremock::matchers::body_json(
+                    json!({"ResetType": "ForceRestart"}),
+                ))
+                .respond_with(move |_: &wiremock::Request| {
+                    if case == "cancel submission" {
+                        submission_cancel.cancel();
+                    }
+
+                    let status = match case {
+                        "rejected submission" => 400,
+                        "missing receipt 200" => 200,
+                        _ => 204,
+                    };
+
+                    if case == "cancel recovery" {
+                        ResponseTemplate::new(status).insert_header("Location", "/task")
+                    } else {
+                        ResponseTemplate::new(status)
+                    }
+                })
+                .expect(if case == "cancel baseline" { 0 } else { 1 })
+                .mount(&server)
+                .await;
+
+            Mock::given(method("GET"))
+                .and(path("/task"))
+                .respond_with(move |_: &wiremock::Request| {
+                    recovery_cancel.cancel();
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"TaskState": "Running", "TaskStatus": "OK"}))
+                })
+                .expect(if case == "cancel recovery" { 1 } else { 0 })
+                .mount(&server)
+                .await;
+
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                activate_compute_reset(
+                    &context,
+                    &access,
+                    ComputeResetResource::Manager,
+                    ResetType::ForceRestart,
+                    cancel,
+                ),
+            )
+            .await
+            .expect("cancellation or a failed submission must not enter stabilization");
+
+            match case {
+                "cancel baseline" | "cancel submission" | "cancel recovery" => assert!(
+                    matches!(result, Err(NvFwUpdError::Cancelled { .. })),
+                    "{case}: {result:?}"
+                ),
+                "missing receipt" | "missing receipt 200" => assert!(
+                    matches!(
+                        result,
+                        Err(NvFwUpdError::InvalidResponse {
+                            context: "compute reset receipt", ref message,
+                        }) if message.contains("accepted")
+                            && message.contains("verify target state before retrying")
+                    ),
+                    "{case}: {result:?}"
+                ),
+                "rejected submission" => assert!(
+                    matches!(result, Err(NvFwUpdError::Message(_))),
+                    "{case}: {result:?}"
+                ),
+                _ => unreachable!("unknown submission case"),
+            }
+        }
+    }
+
     fn target(server_type: ServerType) -> TargetConfig {
         TargetConfig {
             ip: "192.0.2.44".to_string(),
@@ -4326,13 +6216,77 @@ mod tests {
         )]);
 
         let components =
-            compare_inventory_to_package_versions(&target, &inventory, &json!({}), false).await;
+            compare_inventory_to_package_versions(&target, &inventory, &json!({}), false)
+                .await
+                .components;
 
         assert_eq!(components.len(), 1);
         assert_eq!(components[0]["name"], "FW_BMC_0");
         assert_eq!(components[0]["package_version"], "1.2.2");
         assert_eq!(components[0]["system_version"], "1.2.3");
         assert_eq!(components[0]["status"], "mismatched");
+    }
+
+    #[tokio::test]
+    async fn version_check_preserves_inventory_identity_with_trailing_slashes() {
+        let target = VersionCheckTarget::new([("fw_test", "1.0")]);
+
+        for uri in [
+            "/redfish/v1/UpdateService/FirmwareInventory/FW_TEST",
+            "/redfish/v1/UpdateService/FirmwareInventory/FW_TEST/",
+            "https://bmc.example/redfish/v1/UpdateService/FirmwareInventory/FW_TEST/",
+        ] {
+            let inventory =
+                serde_json::Map::from_iter([(uri.to_owned(), json!({"Version": "1.0"}))]);
+
+            let components =
+                compare_inventory_to_package_versions(&target, &inventory, &json!({}), false)
+                    .await
+                    .components;
+
+            assert_eq!(components[0]["name"], "FW_TEST", "{uri}");
+            assert_eq!(components[0]["status"], "matched", "{uri}");
+            assert_eq!(components[0]["inventory_path"], uri);
+        }
+    }
+
+    #[tokio::test]
+    async fn version_check_preserves_explicit_deferrals_without_package_metadata() {
+        let file = tempfile::Builder::new().suffix(".ima").tempfile().unwrap();
+        tokio::fs::write(file.path(), [0u8; 64]).await.unwrap();
+
+        let path = "/redfish/v1/UpdateService/FirmwareInventory/FW_BMC_0";
+
+        for excluded in [false, true] {
+            let exclusions = if excluded {
+                vec![path.to_owned()]
+            } else {
+                vec![]
+            };
+
+            let context = WorkflowContext::new().with_version_check_excluded_inventory(exclusions);
+
+            let summary = context
+                .verify_firmware_target_versions(
+                    target(ServerType::GB200),
+                    vec![version_check_target(path, file.path().to_str().unwrap())],
+                )
+                .await
+                .unwrap();
+
+            assert!(summary.matched);
+            assert_eq!(summary.details["status"], "unverified");
+            assert_eq!(summary.details["all_targets_matched"], false);
+            assert!(summary.details["package_parse_errors"][0]["message"].is_string());
+
+            let expected = if excluded {
+                vec![deferred_firmware_component(path)]
+            } else {
+                vec![]
+            };
+
+            assert_eq!(summary.details["components"], json!(expected));
+        }
     }
 
     #[tokio::test]
@@ -4344,11 +6298,157 @@ mod tests {
         )]);
 
         let components =
-            compare_inventory_to_package_versions(&target, &inventory, &json!({}), false).await;
+            compare_inventory_to_package_versions(&target, &inventory, &json!({}), false)
+                .await
+                .components;
 
         assert_eq!(components.len(), 1);
         assert_eq!(components[0]["package_version"], "N/A");
         assert_eq!(components[0]["status"], "unverified");
+
+        assert_eq!(
+            components[0]["reason"],
+            "package does not contain a comparable version for this component"
+        );
+    }
+
+    #[tokio::test]
+    async fn dgx_psu_version_check_distinguishes_unavailable_identity_and_missing_package_record() {
+        let server = MockServer::start().await;
+        let root = "/redfish/v1/UpdateService/FirmwareInventory";
+
+        let cases = [
+            (
+                "PSU_0",
+                json!({"PartNumber": "TEST-PSU-A"}),
+                "1.2.3",
+                "1.2.3",
+                "matched",
+                None,
+            ),
+            (
+                "PSU_1",
+                json!({}),
+                "1.2.3",
+                "N/A",
+                "unverified",
+                Some(
+                    "device identity unavailable for PSU_1: required chassis identity metadata could not be read",
+                ),
+            ),
+            (
+                "PSU_2",
+                json!({"PartNumber": "UNKNOWN-PART"}),
+                "1.2.3",
+                "N/A",
+                "unverified",
+                Some(
+                    "package does not contain a comparable version for PSU_2 with device identity UNKNOWN-PART",
+                ),
+            ),
+            (
+                "PSU_3",
+                json!({"PartNumber": "TEST-PSU-A"}),
+                "1.2.2",
+                "1.2.3",
+                "mismatched",
+                Some("installed version does not match package version"),
+            ),
+            (
+                "PSU_4",
+                json!({"PartNumber": "TEST-PSU-B"}),
+                "4.5.6",
+                "4.5.6",
+                "matched",
+                None,
+            ),
+            (
+                "PSU_5",
+                json!({"PartNumber": " \t\r\n "}),
+                "1.2.3",
+                "N/A",
+                "unverified",
+                Some(
+                    "device identity unavailable for PSU_5: required chassis identity metadata could not be read",
+                ),
+            ),
+            (
+                "PSU_6",
+                json!({"PartNumber": " \tTeSt-PsU-A\r\n "}),
+                "1.2.3",
+                "1.2.3",
+                "matched",
+                None,
+            ),
+            (
+                "PSU_7",
+                json!({"PartNumber": " \tUNKNOWN-PART\r\n "}),
+                "1.2.3",
+                "N/A",
+                "unverified",
+                Some(
+                    "package does not contain a comparable version for PSU_7 with device identity UNKNOWN-PART",
+                ),
+            ),
+        ];
+
+        let mut inventory = serde_json::Map::new();
+
+        for (name, identity, installed, _, _, _) in &cases {
+            Mock::given(method("GET"))
+                .and(path(format!(
+                    "/redfish/v1/Chassis/DGX/PowerSubsystem/PowerSupplies/{}",
+                    name.replace('_', "")
+                )))
+                .respond_with(ResponseTemplate::new(200).set_body_json(identity))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            inventory.insert(format!("{root}/{name}"), json!({"Version": installed}));
+        }
+
+        let target = DGXRFTarget::new(
+            BmcAccess::mock_with_base_url(server.uri(), "mock-dgx-psu-check"),
+            None,
+        );
+
+        let components = compare_inventory_to_package_versions(
+            &target,
+            &inventory,
+            &json!({"DGX_TEST": {
+                "PSU:TEST-PSU-A:": ["1.2.3"],
+                "PSU:TEST-PSU-B:": ["4.5.6"]
+            }}),
+            false,
+        )
+        .await
+        .components;
+
+        assert_eq!(components.len(), cases.len());
+
+        for (name, _, _, package_version, status, reason) in cases {
+            let component = components
+                .iter()
+                .find(|value| value["name"] == name)
+                .unwrap();
+
+            assert_eq!(component["package_version"], package_version, "{name}");
+            assert_eq!(component["status"], status, "{name}");
+
+            if let Some(reason) = reason {
+                assert_eq!(component["reason"], reason, "{component}");
+            } else {
+                assert!(component.get("reason").is_none(), "{component}");
+            }
+        }
+
+        assert!(server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|request| { request.method == wiremock::http::Method::Get }));
     }
 
     #[tokio::test]
@@ -4368,7 +6468,8 @@ mod tests {
         );
         let selected =
             compare_inventory_to_package_versions(&target, &selected_inventory, &json!({}), false)
-                .await;
+                .await
+                .components;
 
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0]["name"], "BIOS");
@@ -4387,7 +6488,8 @@ mod tests {
         .is_empty());
         let package =
             compare_inventory_to_package_versions(&target, &package_inventory, &json!({}), false)
-                .await;
+                .await
+                .components;
 
         assert_eq!(package.len(), 2);
         assert!(package.iter().any(|component| {
@@ -8279,11 +10381,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn build_bmc_access_uses_basic_auth_for_user_pass() {
+    async fn build_bmc_access_preserves_basic_auth_on_http_redirects() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/redfish/v1"))
             .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/redirect"))
+            .respond_with(ResponseTemplate::new(302).insert_header("Location", "/redfish/v1"))
             .expect(1)
             .mount(&server)
             .await;
@@ -8294,14 +10403,16 @@ mod tests {
             .unwrap();
 
         access
-            .apply_auth(access.client.get(format!("{}/redfish/v1", server.uri())))
+            .apply_auth(access.client.get(format!("{}/redirect", server.uri())))
             .send()
             .await
             .unwrap();
 
         let requests = server.received_requests().await.unwrap();
-        assert_eq!(requests.len(), 1);
-        let header_names: Vec<&str> = requests[0]
+
+        assert_eq!(requests.len(), 2);
+
+        let header_names: Vec<&str> = requests[1]
             .headers
             .iter()
             .map(|(name, _)| name.as_str())

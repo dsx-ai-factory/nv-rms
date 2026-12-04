@@ -88,7 +88,7 @@
           "properties": {
             "tag": {
               "type": "string",
-              "description": "RMS API server image tag. Independent of Chart.yaml version."
+              "description": "RMS API server image tag. Overrides the chart's appVersion; apiServer.image.tag overrides it."
             },
             "pullPolicy": {
               "type": "string",
@@ -281,6 +281,38 @@
           "type": "integer",
           "minimum": 1,
           "description": "Retention period for completed and failed job records, in seconds (config.toml [workflows] terminal_job_ttl_seconds). Must be greater than 0."
+        },
+        "logCollection": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "description": "Log collection with nvdebug when a firmware or switch image job fails (config.toml [log_collection]).",
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Collect after a failed firmware or switch image job (config.toml [log_collection] enabled). Needs nvdebugPath."
+            },
+            "nvdebugPath": {
+              "type": "string",
+              "pattern": "^$|^/",
+              "description": "Absolute path of the nvdebug executable inside the container (config.toml [log_collection] nvdebug_path)."
+            },
+            "outputRoot": {
+              "type": "string",
+              "pattern": "^/",
+              "description": "Absolute directory that holds one directory per log bundle (config.toml [log_collection] output_root)."
+            },
+            "persistentVolumeClaim": {
+              "type": "string",
+              "maxLength": 253,
+              "pattern": "^$|^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$",
+              "description": "Existing PVC claimName mounted at outputRoot while enabled is true. Empty keeps the bundles in the container, where a restart loses them."
+            },
+            "timeoutSeconds": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Seconds one nvdebug run may take before RMS stops it (config.toml [log_collection] timeout_seconds). Must be greater than 0."
+            }
+          }
         },
         "firmwareTaskTimeoutSeconds": {
           "type": "integer",

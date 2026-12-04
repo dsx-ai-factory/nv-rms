@@ -27,6 +27,7 @@ use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
 use crate::api::grpc::firmware_task_util::terminal_firmware_task_error;
+use crate::domain::log_collection::LogCollectionAttempt;
 use crate::domain::node::*;
 use crate::domain::rack::{Endpoint, EndpointConfig, EndpointCredentials, NodeConfig};
 use crate::nodes::nvfwupd_adapter;
@@ -290,6 +291,121 @@ impl NvidiaGb200Compute {
             .map(|policy| policy.ap_names.as_ref().to_vec());
         self.start_update(request, UpdateGates::Checked { expected_inventory })
             .await
+    }
+
+    /// Bind the native workflow context that a compute activation mode requires.
+    ///
+    /// A resource reset selects the configured or discovered ComputerSystem or
+    /// BMC Manager and observes that resource's recovery. Other modes keep the
+    /// node's workflow. The caller holds the node operation lock across discovery
+    /// and activation.
+    pub(super) async fn prepare_firmware_activation(
+        &self,
+        request: FirmwareActivationRequest,
+    ) -> Result<(
+        nvfwupd::workflow_api::WorkflowContext,
+        nvfwupd::workflow::ActivationRequest,
+    )> {
+        let workflow = self.firmware_workflow();
+
+        let FirmwareActivationMode::ResourceReset(resource) = request.mode else {
+            return Ok((workflow, nvfwupd_adapter::to_activation_request(request)));
+        };
+
+        // Build the complete scoped configuration before the context replaces its paths.
+        let mut paths = self.runtime_config.power_paths.clone();
+
+        let (resource, reset_type) = match resource {
+            FirmwareResetResource::System => (
+                nvfwupd::compute_power::ComputeResetResource::System,
+                RedfishResetType::PowerCycle,
+            ),
+            FirmwareResetResource::Manager => {
+                // A Manager reset observes the BMC Manager, never the host resource.
+                paths.system_state_path = None;
+                paths.system_reset_path = paths.bmc_reset_path.clone();
+
+                (
+                    nvfwupd::compute_power::ComputeResetResource::Manager,
+                    RedfishResetType::ForceRestart,
+                )
+            }
+        };
+
+        // A configured resource skips discovery, so check cancellation before either path.
+        let cancellation = request.cancellation.clone().unwrap_or_default();
+
+        if cancellation.is_cancelled() {
+            return Err(RmsError::cancelled("activation cancelled before the reset"));
+        }
+
+        if paths.system_state_path.is_none() {
+            let discovery = async {
+                match resource {
+                    nvfwupd::compute_power::ComputeResetResource::System => {
+                        self.redfish
+                            .discover_computer_system_uri(&self.runtime_config.computer_system_id)
+                            .await
+                    }
+                    nvfwupd::compute_power::ComputeResetResource::Manager => {
+                        self.redfish
+                            .discover_manager_uri(&self.runtime_config.bmc_manager_id)
+                            .await
+                    }
+                }
+            };
+
+            let uri = cancellation
+                .run_until_cancelled(discovery)
+                .await
+                .ok_or_else(|| {
+                    RmsError::cancelled("activation cancelled during reset resource discovery")
+                })??;
+
+            paths.system_state_path = Some(uri.parse()?);
+        }
+
+        let workflow = workflow.with_compute_reset(resource, reset_type, (&paths).into());
+
+        Ok((workflow, nvfwupd_adapter::to_activation_request(request)))
+    }
+
+    /// Verify out-of-band packages with the expected inventory and any pending exclusions.
+    ///
+    /// Every verification copy of a target carries the same exclusions, so the
+    /// first nonempty list applies to the whole check. The caller holds the node
+    /// operation lock.
+    pub(super) async fn verify_oob_firmware_package_versions(
+        &self,
+        targets: &[FirmwareTarget],
+    ) -> Result<FirmwareVersionCheckSummary> {
+        let exclusions = targets
+            .iter()
+            .filter_map(|target| target.resolution.as_ref())
+            .find(|resolved| !resolved.post_activation_excluded_inventory.is_empty())
+            .map(|resolved| {
+                resolved
+                    .post_activation_excluded_inventory
+                    .iter()
+                    .map(|path| path.as_str().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let summary = self
+            .firmware_workflow()
+            .with_version_check_excluded_inventory(exclusions)
+            .verify_firmware_target_versions_after_activation_with_expected_inventory(
+                self.nvfwupd_target_config(),
+                nvfwupd_adapter::to_version_check_targets(targets),
+                self.expected_inventory
+                    .as_ref()
+                    .map(|policy| policy.ap_names.as_ref().to_vec()),
+            )
+            .await
+            .map_err(nvfwupd_adapter::map_error)?;
+
+        Ok(nvfwupd_adapter::map_version_check_summary(summary))
     }
 
     // ── Private helpers ──
@@ -572,6 +688,12 @@ impl Node for NvidiaGb200Compute {
         self.recovery.is_some().then_some(self)
     }
 
+    async fn collect_logs(&self, collector: &dyn LogCollector) -> LogCollectionAttempt {
+        collector
+            .collect(self.node_type, Some(&self.bmc_endpoint))
+            .await
+    }
+
     async fn get_power_state(&self) -> Result<PowerState> {
         let _op_guard = self.op_lock.lock().await;
         tracing::debug!(node = %self.id, "get_power_state");
@@ -586,8 +708,28 @@ impl Node for NvidiaGb200Compute {
             .into())
     }
 
+    /// Apply a reset to the selected resource; auxiliary cycles require the BMC
+    /// target and use its OEM action rather than System.Reset or Manager.Reset.
     async fn set_power_state(&self, op: PowerOp, target: PowerTargetType) -> Result<()> {
         let _op_guard = self.op_lock.lock().await;
+
+        if op == PowerOp::AuxPowerCycle {
+            if target != PowerTargetType::BMC {
+                return Err(RmsError::invalid_argument(
+                    "auxiliary power cycle requires a BMC target",
+                ));
+            }
+            tracing::info!(node = %self.id, "auxiliary power cycle via BMC Redfish");
+            self.redfish
+                .aux_power_cycle(
+                    self.runtime_config
+                        .power_paths
+                        .aux_power_cycle_path
+                        .as_deref(),
+                )
+                .await?;
+            return Ok(());
+        }
 
         let (manager_id, reset_path) = match target {
             PowerTargetType::System => {
@@ -598,7 +740,7 @@ impl Node for NvidiaGb200Compute {
                         &self.runtime_config.computer_system_id,
                         self.runtime_config.power_paths.system_state_path.as_deref(),
                         self.runtime_config.power_paths.system_reset_path.as_deref(),
-                        nv_redfish_reset_type(op),
+                        nv_redfish_reset_type(op)?,
                     )
                     .await?;
 
@@ -616,7 +758,7 @@ impl Node for NvidiaGb200Compute {
 
         tracing::info!(node = %self.id, ?op, manager_id, "set_power_state via nv-redfish Manager.Reset");
         self.redfish
-            .reset_manager_with_path(manager_id, reset_path, nv_redfish_reset_type(op))
+            .reset_manager_with_path(manager_id, reset_path, nv_redfish_reset_type(op)?)
             .await?;
 
         Ok(())
@@ -634,6 +776,67 @@ impl Node for NvidiaGb200Compute {
             .into_iter()
             .map(nvfwupd_adapter::to_firmware_info)
             .collect())
+    }
+
+    async fn compare_firmware_packages(
+        &self,
+        firmware_files: &[String],
+    ) -> Result<crate::domain::node::FirmwareVersionCheckSummary> {
+        let _op_guard = self.op_lock.lock().await;
+        let summary = self
+            .firmware_workflow()
+            .verify_firmware_versions(
+                self.nvfwupd_target_config(),
+                nvfwupd::workflow::FirmwareVersionCheckRequest {
+                    firmware_files: firmware_files.to_vec(),
+                },
+            )
+            .await
+            .map_err(nvfwupd_adapter::map_error)?;
+        Ok(nvfwupd_adapter::map_version_check_summary(summary))
+    }
+
+    async fn compare_firmware_metadata(
+        &self,
+        metadata: &[FirmwareVersionMetadata],
+    ) -> Result<Vec<FirmwareMetadataComparison>> {
+        let _op_guard = self.op_lock.lock().await;
+        let mut comparisons = self
+            .firmware_workflow()
+            .compare_firmware_metadata(self.nvfwupd_target_config(), metadata)
+            .await
+            .map_err(nvfwupd_adapter::map_error)?;
+        let host_metadata: Vec<_> = comparisons
+            .iter()
+            .filter(|row| row.installed.is_empty())
+            .filter(|row| metadata_flint_family(&row.metadata).is_some())
+            .map(|row| row.metadata.clone())
+            .collect();
+        if !host_metadata.is_empty() {
+            // Read-only fallback. Never boot/recover a host or initialize MST
+            // merely to answer a comparison request.
+            let host_result = async {
+                let host = self.inband_host_target_config()?;
+                nvfwupd::flint::compare_firmware_metadata(host, &host_metadata)
+                    .await
+                    .map_err(nvfwupd_adapter::map_error)
+            }
+            .await;
+            match host_result {
+                Ok(rows) => {
+                    merge_host_comparisons(&mut comparisons, rows);
+                }
+                Err(error) => {
+                    for row in &mut comparisons {
+                        if host_metadata.contains(&row.metadata) {
+                            row.status = nvfwupd::workflow::FirmwareMetadataStatus::Unverified;
+                            row.reason = format!("host inventory unavailable: {}", error.message);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(comparisons)
     }
 
     async fn verify_firmware_package_versions(
@@ -668,19 +871,7 @@ impl Node for NvidiaGb200Compute {
         }
 
         tracing::info!(node = %self.id, "verify_firmware_package_versions via NVFWUPD");
-        let targets = nvfwupd_adapter::to_version_check_targets(targets);
-        let summary = self
-            .firmware_workflow()
-            .verify_firmware_target_versions_after_activation_with_expected_inventory(
-                self.nvfwupd_target_config(),
-                targets,
-                self.expected_inventory
-                    .as_ref()
-                    .map(|policy| policy.ap_names.as_ref().to_vec()),
-            )
-            .await
-            .map_err(nvfwupd_adapter::map_error)?;
-        Ok(nvfwupd_adapter::map_version_check_summary(summary))
+        self.verify_oob_firmware_package_versions(targets).await
     }
 
     async fn update_firmware(
@@ -826,10 +1017,11 @@ impl Node for NvidiaGb200Compute {
         tracing::info!(node = %self.id, "activate_firmware via NVFWUPD");
         let wait_for_host_os = request.mode == FirmwareActivationMode::FullGb200Compute
             && self.host_endpoint.is_some();
+
         let cancellation = request.cancellation.clone();
-        let request = nvfwupd_adapter::to_activation_request(request);
-        let mut summary = self
-            .firmware_workflow()
+        let (workflow, request) = self.prepare_firmware_activation(request).await?;
+
+        let mut summary = workflow
             .activate_firmware(self.nvfwupd_target_config(), request)
             .await
             .map_err(nvfwupd_adapter::map_error)?;
@@ -950,6 +1142,37 @@ impl Recoverable for NvidiaGb200Compute {
     }
 }
 
+/// Resolve manifest variants to their host NIC family without changing update selectors.
+fn metadata_flint_family(
+    metadata: &FirmwareVersionMetadata,
+) -> Option<nvfwupd::workflow::FlintDeviceFamily> {
+    nvfwupd::workflow::FlintDeviceFamily::from_component(
+        metadata
+            .component
+            .split(['_', ':', ','])
+            .next()
+            .unwrap_or_default(),
+    )
+}
+
+/// Replace unresolved Redfish rows only for NIC families actually queried on the host.
+fn merge_host_comparisons(
+    comparisons: &mut Vec<FirmwareMetadataComparison>,
+    rows: Vec<FirmwareMetadataComparison>,
+) {
+    let discovered: std::collections::BTreeSet<_> = rows
+        .iter()
+        .filter(|row| !row.installed.is_empty())
+        .filter_map(|row| metadata_flint_family(&row.metadata))
+        .collect();
+    comparisons.retain(|row| {
+        !row.installed.is_empty()
+            || metadata_flint_family(&row.metadata)
+                .is_none_or(|family| !discovered.contains(&family))
+    });
+    comparisons.extend(rows);
+}
+
 pub(crate) fn flint_device_family(component: &str) -> Option<nvfwupd::workflow::FlintDeviceFamily> {
     nvfwupd::workflow::FlintDeviceFamily::from_component(component)
 }
@@ -991,8 +1214,9 @@ fn flint_targets(
 
 // ── Helper functions ──
 
-fn nv_redfish_reset_type(op: PowerOp) -> RedfishResetType {
-    match op {
+/// Map ordinary reset operations, rejecting auxiliary cycles that require an OEM action.
+fn nv_redfish_reset_type(op: PowerOp) -> Result<RedfishResetType> {
+    Ok(match op {
         PowerOp::On => RedfishResetType::On,
         PowerOp::Off => RedfishResetType::GracefulShutdown,
         PowerOp::ForceOn => RedfishResetType::ForceOn,
@@ -1002,7 +1226,12 @@ fn nv_redfish_reset_type(op: PowerOp) -> RedfishResetType {
         PowerOp::GracefulRestart => RedfishResetType::GracefulRestart,
         PowerOp::ForceRestart => RedfishResetType::ForceRestart,
         PowerOp::Nmi => RedfishResetType::Nmi,
-    }
+        PowerOp::AuxPowerCycle => {
+            return Err(RmsError::invalid_argument(
+                "auxiliary power cycle requires the BMC OEM action",
+            ));
+        }
+    })
 }
 
 #[cfg(test)]
@@ -1032,6 +1261,44 @@ mod tests {
     use super::test::{gb200_roster_table, hmc_entry, recovery_profile};
     use super::*;
     use crate::utilities::error::ErrorCode;
+
+    #[test]
+    fn host_comparison_preserves_absent_families_and_existing_redfish_instances() {
+        use nvfwupd::workflow::{FirmwareComponent, FirmwareMetadataStatus};
+        let missing = |component: &str| FirmwareMetadataComparison {
+            metadata: FirmwareVersionMetadata {
+                component: component.into(),
+                ..Default::default()
+            },
+            installed: Vec::new(),
+            status: FirmwareMetadataStatus::Unverified,
+            reason: "no inventory".into(),
+        };
+        let mut host = missing("CX7_MT_123");
+        host.installed.push(FirmwareComponent {
+            name: "NIC0".into(),
+            version: Some("2.0".into()),
+            device_class: None,
+            inventory_path: Some("/dev/mst/nic0".into()),
+            details: serde_json::json!({}),
+        });
+        host.status = FirmwareMetadataStatus::Matched;
+        let mut redfish = host.clone();
+        redfish.installed[0].inventory_path =
+            Some("/redfish/v1/UpdateService/FirmwareInventory/FW_CX7_0".into());
+        let absent = missing("BF3_NIC");
+        let mut rows = vec![
+            missing("CX7_MT_123"),
+            missing("CX7_MT_456"),
+            absent.clone(),
+            redfish.clone(),
+        ];
+        merge_host_comparisons(&mut rows, vec![host.clone()]);
+        assert_eq!(rows, vec![absent, redfish, host]);
+        let before = rows.clone();
+        merge_host_comparisons(&mut rows, vec![]);
+        assert_eq!(rows, before);
+    }
 
     fn test_runtime_config() -> RedfishNvfwupdComputeConfig {
         RedfishNvfwupdComputeConfig {
@@ -1301,6 +1568,7 @@ mod tests {
         assert!(error.message.contains("BMC credentials"));
     }
 
+    /// Verify profile overrides route resets correctly and reject non-BMC auxiliary cycles without I/O.
     #[tokio::test]
     async fn profile_power_paths_control_direct_host_bmc_and_hmc_operations() {
         use crate::config::hardware_profiles::HardwareUpdatePlan;
@@ -1317,6 +1585,7 @@ mod tests {
             "system_reset_path",
             "bmc_reset_path",
             "hmc_reset_path",
+            "aux_power_cycle_path",
         ] {
             yaml["driver"]["redfish"]["power"][name] =
                 noyalib::compat::serde_yaml::Value::from(format!("/redfish/v1/Oem/{name}"));
@@ -1385,6 +1654,12 @@ mod tests {
                 "hmc_reset_path",
                 "ForceRestart",
             ),
+            (
+                PowerTargetType::BMC,
+                PowerOp::AuxPowerCycle,
+                "aux_power_cycle_path",
+                "AuxPowerCycle",
+            ),
         ] {
             Mock::given(method("POST"))
                 .and(path(format!("/redfish/v1/Oem/{name}")))
@@ -1396,7 +1671,15 @@ mod tests {
             compute.set_power_state(op, target).await.unwrap();
         }
         assert_eq!(compute.get_power_state().await.unwrap(), PowerState::Off);
-        assert_eq!(server.received_requests().await.unwrap().len(), 5);
+        for target in [PowerTargetType::System, PowerTargetType::HMC] {
+            let error = compute
+                .set_power_state(PowerOp::AuxPowerCycle, target)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidArgument);
+            assert!(error.message.contains("requires a BMC target"));
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 6);
     }
 
     #[test]

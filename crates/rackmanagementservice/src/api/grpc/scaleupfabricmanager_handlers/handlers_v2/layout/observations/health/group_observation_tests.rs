@@ -29,18 +29,18 @@ fn expected(tray_index: u32) -> ObservedPlacement {
 }
 
 fn healthy_client() -> FakeNmxc {
-    let switch_loc = nmx::NmxLocationInfo {
+    let switch_loc = nmx::LocationInfo {
         chassis_serial_number: "rack-A01".into(),
         tray_index: 5,
         location: None,
     };
 
-    let compute_loc = nmx::NmxLocationInfo {
+    let compute_loc = nmx::LocationInfo {
         tray_index: 1,
         ..switch_loc.clone()
     };
 
-    let port = nmx::NmxPortTopoInfo {
+    let port = nmx::PortTopoInfo {
         port_type: 2,
         physical_state: 5,
         logical_state: 4,
@@ -52,9 +52,9 @@ fn healthy_client() -> FakeNmxc {
         switch_loc,
         &[100, 101],
         1,
-        vec![nmx::NmxGpuTopoInfo {
+        vec![nmx::GpuTopoInfo {
             loc: Some(compute_loc),
-            device_uid: 200,
+            device_uid: Some(200),
             device_health: 1,
             port_topo_info: vec![port],
             ..Default::default()

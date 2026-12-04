@@ -47,6 +47,7 @@ nv-redfish = { version = "0.18.1", default-features = false }
 nvfwupd = { path = "crates/rust_nvfwupd" }
 nvssvt = { path = "crates/nvssvt" }
 nvswitch_cli = { path = "crates/nvswitch_cli" }
+nvdebug_cli = { path = "crates/nvdebug_cli" }
 nvue_client = { path = "crates/nvue_client" }
 opentelemetry = { version = "=0.32.0", default-features = false, features = ["trace"] }
 opentelemetry-http = { version = "=0.32.0", default-features = false }
@@ -78,7 +79,7 @@ redfish_test_support = { path = "crates/redfish_test_support" }
 regex = "1"
 common = { path = "crates/common" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots", "rustls-tls-native-roots", "multipart", "stream"] }
-russh = "0.63.2"
+russh = "0.65.1"
 russh-sftp = "2"
 rustls = "0.23"
 rustls-native-certs = "0.8"

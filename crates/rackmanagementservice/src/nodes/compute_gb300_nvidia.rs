@@ -20,6 +20,7 @@ use std::future::Future;
 
 use async_trait::async_trait;
 
+use crate::domain::log_collection::LogCollectionAttempt;
 use crate::domain::node::*;
 use crate::domain::rack::NodeConfig;
 use crate::nodes::compute_gb200_nvidia::NvidiaGb200Compute;
@@ -121,12 +122,42 @@ impl Node for NvidiaGb300Compute {
         self.inner.expected_inventory_policy()
     }
 
+    async fn collect_logs(&self, collector: &dyn LogCollector) -> LogCollectionAttempt {
+        self.inner.collect_logs(collector).await
+    }
+
     async fn get_power_state(&self) -> Result<PowerState> {
         self.inner.get_power_state().await
     }
 
     async fn set_power_state(&self, op: PowerOp, target: PowerTargetType) -> Result<()> {
         self.inner.set_power_state(op, target).await
+    }
+
+    async fn compare_firmware_packages(
+        &self,
+        firmware_files: &[String],
+    ) -> Result<crate::domain::node::FirmwareVersionCheckSummary> {
+        let _op_guard = self.inner.op_lock.lock().await;
+        let summary = self
+            .inner
+            .firmware_workflow()
+            .verify_firmware_versions(
+                self.nvfwupd_target_config(),
+                nvfwupd::workflow::FirmwareVersionCheckRequest {
+                    firmware_files: firmware_files.to_vec(),
+                },
+            )
+            .await
+            .map_err(nvfwupd_adapter::map_error)?;
+        Ok(nvfwupd_adapter::map_version_check_summary(summary))
+    }
+
+    async fn compare_firmware_metadata(
+        &self,
+        metadata: &[crate::domain::node::FirmwareVersionMetadata],
+    ) -> Result<Vec<crate::domain::node::FirmwareMetadataComparison>> {
+        self.inner.compare_firmware_metadata(metadata).await
     }
 
     async fn get_firmware_inventory(&self) -> Result<Vec<FirmwareInfo>> {
@@ -152,19 +183,9 @@ impl Node for NvidiaGb300Compute {
         let _op_guard = self.inner.op_lock.lock().await;
 
         tracing::info!(node = %self.id(), "verify_firmware_package_versions via NVFWUPD GB300");
-        let targets = nvfwupd_adapter::to_version_check_targets(targets);
-        let summary = self
-            .inner
-            .firmware_workflow()
-            .verify_firmware_target_versions_after_activation_with_expected_inventory(
-                self.nvfwupd_target_config(),
-                targets,
-                self.expected_inventory_policy()
-                    .map(|policy| policy.ap_names.as_ref().to_vec()),
-            )
+        self.inner
+            .verify_oob_firmware_package_versions(targets)
             .await
-            .map_err(nvfwupd_adapter::map_error)?;
-        Ok(nvfwupd_adapter::map_version_check_summary(summary))
     }
 
     async fn update_firmware(
@@ -215,10 +236,9 @@ impl Node for NvidiaGb300Compute {
         let _op_guard = self.inner.op_lock.lock().await;
 
         tracing::info!(node = %self.id(), "activate_firmware via NVFWUPD GB300");
-        let request = nvfwupd_adapter::to_activation_request(request);
-        let summary = self
-            .inner
-            .firmware_workflow()
+        let (workflow, request) = self.inner.prepare_firmware_activation(request).await?;
+
+        let summary = workflow
             .activate_firmware(self.nvfwupd_target_config(), request)
             .await
             .map_err(nvfwupd_adapter::map_error)?;

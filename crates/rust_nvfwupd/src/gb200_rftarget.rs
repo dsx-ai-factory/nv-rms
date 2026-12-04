@@ -1604,20 +1604,22 @@ impl RFTarget for GB200RFTarget {
                     break;
                 }
 
-                // SBIOS type-specific matching — also `break`, not `return`.
+                // Typed SBIOS entries must not fall through to generic SBIOS
+                // matching for FMC/FWS inventory: they can have different
+                // versions or be absent. Plain CPU inventory names (which
+                // normalize to `sbios`) keep the generic match.
+                let variant_ap = norm_ap.contains("sbiosfmc") || norm_ap.contains("sbiosfw");
                 if ap_pkg.contains("sbios")
-                    && ap_type.contains("fmc")
-                    && norm_ap.contains("sbiosfmc")
+                    && (ap_type.contains("fmc") || ap_type.contains("fws"))
+                    && variant_ap
                 {
-                    ap_version = Some(version_str.to_string());
-                    break;
-                }
-                if ap_pkg.contains("sbios")
-                    && ap_type.contains("fws")
-                    && norm_ap.contains("sbiosfw")
-                {
-                    ap_version = Some(version_str.to_string());
-                    break;
+                    if (ap_type.contains("fmc") && norm_ap.contains("sbiosfmc"))
+                        || (ap_type.contains("fws") && norm_ap.contains("sbiosfw"))
+                    {
+                        ap_version = Some(version_str.to_string());
+                        break;
+                    }
+                    continue;
                 }
 
                 if norm_ap.contains(cx9_pkg) {
@@ -1647,7 +1649,12 @@ impl RFTarget for GB200RFTarget {
     /// - NVMe → follow `RelatedItem` to the Chassis Drive and return `Model`.
     /// - Default (GPU etc.) → follow `RelatedItem` to Chassis and return `SKU`.
     async fn get_identifier_from_chassis(&self, ap_inv_uri: &str) -> Option<String> {
-        let ap_name = ap_inv_uri.rsplit('/').next().unwrap_or(ap_inv_uri);
+        let ap_name = ap_inv_uri
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or(ap_inv_uri);
+
         let ap_lower = ap_name.to_lowercase();
 
         // These lookups are optional identifier probes. Some platforms expose
@@ -1663,10 +1670,13 @@ impl RFTarget for GB200RFTarget {
                 .target_access()
                 .dispatch_request_full("GET", &uri, None, None, 30, true, None)
                 .await;
+
             if status {
+                // A blank direct SKU falls through to the related chassis.
                 if let Some(sku) = sma_dict
                     .get("SKU")
                     .and_then(|v| v.as_str())
+                    .filter(|sku| !sku.trim().is_empty())
                     .map(|s| s.to_string())
                 {
                     return Some(sku);
@@ -2864,7 +2874,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "SKU": "bay-c-sku"
             })))
-            .expect(1)
+            .expect(4)
             .mount(&server)
             .await;
 
@@ -2873,59 +2883,75 @@ mod tests {
             None,
         );
 
-        let identifier = target
-            .get_identifier_from_chassis(
-                "/redfish/v1/UpdateService/FirmwareInventory/FW_Bay_C_SMA_0",
-            )
-            .await;
+        for uri in [
+            "/redfish/v1/UpdateService/FirmwareInventory/FW_Bay_C_SMA_0".to_owned(),
+            "/redfish/v1/UpdateService/FirmwareInventory/FW_Bay_C_SMA_0/".to_owned(),
+            format!(
+                "{}/redfish/v1/UpdateService/FirmwareInventory/FW_Bay_C_SMA_0",
+                server.uri()
+            ),
+            format!(
+                "{}/redfish/v1/UpdateService/FirmwareInventory/FW_Bay_C_SMA_0/",
+                server.uri()
+            ),
+        ] {
+            let identifier = target.get_identifier_from_chassis(&uri).await;
 
-        assert_eq!(identifier.as_deref(), Some("bay-c-sku"));
+            assert_eq!(identifier.as_deref(), Some("bay-c-sku"), "{uri}");
+        }
     }
 
     #[tokio::test]
-    async fn test_sma_identifier_falls_through_to_related_item_when_chassis_missing() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/redfish/v1/Chassis/Custom_SMA_0"))
-            .respond_with(ResponseTemplate::new(404).set_body_json(json!({
-                "error": "not found"
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path(
-                "/redfish/v1/UpdateService/FirmwareInventory/FW_Custom_SMA_0",
-            ))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "RelatedItem": [
-                    {"@odata.id": "/redfish/v1/Chassis/Related_Custom_SMA_0"}
-                ]
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/redfish/v1/Chassis/Related_Custom_SMA_0"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "SKU": "related-sma-sku"
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
+    async fn test_sma_identifier_falls_through_when_direct_identity_is_unavailable() {
+        for (status, sku, suffix) in [
+            (404, "not found", ""),
+            (200, "", "/"),
+            (200, " \t ", "/"),
+            (200, " \t ", ""),
+        ] {
+            let server = MockServer::start().await;
 
-        let target = GB200RFTarget::new(
-            BmcAccess::mock_with_base_url(server.uri(), "mock-gb200"),
-            None,
-        );
+            let inventory_uri =
+                format!("/redfish/v1/UpdateService/FirmwareInventory/FW_Custom_SMA_0{suffix}");
 
-        let identifier = target
-            .get_identifier_from_chassis(
-                "/redfish/v1/UpdateService/FirmwareInventory/FW_Custom_SMA_0",
-            )
-            .await;
+            Mock::given(method("GET"))
+                .and(path("/redfish/v1/Chassis/Custom_SMA_0"))
+                .respond_with(ResponseTemplate::new(status).set_body_json(json!({
+                    "SKU": sku
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
 
-        assert_eq!(identifier.as_deref(), Some("related-sma-sku"));
+            Mock::given(method("GET"))
+                .and(path(inventory_uri.as_str()))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "RelatedItem": [
+                        {"@odata.id": "/redfish/v1/Chassis/Related_Custom_SMA_0"}
+                    ]
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            Mock::given(method("GET"))
+                .and(path("/redfish/v1/Chassis/Related_Custom_SMA_0"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "SKU": "related-sma-sku"
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let target = GB200RFTarget::new(
+                BmcAccess::mock_with_base_url(server.uri(), "mock-gb200"),
+                None,
+            );
+
+            let identifier = target.get_identifier_from_chassis(&inventory_uri).await;
+
+            assert_eq!(identifier.as_deref(), Some("related-sma-sku"));
+        }
     }
 
     #[test]
@@ -3359,6 +3385,41 @@ mod tests {
             .get_component_version(&dict, "HGX_FW_CPU_SBIOS_FMC_0", None)
             .await;
         assert_eq!(result, Some("1.2.3".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_get_component_version_sbios_variants_do_not_fall_through() {
+        let target = GB200RFTarget::new(BmcAccess::default_stub(), None);
+        for (key, matching, other) in [
+            ("SBIOS:FMC:,0x1", "HGX_SBIOS_FMC_0", "HGX_SBIOS_FW_0"),
+            ("SBIOS:FWS:,0x1", "HGX_SBIOS_FW_0", "HGX_SBIOS_FMC_0"),
+        ] {
+            let dict = serde_json::json!({"HGX": {key: ["1.2.3", "0x1"]}});
+            assert_eq!(
+                target.get_component_version(&dict, matching, None).await,
+                Some("1.2.3".to_owned())
+            );
+            assert_eq!(target.get_component_version(&dict, other, None).await, None);
+        }
+
+        // Plain CPU inventory names normalize to `sbios` and still match a
+        // typed SBIOS package entry generically.
+        let dict = serde_json::json!({"HGX": {"SBIOS:FMC:,0x1": ["1.2.3", "0x1"]}});
+        assert_eq!(
+            target
+                .get_component_version(&dict, "HGX_FW_CPU_0", None)
+                .await,
+            Some("1.2.3".to_owned())
+        );
+
+        // Untyped SBIOS package entries retain the existing generic matching.
+        let dict = serde_json::json!({"HGX": {"SBIOS": ["1.2.3", ""]}});
+        for name in ["HGX_SBIOS_FMC_0", "HGX_SBIOS_FW_0"] {
+            assert_eq!(
+                target.get_component_version(&dict, name, None).await,
+                Some("1.2.3".to_owned())
+            );
+        }
     }
 
     #[tokio::test]

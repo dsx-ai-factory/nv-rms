@@ -22,6 +22,7 @@ pub mod config;
 pub mod domain;
 pub mod libgnmi;
 pub mod libnmxc;
+pub mod log_collector;
 pub mod logging;
 pub mod metrics;
 pub mod nodes;

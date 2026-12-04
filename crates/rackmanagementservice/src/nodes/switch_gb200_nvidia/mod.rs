@@ -61,6 +61,7 @@ pub use self::system_image::{
 use std::collections::HashMap;
 #[cfg(test)]
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use nvue_client::SharedClient as SharedNvueClient;
@@ -78,11 +79,7 @@ use redfish_client::BmcCredentials;
 #[cfg(test)]
 use self::cluster::SDN_FACTORY_RESET_UNCONFIGURED_CONFIRMATION_POLLS;
 #[cfg(test)]
-use self::firmware::{
-    FwpkgCpldSubcomponent, build_cpld_package_version, classify_firmware_type_switch,
-    contains_reboot_hint, extract_action_issue_message, extract_switch_version_string,
-    indicates_noop, map_package_device_name, normalize_cpld_version_string, strip_leading_zeros,
-};
+use self::firmware::{contains_reboot_hint, extract_action_issue_message, indicates_noop};
 use self::nvue::{build_nvue_api, build_nvue_connect_config, extract_job_id};
 use self::power::switch_redfish_reset_type;
 #[cfg(test)]
@@ -90,6 +87,8 @@ use self::validation::{
     firmware_inventory_endpoint_component, is_valid_component, is_valid_firmware_filename,
     is_valid_system_username,
 };
+use crate::config::WorkflowTimings;
+use crate::domain::log_collection::LogCollectionAttempt;
 use crate::domain::node::*;
 use crate::domain::rack::{Endpoint, EndpointConfig, EndpointCredentials, NodeConfig};
 use crate::nodes::nvfwupd_adapter;
@@ -138,6 +137,12 @@ pub struct SwitchGb200Nvidia {
     // NVFWUPD clients. The guard intentionally spans awaited protocol calls.
     pub(crate) op_lock: tokio::sync::Mutex<()>,
 
+    // Longest RMS waits for NVOS to confirm a replacement password. This is
+    // always the `WorkflowTimings` default until configuration is wired to
+    // switch nodes, so `[workflows] password_recovery_timeout_seconds` does not
+    // apply yet.
+    password_recovery_timeout: Duration,
+
     #[cfg(test)]
     pub(crate) factory_default_probe_for_test: Option<Arc<dyn Fn() -> Result<bool> + Send + Sync>>,
 
@@ -167,7 +172,8 @@ fn redfish_from_endpoint(endpoint: &EndpointConfig) -> Result<Option<RedfishClie
 }
 
 impl SwitchGb200Nvidia {
-    pub const TYPE: &'static str = "switch_gb200_nvidia";
+    /// Stable configuration name for the NVIDIA GB200 switch.
+    pub const TYPE: &'static str = NodeType::SwitchGb200Nvidia.as_str();
 
     /// Node identifier (inherent accessor — use this instead of the private `id` field).
     pub(crate) fn id(&self) -> &str {
@@ -244,6 +250,7 @@ impl SwitchGb200Nvidia {
             redfish: None,
             nvue_capabilities: tokio::sync::OnceCell::new(),
             op_lock: tokio::sync::Mutex::new(()),
+            password_recovery_timeout: WorkflowTimings::default().password_recovery_timeout,
             #[cfg(test)]
             factory_default_probe_for_test: None,
             #[cfg(test)]
@@ -290,6 +297,7 @@ impl SwitchGb200Nvidia {
             nvue: None,
             nvue_capabilities: tokio::sync::OnceCell::new(),
             op_lock: tokio::sync::Mutex::new(()),
+            password_recovery_timeout: WorkflowTimings::default().password_recovery_timeout,
             #[cfg(test)]
             factory_default_probe_for_test: None,
             #[cfg(test)]
@@ -386,6 +394,7 @@ impl SwitchGb200Nvidia {
             redfish,
             nvue_capabilities: tokio::sync::OnceCell::new(),
             op_lock: tokio::sync::Mutex::new(()),
+            password_recovery_timeout: WorkflowTimings::default().password_recovery_timeout,
             #[cfg(test)]
             factory_default_probe_for_test: None,
             #[cfg(test)]
@@ -521,6 +530,12 @@ impl Node for SwitchGb200Nvidia {
         self.expected_inventory.as_ref()
     }
 
+    async fn collect_logs(&self, collector: &dyn LogCollector) -> LogCollectionAttempt {
+        collector
+            .collect(self.node_type(), self.bmc_endpoint.as_ref())
+            .await
+    }
+
     async fn get_power_state(&self) -> Result<PowerState> {
         let _op_guard = self.op_lock.lock().await;
 
@@ -566,11 +581,19 @@ impl Node for SwitchGb200Nvidia {
         }
     }
 
+    /// Prefer BMC power actions; only an ordinary power cycle may fall back to NVUE.
+    /// Auxiliary cycles always require the BMC's OEM auxiliary-reset action.
     async fn set_power_state(&self, op: PowerOp, _target: PowerTargetType) -> Result<()> {
         let _op_guard = self.op_lock.lock().await;
         tracing::info!(node = %self.id, ?op, "set_power_state");
 
         if let Some(redfish) = &self.redfish {
+            if op == PowerOp::AuxPowerCycle {
+                // The legacy bmc_aux_powercycle recovery helper uses System.Reset;
+                // this explicit API operation must invoke the actual OEM aux reset.
+                redfish.aux_power_cycle(None).await?;
+                return Ok(());
+            }
             let reset_type = switch_redfish_reset_type(op)?;
 
             redfish
@@ -610,6 +633,35 @@ impl Node for SwitchGb200Nvidia {
             .into_iter()
             .map(nvfwupd_adapter::to_firmware_info)
             .collect())
+    }
+
+    async fn compare_firmware_packages(
+        &self,
+        firmware_files: &[String],
+    ) -> Result<crate::domain::node::FirmwareVersionCheckSummary> {
+        let _op_guard = self.op_lock.lock().await;
+        let summary = self
+            .nvfwupd_workflow()?
+            .verify_firmware_versions(
+                self.nvfwupd_target_config()?,
+                nvfwupd::workflow::FirmwareVersionCheckRequest {
+                    firmware_files: firmware_files.to_vec(),
+                },
+            )
+            .await
+            .map_err(nvfwupd_adapter::map_error)?;
+        Ok(nvfwupd_adapter::map_version_check_summary(summary))
+    }
+
+    async fn compare_firmware_metadata(
+        &self,
+        metadata: &[crate::domain::node::FirmwareVersionMetadata],
+    ) -> Result<Vec<crate::domain::node::FirmwareMetadataComparison>> {
+        let _op_guard = self.op_lock.lock().await;
+        self.nvfwupd_workflow()?
+            .compare_firmware_metadata(self.nvfwupd_target_config()?, metadata)
+            .await
+            .map_err(nvfwupd_adapter::map_error)
     }
 
     async fn verify_firmware_package_versions(
@@ -754,6 +806,7 @@ impl SwitchGb200Nvidia {
             redfish: None,
             nvue_capabilities: tokio::sync::OnceCell::new(),
             op_lock: tokio::sync::Mutex::new(()),
+            password_recovery_timeout: WorkflowTimings::default().password_recovery_timeout,
             #[cfg(test)]
             factory_default_probe_for_test: None,
             #[cfg(test)]

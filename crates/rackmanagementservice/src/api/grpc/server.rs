@@ -44,7 +44,7 @@ use crate::api::grpc::mtls_reload::{self, TlsIncoming};
 use crate::api::grpc::node_type_resolver::{
     NodeTypeResolutionError, inventory_profile_from_descriptor,
     normalize_component_filter_selectors, normalize_firmware_target_selectors, normalize_node_info,
-    normalize_node_set, normalize_node_type_selector,
+    normalize_node_set,
 };
 use crate::api::grpc::scaleupfabricmanager_handlers::normalize_v2_node_set;
 use crate::config::fabric_layout::FabricLayoutCatalog;
@@ -52,7 +52,8 @@ use crate::config::hardware_profiles::HardwareProfileCatalog;
 use crate::config::{ExpectedInventoryCatalog, RecoveryProfiles, WorkflowTimings};
 use crate::domain::node::{ExpectedInventoryPolicy, RecoveryProfile};
 use crate::libnmxc::TlsMaterialStore;
-use crate::nodes::NodeInstance;
+use crate::log_collector::NvDebug;
+use crate::orchestrator::job_lifecycle::listing::JobListKind;
 use crate::orchestrator::job_tracker::JobTracker;
 use crate::orchestrator::rack_manager::RackManager;
 use crate::persistence::Backends;
@@ -1202,26 +1203,21 @@ mod tests {
 
     fn test_service(switch_tls_roots: SwitchTlsRoots) -> RackManagerServiceImpl {
         RackManagerServiceImpl {
-            rack_manager: Arc::new(RackManager::new()),
-            job_tracker: Arc::new(JobTracker::new()),
-            firmware_download_cancellations: Arc::new(Mutex::new(HashMap::new())),
-            backends: Backends::memory(),
-            firmware_dir: PathBuf::from("firmware"),
-            artifact_require_sha256: false,
-            insecure_bmc: true,
-            artifact_download_policy: ArtifactDownloadPolicy::default(),
             switch_tls_roots,
-            sftp_upload_options: SshUploadOptions::default(),
-            nmx_gateway_id: crate::libnmxc::DEFAULT_NMX_C_GATEWAY_ID.to_owned(),
-            expected_inventory_catalog: ExpectedInventoryCatalog::default(),
-            workflow_timings: WorkflowTimings::default(),
-            recovery_profiles: RecoveryProfiles::default(),
-            fabric_operations: Arc::new(Default::default()),
-            fabric_layout_catalog: std::sync::Arc::new(
-                crate::config::fabric_layout::FabricLayoutCatalog::default(),
-            ),
-            hardware_profiles: Arc::new(HardwareProfileCatalog::built_in().unwrap()),
+            ..RackManagerServiceImpl::new_for_test()
         }
+    }
+
+    #[tokio::test]
+    async fn batch_link_set_returns_unimplemented_before_request_validation() {
+        let service = test_service(SwitchTlsRoots::default());
+
+        let set_error = service
+            .batch_set_scale_up_fabric_link_config(tonic::Request::new(Default::default()))
+            .await
+            .unwrap_err();
+
+        assert_eq!(set_error.code(), tonic::Code::Unimplemented);
     }
 
     #[test]
@@ -1548,6 +1544,7 @@ pub struct GrpcServer {
     workflow_timings: WorkflowTimings,
     recovery_profiles: RecoveryProfiles,
     hardware_profiles: Arc<HardwareProfileCatalog>,
+    nvdebug: NvDebug,
     fabric_operations: Arc<crate::orchestrator::fabric_operation::FabricOperationRegistry>,
     fabric_layout_catalog: Arc<FabricLayoutCatalog>,
     shutdown_tx: Option<watch::Sender<()>>,
@@ -1589,6 +1586,7 @@ impl GrpcServer {
             expected_inventory_catalog: ExpectedInventoryCatalog::default(),
             workflow_timings: WorkflowTimings::default(),
             recovery_profiles: RecoveryProfiles::default(),
+            nvdebug: NvDebug::default(),
             fabric_operations: Arc::new(Default::default()),
             fabric_layout_catalog: std::sync::Arc::new(
                 crate::config::fabric_layout::FabricLayoutCatalog::default(),
@@ -1686,6 +1684,12 @@ impl GrpcServer {
     /// Set the deployment-defined recovery profiles loaded at startup.
     pub fn with_recovery_profiles(mut self, recovery_profiles: RecoveryProfiles) -> Self {
         self.recovery_profiles = recovery_profiles;
+        self
+    }
+
+    /// Set nvdebug as `[log_collection]` sets it up.
+    pub fn with_nvdebug(mut self, nvdebug: NvDebug) -> Self {
+        self.nvdebug = nvdebug;
         self
     }
 
@@ -1833,6 +1837,7 @@ impl GrpcServer {
             expected_inventory_catalog: self.expected_inventory_catalog.clone(),
             workflow_timings: self.workflow_timings,
             recovery_profiles: self.recovery_profiles.clone(),
+            nvdebug: self.nvdebug.clone(),
             fabric_operations: Arc::clone(&self.fabric_operations),
             fabric_layout_catalog: Arc::clone(&self.fabric_layout_catalog),
             hardware_profiles: Arc::clone(&self.hardware_profiles),
@@ -2050,20 +2055,13 @@ async fn validate_firmware_dir_writable(firmware_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-// ── Helper: find rack + node ──
+// ── Helper: find rack ──
 
 pub(crate) fn find_rack(
     rm: &RackManager,
     rack_id: &str,
 ) -> std::result::Result<Arc<ManagedRack>, rm::ReturnCode> {
     rm.find_rack(rack_id).ok_or(rm::ReturnCode::Failure)
-}
-
-pub(crate) fn find_node(
-    rack: &ManagedRack,
-    node_id: &str,
-) -> std::result::Result<Arc<NodeInstance>, rm::ReturnCode> {
-    rack.find_node(node_id).ok_or(rm::ReturnCode::Failure)
 }
 
 // ══════════════════════════════════════════════════════════════════════
@@ -2088,6 +2086,8 @@ pub struct RackManagerServiceImpl {
     pub recovery_profiles: RecoveryProfiles,
     /// Immutable startup catalog shared by all requests and background jobs.
     pub hardware_profiles: Arc<HardwareProfileCatalog>,
+    /// nvdebug, for the jobs' log collections.
+    pub nvdebug: NvDebug,
 
     /// Process-local ownership shared by all switch mutation handlers.
     pub(crate) fabric_operations:
@@ -2102,6 +2102,31 @@ fn can_keep_current_nvue_transport(strict: bool, has_active_tls: bool) -> bool {
 }
 
 impl RackManagerServiceImpl {
+    /// Builds a service with fresh in-memory state for gRPC unit tests.
+    #[cfg(test)]
+    pub(super) fn new_for_test() -> Self {
+        Self {
+            rack_manager: Arc::new(RackManager::new()),
+            job_tracker: Arc::new(JobTracker::new()),
+            firmware_download_cancellations: Arc::new(Mutex::new(HashMap::new())),
+            backends: Backends::memory(),
+            firmware_dir: PathBuf::from("firmware"),
+            artifact_require_sha256: false,
+            insecure_bmc: true,
+            artifact_download_policy: ArtifactDownloadPolicy::default(),
+            switch_tls_roots: SwitchTlsRoots::default(),
+            sftp_upload_options: SshUploadOptions::default(),
+            nmx_gateway_id: crate::libnmxc::DEFAULT_NMX_C_GATEWAY_ID.to_owned(),
+            expected_inventory_catalog: ExpectedInventoryCatalog::default(),
+            workflow_timings: WorkflowTimings::default(),
+            recovery_profiles: RecoveryProfiles::default(),
+            hardware_profiles: Arc::new(HardwareProfileCatalog::built_in().unwrap()),
+            nvdebug: NvDebug::default(),
+            fabric_operations: Arc::new(Default::default()),
+            fabric_layout_catalog: Arc::new(FabricLayoutCatalog::default()),
+        }
+    }
+
     /// Resolve optional node metadata against the immutable startup catalog.
     pub(crate) fn expected_inventory_policy_for_node(
         &self,
@@ -2377,23 +2402,24 @@ fn get_job_status_from_tracker(
         )));
     };
 
-    let parent_job_id = job.job_id.clone();
-    let child_job_ids = job.child_job_ids.clone();
+    let child_job_ids = if request.include_child_job_states {
+        job.child_job_ids.clone()
+    } else {
+        Vec::new()
+    };
     let mut job_states = vec![job.into()];
 
-    if request.include_child_job_states {
-        for child_job_id in child_job_ids {
-            let Some(child) = tracker.get_job(&child_job_id) else {
-                tracing::warn!(
-                    job_id = %parent_job_id,
-                    child_job_id,
-                    "child job not found while building GetJobStatus response"
-                );
-                continue;
-            };
+    for child_job_id in child_job_ids {
+        let Some(child) = tracker.get_job(&child_job_id) else {
+            tracing::warn!(
+                job_id = %request.job_id,
+                child_job_id,
+                "child job not found while building GetJobStatus response"
+            );
+            continue;
+        };
 
-            job_states.push(child.into());
-        }
+        job_states.push(child.into());
     }
 
     Ok(rm::GetJobStatusResponse { job_states })
@@ -2402,13 +2428,6 @@ fn get_job_status_from_tracker(
 #[tonic::async_trait]
 impl RackManagerTrait for RackManagerServiceImpl {
     // ── Power ──
-
-    async fn set_power_state(
-        &self,
-        req: tonic::Request<rm::SetPowerStateRequest>,
-    ) -> std::result::Result<tonic::Response<rm::SetPowerStateResponse>, tonic::Status> {
-        self.handle_set_power_state(req).await
-    }
 
     async fn batch_set_power_state(
         &self,
@@ -2426,13 +2445,6 @@ impl RackManagerTrait for RackManagerServiceImpl {
         self.handle_batch_get_power_state(req).await
     }
 
-    async fn get_power_state(
-        &self,
-        req: tonic::Request<rm::GetPowerStateRequest>,
-    ) -> std::result::Result<tonic::Response<rm::GetPowerStateResponse>, tonic::Status> {
-        self.handle_get_power_state(req).await
-    }
-
     async fn execute_cold_reboot(
         &self,
         req: tonic::Request<rm::ExecuteColdRebootRequest>,
@@ -2440,64 +2452,7 @@ impl RackManagerTrait for RackManagerServiceImpl {
         self.handle_execute_cold_reboot(req).await
     }
 
-    // ── Inventory ──
-
-    async fn list_node_inventory(
-        &self,
-        req: tonic::Request<rm::ListNodeInventoryRequest>,
-    ) -> std::result::Result<tonic::Response<rm::ListNodeInventoryResponse>, tonic::Status> {
-        self.handle_list_node_inventory(req).await
-    }
-
-    async fn create_nodes(
-        &self,
-        req: tonic::Request<rm::CreateNodesRequest>,
-    ) -> std::result::Result<tonic::Response<rm::CreateNodesResponse>, tonic::Status> {
-        let req = normalize_request(req, |r| normalize_node_set(&mut r.nodes))?;
-        self.handle_create_nodes(req).await
-    }
-
-    async fn update_node(
-        &self,
-        req: tonic::Request<rm::UpdateNodeRequest>,
-    ) -> std::result::Result<tonic::Response<rm::UpdateNodeResponse>, tonic::Status> {
-        self.handle_update_node(req).await
-    }
-
-    async fn delete_node(
-        &self,
-        req: tonic::Request<rm::DeleteNodeRequest>,
-    ) -> std::result::Result<tonic::Response<rm::DeleteNodeResponse>, tonic::Status> {
-        self.handle_delete_node(req).await
-    }
-
-    async fn list_racks(
-        &self,
-        req: tonic::Request<rm::ListRacksRequest>,
-    ) -> std::result::Result<tonic::Response<rm::ListRacksResponse>, tonic::Status> {
-        self.handle_list_racks(req).await
-    }
-
-    // ── Device info (placeholder) ──
-
-    async fn get_node_device_info(
-        &self,
-        req: tonic::Request<rm::GetNodeDeviceInfoRequest>,
-    ) -> std::result::Result<tonic::Response<rm::GetNodeDeviceInfoResponse>, tonic::Status> {
-        self.handle_get_node_device_info(req).await
-    }
-
-    async fn list_node_device_info_by_node_type(
-        &self,
-        req: tonic::Request<rm::ListNodeDeviceInfoByNodeTypeRequest>,
-    ) -> std::result::Result<tonic::Response<rm::ListNodeDeviceInfoByNodeTypeResponse>, tonic::Status>
-    {
-        let req = normalize_request(req, |r| {
-            normalize_node_type_selector(&mut r.node_type, &mut r.node_descriptor).map(|_| ())
-        })?;
-
-        self.handle_list_node_device_info_by_node_type(req).await
-    }
+    // ── Device info ──
 
     async fn batch_get_node_device_info(
         &self,
@@ -2509,14 +2464,6 @@ impl RackManagerTrait for RackManagerServiceImpl {
     }
 
     // ── Firmware ──
-
-    async fn get_node_firmware_inventory(
-        &self,
-        req: tonic::Request<rm::GetNodeFirmwareInventoryRequest>,
-    ) -> std::result::Result<tonic::Response<rm::GetNodeFirmwareInventoryResponse>, tonic::Status>
-    {
-        self.handle_get_node_firmware_inventory(req).await
-    }
 
     async fn batch_get_firmware_inventory(
         &self,
@@ -2542,25 +2489,19 @@ impl RackManagerTrait for RackManagerServiceImpl {
         self.handle_compare_firmware_object(req).await
     }
 
-    async fn update_firmware(
+    async fn compare_firmware_object_by_pldm(
         &self,
-        req: tonic::Request<rm::UpdateFirmwareRequest>,
-    ) -> std::result::Result<tonic::Response<rm::UpdateFirmwareResponse>, tonic::Status> {
-        self.handle_update_firmware(req).await
-    }
-
-    async fn batch_update_firmware_by_node_type(
-        &self,
-        req: tonic::Request<rm::BatchUpdateFirmwareByNodeTypeRequest>,
-    ) -> std::result::Result<
-        tonic::Response<rm::BatchUpdateFirmwareByNodeTypeResponse>,
-        tonic::Status,
-    > {
+        req: tonic::Request<rm::CompareFirmwareObjectByPldmRequest>,
+    ) -> std::result::Result<tonic::Response<rm::CompareFirmwareObjectByPldmResponse>, tonic::Status>
+    {
         let req = normalize_request(req, |r| {
-            normalize_node_type_selector(&mut r.node_type, &mut r.node_descriptor).map(|_| ())
+            normalize_node_set(&mut r.nodes)?;
+            normalize_component_filter_selectors(
+                &mut r.component_filters,
+                &mut r.node_descriptor_component_filters,
+            )
         })?;
-
-        self.handle_batch_update_firmware_by_node_type(req).await
+        self.handle_compare_firmware_object_by_pldm(req).await
     }
 
     async fn batch_update_firmware(
@@ -2623,14 +2564,6 @@ impl RackManagerTrait for RackManagerServiceImpl {
 
         self.handle_batch_collect_switch_spdm_attestation_evidence(req)
             .await
-    }
-
-    async fn get_rack_firmware_inventory(
-        &self,
-        req: tonic::Request<rm::GetRackFirmwareInventoryRequest>,
-    ) -> std::result::Result<tonic::Response<rm::GetRackFirmwareInventoryResponse>, tonic::Status>
-    {
-        self.handle_get_rack_firmware_inventory(req).await
     }
 
     async fn add_firmware_object(
@@ -2726,18 +2659,27 @@ impl RackManagerTrait for RackManagerServiceImpl {
         self.handle_get_firmware_object_history(req).await
     }
 
-    async fn get_firmware_job_status(
-        &self,
-        req: tonic::Request<rm::GetFirmwareJobStatusRequest>,
-    ) -> std::result::Result<tonic::Response<rm::GetFirmwareJobStatusResponse>, tonic::Status> {
-        self.handle_get_firmware_job_status(req).await
-    }
-
     async fn get_job_status(
         &self,
         req: tonic::Request<rm::GetJobStatusRequest>,
     ) -> std::result::Result<tonic::Response<rm::GetJobStatusResponse>, tonic::Status> {
         get_job_status_from_tracker(&self.job_tracker, req.into_inner()).map(tonic::Response::new)
+    }
+
+    async fn list_active_jobs(
+        &self,
+        req: tonic::Request<rm::ListJobsRequest>,
+    ) -> std::result::Result<tonic::Response<rm::ListJobsResponse>, tonic::Status> {
+        super::job_listing::list_jobs(&self.job_tracker, JobListKind::Active, req.into_inner())
+            .map(tonic::Response::new)
+    }
+
+    async fn list_job_history(
+        &self,
+        req: tonic::Request<rm::ListJobsRequest>,
+    ) -> std::result::Result<tonic::Response<rm::ListJobsResponse>, tonic::Status> {
+        super::job_listing::list_jobs(&self.job_tracker, JobListKind::History, req.into_inner())
+            .map(tonic::Response::new)
     }
 
     // ── Switch firmware ──
@@ -2848,6 +2790,30 @@ impl RackManagerTrait for RackManagerServiceImpl {
         })?;
 
         self.handle_get_scale_up_fabric_state(req).await
+    }
+
+    /// Returns UNIMPLEMENTED without validating the request or contacting devices.
+    async fn batch_set_scale_up_fabric_link_config(
+        &self,
+        _req: tonic::Request<rm::BatchSetScaleUpFabricLinkConfigRequest>,
+    ) -> std::result::Result<
+        tonic::Response<rm::BatchSetScaleUpFabricLinkConfigResponse>,
+        tonic::Status,
+    > {
+        Err(Status::unimplemented(
+            "BatchSetScaleUpFabricLinkConfig is not implemented",
+        ))
+    }
+
+    /// Reads every supported fabric link without selecting or changing links.
+    async fn batch_get_scale_up_fabric_link_config(
+        &self,
+        req: tonic::Request<rm::BatchGetScaleUpFabricLinkConfigRequest>,
+    ) -> std::result::Result<
+        tonic::Response<rm::BatchGetScaleUpFabricLinkConfigResponse>,
+        tonic::Status,
+    > {
+        self.handle_batch_get_scale_up_fabric_link_config(req).await
     }
 
     async fn batch_get_scale_up_fabric_service_status(

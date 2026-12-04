@@ -38,12 +38,14 @@ use super::switch_certificate_handlers::{
 };
 use crate::api::grpc::conversions::{
     additional_host_ssh_endpoint, flatten_node_info, proto_node_type_to_domain,
-    proto_node_type_to_string, timestamp_from_datetime,
+    proto_node_type_to_string, status_result_json, timestamp_from_datetime,
 };
 use crate::api::grpc::firmware_handlers::{resolve_firmware_file, wait_for_system_ready};
 use crate::config::hardware_profiles::VerificationPolicy;
-use crate::domain::node::{Node, NodeKind, NodeType};
+use crate::domain::log_collection::{LogCollectionAttempt, LogCollectionTrigger};
+use crate::domain::node::{LogCollector, Node, NodeKind, NodeType};
 use crate::domain::rack::{EndpointConfig, NodeConfig};
+use crate::log_collector::NvDebug;
 use crate::nodes::nvos::GnmiClientCa;
 #[cfg(test)]
 use crate::nodes::switch_gb200_nvidia::SwitchGb200Nvidia;
@@ -65,7 +67,7 @@ use crate::nodes::{NodeInstance, SwitchSystemImageNode};
 use crate::observability::tracing::record_phase_result;
 use crate::orchestrator::job_lifecycle::{JobError, JobFailure};
 use crate::orchestrator::job_tracker::{JobType, RmsJobHandle};
-use crate::orchestrator::stage_timeline::{Stage, StageTimeline, fail_job};
+use crate::orchestrator::stage_timeline::{Stage, StageTimeline};
 use crate::transport::ssh::SshUploadOptions;
 use crate::utilities::error::{ErrorCode, Result, RmsError};
 use crate::utilities::insert_json_field;
@@ -619,33 +621,47 @@ async fn wait_for_uninstall_completion_inner(
     cancel: &CancellationToken,
 ) -> Result<()> {
     let deadline = Instant::now() + UNINSTALL_COMPLETION_TIMEOUT;
+
     while Instant::now() < deadline {
         if cancel.is_cancelled() {
             return Err(RmsError::internal(
                 "switch system image job cancelled during uninstall polling",
             ));
         }
-        match switch.poll_firmware_task(uninstall_job_id, false).await {
-            Err(e) => {
-                return Err(e);
-            }
-            Ok(status) => {
-                tracing::info!(
-                    uninstall_job_id,
-                    status = %describe_install_poll(&status),
-                    "uninstall poll"
-                );
-                if is_uninstall_poll_success(&status) {
-                    return Ok(());
-                }
-            }
+
+        let status = switch.poll_firmware_task(uninstall_job_id, false).await?;
+
+        tracing::info!(
+            uninstall_job_id,
+            status = %describe_install_poll(&status),
+            "uninstall poll"
+        );
+
+        if is_uninstall_poll_success(&status) {
+            return Ok(());
         }
+
+        if status.completed {
+            let msg = if !status.message.is_empty() {
+                status.message
+            } else if !status.status.is_empty() {
+                status.status
+            } else {
+                status.state
+            };
+
+            return Err(RmsError::internal(format!(
+                "switch system image uninstall failed: {msg}"
+            )));
+        }
+
         if !sleep_unless_cancelled(UNINSTALL_POLL_INTERVAL, cancel).await {
             return Err(RmsError::internal(
                 "switch system image job cancelled during uninstall polling",
             ));
         }
     }
+
     Err(RmsError::timeout(format!(
         "timed out waiting for switch system image uninstall job {uninstall_job_id}"
     )))
@@ -1103,6 +1119,7 @@ impl RackManagerServiceImpl {
         batch.job_id = parent_id.clone();
 
         let mut skipped = 0u32;
+        let admission = self.job_tracker.open_parent_admission(&parent_id);
         let mut admitted = Vec::new();
 
         for node_info in nodes {
@@ -1297,10 +1314,8 @@ impl RackManagerServiceImpl {
                 pass,
             });
         }
+        drop(admission);
 
-        // Admit every child before workers can finish and refresh the parent.
-        // Otherwise an early setup failure could seal the parent while later
-        // nodes are still being admitted.
         for admitted_job in admitted {
             jobs.push(rm::SwitchSystemImageUpdateJobInfo {
                 node_id: admitted_job.node_id.clone(),
@@ -1330,6 +1345,7 @@ impl RackManagerServiceImpl {
                         &admitted_job.pass,
                         &admitted_job.rack_id,
                         &admitted_job.node_id,
+                        admitted_job.node_type,
                         admitted_job.recovery,
                         readiness,
                         sftp_upload_options,
@@ -1388,40 +1404,41 @@ impl RackManagerServiceImpl {
         tonic::Status,
     > {
         let r = req.into_inner();
-        let mut resp = rm::GetSwitchSystemImageJobStatusResponse {
-            status: rm::ReturnCode::Failure.into(),
-            job_id: r.job_id.clone(),
-            state: String::new(),
-            message: String::new(),
-            rack_id: String::new(),
-            node_id: String::new(),
-            error_message: String::new(),
-            result_json: String::new(),
-            created_at: None,
-            updated_at: None,
-        };
-
-        if r.job_id.is_empty() {
-            resp.message = "job_id is required".into();
-            return Ok(tonic::Response::new(resp));
+        let job = self.job_tracker.read_job(&r.job_id, |job| {
+            let state = job.state.execution_state();
+            let (_, error_message, result_json) = job.state.clone().into_status_payload();
+            let response = rm::GetSwitchSystemImageJobStatusResponse {
+                status: rm::ReturnCode::Success.into(),
+                job_id: job.job_id.to_string(),
+                state: state.as_str().to_owned(),
+                message: job.status_description(),
+                rack_id: job.rack_id.clone(),
+                node_id: job.node_id.clone(),
+                error_message,
+                result_json,
+                created_at: Some(timestamp_from_datetime(job.created_at)),
+                updated_at: Some(timestamp_from_datetime(job.updated_at)),
+            };
+            (response, state, job.log_collection.clone())
+        });
+        if let Some((mut response, state, log_collection)) = job {
+            response.result_json = status_result_json(state, response.result_json, &log_collection);
+            return Ok(tonic::Response::new(response));
         }
 
-        let Some(info) = self.job_tracker.get_job(&r.job_id) else {
-            resp.message = format!("job {} not found", r.job_id);
-            return Ok(tonic::Response::new(resp));
+        let message = if r.job_id.is_empty() {
+            "job_id is required".into()
+        } else {
+            format!("job {} not found", r.job_id)
         };
-
-        resp.status = rm::ReturnCode::Success.into();
-        resp.job_id = info.job_id;
-        resp.state = info.state.as_str().to_owned();
-        resp.message = info.state_description;
-        resp.rack_id = info.rack_id;
-        resp.node_id = info.node_id;
-        resp.error_message = info.error_message;
-        resp.result_json = info.result_json;
-        resp.created_at = Some(timestamp_from_datetime(info.created_at));
-        resp.updated_at = Some(timestamp_from_datetime(info.updated_at));
-        Ok(tonic::Response::new(resp))
+        Ok(tonic::Response::new(
+            rm::GetSwitchSystemImageJobStatusResponse {
+                status: rm::ReturnCode::Failure.into(),
+                job_id: r.job_id,
+                message,
+                ..Default::default()
+            },
+        ))
     }
 }
 
@@ -1764,21 +1781,46 @@ fn switch_system_image_job_timeline(
         .with_node_rack(node_id, rack_id)
 }
 
+/// What a failed switch image job collects the switch's logs with. nvdebug
+/// needs the switch's BMC login, and the request does not reliably carry
+/// one: the repository's client drops the BMC columns from a switch image
+/// request. The switch as RMS registered it holds the login.
+struct SwitchLogs<'a> {
+    nvdebug: &'a NvDebug,
+    registered: Option<Arc<NodeInstance>>,
+    node_type: NodeType,
+}
+
+impl SwitchLogs<'_> {
+    async fn collect(&self, job: &RmsJobHandle) -> LogCollectionAttempt {
+        let collector = self
+            .nvdebug
+            .collector_for(job, LogCollectionTrigger::StepFailed);
+
+        match &self.registered {
+            Some(switch) => switch.collect_logs(&collector).await,
+            // By type the collection is still disabled or unsupported, and
+            // does not run, unavailable, for a GB200 switch.
+            None => collector.collect(self.node_type, None).await,
+        }
+    }
+}
+
 /// Fails the stage at `timeline`'s cursor, marks every stage after it
 /// `skipped` (since the job is about to exit early), builds the final
 /// `result_json` (with the full timing_summary) via `build_result_json`,
-/// and seals the job as failed. Collapses what would otherwise be a
-/// `timeline.fail` + `build_result_json` + `job.fail` block, repeated at
-/// every stage boundary, into a single call followed by `return`. A thin,
-/// job-specific wrapper around `stage_timeline::fail_job` -- see that
-/// function's docs for why the shared sequence lives there and not here.
+/// collects the switch's logs, and seals the job as failed. Collapses what
+/// would otherwise be a `timeline.fail` + `build_result_json` + `job.fail`
+/// block, repeated at every stage boundary, into a single call followed by
+/// `return`. It runs `stage_timeline::fail_job`'s steps itself, so the
+/// collection comes after the stage has ended and before the job does.
 ///
 /// `build_result_json` is threaded in rather than captured, since the
 /// caller's closure closes over job-specific context (`rack_id`,
 /// `image_filename`, `local_image_size_bytes`, etc.) that this
 /// job-control-flow helper has no need to know about.
 #[allow(clippy::too_many_arguments)]
-fn fail_stage(
+async fn fail_stage(
     timeline: &mut StageTimeline,
     job: RmsJobHandle,
     outcome: &str,
@@ -1798,25 +1840,24 @@ fn fail_stage(
         bool,
         &StageTimeline,
     ) -> String,
+    logs: &SwitchLogs<'_>,
 ) {
-    fail_job(
-        timeline,
-        job,
+    timeline.fail_current(outcome == "cancelled", error, details);
+    timeline.skip_remaining();
+    let result_json = build_result_json(
         outcome,
-        error,
-        details,
-        |outcome, timeline| {
-            build_result_json(
-                outcome,
-                install_job_id,
-                before,
-                after,
-                image_visible_before_stage,
-                image_visible_after_stage,
-                timeline,
-            )
-        },
+        install_job_id,
+        before,
+        after,
+        image_visible_before_stage,
+        image_visible_after_stage,
+        timeline,
     );
+
+    // The timing summary keeps the stage's time; nvdebug's minutes are the
+    // job's.
+    job.add_log_collection(logs.collect(&job).await);
+    job.fail(JobFailure::new(JobError::Other, error).with_result_json(result_json));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1831,6 +1872,7 @@ pub(crate) async fn run_switch_system_image_job(
     switch_password: &str,
     rack_id: &str,
     node_id: &str,
+    node_type: NodeType,
     recovery: SwitchImageRecoveryOptions,
     readiness: Option<VerificationPolicy>,
     sftp_upload_options: SshUploadOptions,
@@ -1841,6 +1883,14 @@ pub(crate) async fn run_switch_system_image_job(
     // seals its terminal state via `complete`/`fail`.
     let job_id_owned = job.id().to_string();
     let job_id = job_id_owned.as_str();
+    let logs = SwitchLogs {
+        nvdebug: &service.nvdebug,
+        registered: service
+            .rack_manager
+            .find_rack(rack_id)
+            .and_then(|rack| rack.find_node(node_id)),
+        node_type,
+    };
     let bmc_activation = switch.lock().await.system_image_requires_bmc_activation();
     let mut timeline = switch_system_image_job_timeline(job_id, rack_id, node_id, bmc_activation);
     let local_image_size_bytes = std::fs::metadata(local_file_path).ok().map(|m| m.len());
@@ -1951,6 +2001,7 @@ pub(crate) async fn run_switch_system_image_job(
             let result_json =
                 build_result_json(outcome, &None, &None, &None, false, false, &timeline);
 
+            job.add_log_collection(logs.collect(&job).await);
             job.fail(JobFailure::new(error_code, error.message).with_result_json(result_json));
 
             return;
@@ -1971,7 +2022,9 @@ pub(crate) async fn run_switch_system_image_job(
             false,
             false,
             &build_result_json,
-        );
+            &logs,
+        )
+        .await;
         return;
     }
     // Starts the next predefined stage, or fails the job and returns if
@@ -2002,7 +2055,9 @@ pub(crate) async fn run_switch_system_image_job(
             false,
             false,
             &build_result_json,
-        );
+            &logs,
+        )
+        .await;
         return;
     };
     job.progress(description);
@@ -2027,7 +2082,9 @@ pub(crate) async fn run_switch_system_image_job(
                 false,
                 false,
                 &build_result_json,
-            );
+                &logs,
+            )
+            .await;
             return;
         }
     };
@@ -2080,7 +2137,9 @@ pub(crate) async fn run_switch_system_image_job(
             false,
             false,
             &build_result_json,
-        );
+            &logs,
+        )
+        .await;
         return;
     }
     let Ok((stage, description)) = timeline.start_stage() else {
@@ -2096,7 +2155,9 @@ pub(crate) async fn run_switch_system_image_job(
             false,
             false,
             &build_result_json,
-        );
+            &logs,
+        )
+        .await;
         return;
     };
     job.progress(description);
@@ -2122,7 +2183,9 @@ pub(crate) async fn run_switch_system_image_job(
             false,
             false,
             &build_result_json,
-        );
+            &logs,
+        )
+        .await;
         return;
     }
     timeline.complete_current(serde_json::json!({
@@ -2170,7 +2233,9 @@ pub(crate) async fn run_switch_system_image_job(
                 false,
                 false,
                 &build_result_json,
-            );
+                &logs,
+            )
+            .await;
             return;
         }
 
@@ -2202,7 +2267,9 @@ pub(crate) async fn run_switch_system_image_job(
             false,
             false,
             &build_result_json,
-        );
+            &logs,
+        )
+        .await;
         return;
     }
     let Ok((stage, description)) = timeline.start_stage() else {
@@ -2218,7 +2285,9 @@ pub(crate) async fn run_switch_system_image_job(
             false,
             false,
             &build_result_json,
-        );
+            &logs,
+        )
+        .await;
         return;
     };
     job.progress(description);
@@ -2238,7 +2307,9 @@ pub(crate) async fn run_switch_system_image_job(
                 false,
                 false,
                 &build_result_json,
-            );
+                &logs,
+            )
+            .await;
             return;
         }
     };
@@ -2303,7 +2374,9 @@ pub(crate) async fn run_switch_system_image_job(
                         false,
                         false,
                         &build_result_json,
-                    );
+                        &logs,
+                    )
+                    .await;
                     return;
                 }
             };
@@ -2325,7 +2398,9 @@ pub(crate) async fn run_switch_system_image_job(
                     false,
                     false,
                     &build_result_json,
-                );
+                    &logs,
+                )
+                .await;
                 return;
             }
             timeline.complete_current(serde_json::json!({}));
@@ -2346,7 +2421,9 @@ pub(crate) async fn run_switch_system_image_job(
             false,
             false,
             &build_result_json,
-        );
+            &logs,
+        )
+        .await;
         return;
     }
     let Ok((stage, description)) = timeline.start_stage() else {
@@ -2362,7 +2439,9 @@ pub(crate) async fn run_switch_system_image_job(
             false,
             false,
             &build_result_json,
-        );
+            &logs,
+        )
+        .await;
         return;
     };
     job.progress(description);
@@ -2426,7 +2505,9 @@ pub(crate) async fn run_switch_system_image_job(
                 image_visible_before_stage,
                 false,
                 &build_result_json,
-            );
+                &logs,
+            )
+            .await;
             return;
         }
     }
@@ -2489,7 +2570,9 @@ pub(crate) async fn run_switch_system_image_job(
             image_visible_before_stage,
             image_visible_after_stage,
             &build_result_json,
-        );
+            &logs,
+        )
+        .await;
         return;
     }
     let Ok((stage, description)) = timeline.start_stage() else {
@@ -2505,7 +2588,9 @@ pub(crate) async fn run_switch_system_image_job(
             false,
             false,
             &build_result_json,
-        );
+            &logs,
+        )
+        .await;
         return;
     };
     job.progress(description);
@@ -2530,7 +2615,9 @@ pub(crate) async fn run_switch_system_image_job(
                 image_visible_before_stage,
                 image_visible_after_stage,
                 &build_result_json,
-            );
+                &logs,
+            )
+            .await;
             return;
         }
     };
@@ -2556,7 +2643,9 @@ pub(crate) async fn run_switch_system_image_job(
             image_visible_before_stage,
             image_visible_after_stage,
             &build_result_json,
-        );
+            &logs,
+        )
+        .await;
         return;
     }
     let Ok((stage, description)) = timeline.start_stage() else {
@@ -2572,7 +2661,9 @@ pub(crate) async fn run_switch_system_image_job(
             false,
             false,
             &build_result_json,
-        );
+            &logs,
+        )
+        .await;
         return;
     };
     job.progress(description);
@@ -2604,7 +2695,9 @@ pub(crate) async fn run_switch_system_image_job(
                 image_visible_before_stage,
                 image_visible_after_stage,
                 &build_result_json,
-            );
+                &logs,
+            )
+            .await;
             return;
         }
     }
@@ -2625,7 +2718,9 @@ pub(crate) async fn run_switch_system_image_job(
                 image_visible_before_stage,
                 image_visible_after_stage,
                 &build_result_json,
-            );
+                &logs,
+            )
+            .await;
             return;
         };
         job.progress(description);
@@ -2660,7 +2755,9 @@ pub(crate) async fn run_switch_system_image_job(
                     image_visible_before_stage,
                     image_visible_after_stage,
                     &build_result_json,
-                );
+                    &logs,
+                )
+                .await;
                 return;
             }
         }
@@ -2680,7 +2777,9 @@ pub(crate) async fn run_switch_system_image_job(
             image_visible_before_stage,
             image_visible_after_stage,
             &build_result_json,
-        );
+            &logs,
+        )
+        .await;
         return;
     }
     let Ok((stage, description)) = timeline.start_stage() else {
@@ -2696,7 +2795,9 @@ pub(crate) async fn run_switch_system_image_job(
             false,
             false,
             &build_result_json,
-        );
+            &logs,
+        )
+        .await;
         return;
     };
     job.progress(description);
@@ -2738,7 +2839,9 @@ pub(crate) async fn run_switch_system_image_job(
                 image_visible_before_stage,
                 image_visible_after_stage,
                 &build_result_json,
-            );
+                &logs,
+            )
+            .await;
             return;
         }
     };
@@ -2777,7 +2880,9 @@ pub(crate) async fn run_switch_system_image_job(
             image_visible_before_stage,
             image_visible_after_stage,
             &build_result_json,
-        );
+            &logs,
+        )
+        .await;
         return;
     }
 
@@ -2810,12 +2915,10 @@ fn system_image_state_to_json(state: &SwitchSystemImageState) -> serde_json::Val
 mod tests {
     use super::*;
     use crate::api::grpc::server::SwitchTlsRoots;
-    use crate::config::{ExpectedInventoryCatalog, WorkflowTimings};
+    use crate::domain::log_collection::LogCollection;
     use crate::domain::node::NodeType;
     use crate::domain::rack::{Endpoint, EndpointConfig, EndpointCredentials};
     use crate::libnmxc::TlsMaterialStore;
-    use crate::orchestrator::rack_manager::RackManager;
-    use crate::persistence::Backends;
     use opentelemetry::trace::{Status, TracerProvider};
     use opentelemetry_sdk::trace::{InMemorySpanExporter, Sampler, SdkTracerProvider, SpanData};
     use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, KeyUsagePurpose};
@@ -2912,29 +3015,34 @@ mod tests {
 
     fn test_service(job_tracker: Arc<JobTracker>) -> RackManagerServiceImpl {
         RackManagerServiceImpl {
-            rack_manager: Arc::new(RackManager::new()),
             job_tracker,
-            firmware_download_cancellations: Arc::new(Mutex::new(Default::default())),
-            backends: Backends::memory(),
-            firmware_dir: "firmware".into(),
-            artifact_require_sha256: false,
-            insecure_bmc: true,
-            artifact_download_policy:
-                crate::api::grpc::artifact_download::ArtifactDownloadPolicy::default(),
-            switch_tls_roots: SwitchTlsRoots::default(),
-            sftp_upload_options: SshUploadOptions::default(),
-            nmx_gateway_id: crate::libnmxc::DEFAULT_NMX_C_GATEWAY_ID.to_owned(),
-            expected_inventory_catalog: ExpectedInventoryCatalog::default(),
-            workflow_timings: WorkflowTimings::default(),
-            recovery_profiles: crate::config::RecoveryProfiles::default(),
-            fabric_operations: std::sync::Arc::new(Default::default()),
-            fabric_layout_catalog: std::sync::Arc::new(
-                crate::config::fabric_layout::FabricLayoutCatalog::default(),
-            ),
-            hardware_profiles: Arc::new(
-                crate::config::hardware_profiles::HardwareProfileCatalog::built_in().unwrap(),
-            ),
+            ..RackManagerServiceImpl::new_for_test()
         }
+    }
+
+    #[tokio::test]
+    async fn switch_image_status_includes_terminal_log_collection() {
+        use crate::domain::log_collection::LogCollectionAttempt;
+
+        let tracker = Arc::new(JobTracker::new());
+        let job = tracker
+            .create_visible_workflow_job_if_node_idle("r1", "sw1", JobType::SwitchSystemImageUpdate)
+            .unwrap();
+        let job_id = job.id().to_string();
+        job.add_log_collection(LogCollectionAttempt::Disabled);
+        job.complete("Installed", r#"{"phase":"complete"}"#);
+
+        let response = test_service(tracker)
+            .handle_get_switch_system_image_job_status(tonic::Request::new(
+                rm::GetSwitchSystemImageJobStatusRequest { job_id },
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            serde_json::from_str::<Value>(&response.result_json).unwrap(),
+            serde_json::json!({"phase": "complete", "log_collection": {"enabled": false}})
+        );
     }
 
     struct SequentialResponder {
@@ -3486,6 +3594,84 @@ mod tests {
             .await
             .unwrap();
         assert!(poll_count.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[tokio::test]
+    async fn wait_for_uninstall_stops_on_first_failed_poll_with_nvue_reason() {
+        for (responses, reason) in [
+            (
+                vec![serde_json::json!({
+                    "state": "action_error", "issue": [{"message": "image is protected"}]
+                })],
+                "image is protected",
+            ),
+            (
+                vec![
+                    action_running_resp(),
+                    serde_json::json!({
+                        "state": "action_failed", "issue": [{"message": "partition is busy"}]
+                    }),
+                ],
+                "partition is busy",
+            ),
+            (
+                vec![serde_json::json!({"state": "action_error"})],
+                "action_error",
+            ),
+            (
+                vec![serde_json::json!({"state": "action_failed", "detail": ""})],
+                "action_failed",
+            ),
+        ] {
+            let server = MockServer::start().await;
+            let poll_count = Arc::new(AtomicUsize::new(0));
+            let expected_polls = responses.len();
+
+            Mock::given(method("GET"))
+                .and(path("/nvue_v1/action/15"))
+                .respond_with(SequentialResponder::json(poll_count.clone(), responses))
+                .mount(&server)
+                .await;
+
+            let sw = SwitchGb200Nvidia::for_test(&server.uri());
+            let cancel = CancellationToken::new();
+
+            let (result, span) =
+                capture_phase(wait_for_uninstall_completion(&sw, "15", &cancel, "job-id")).await;
+
+            let err = result.unwrap_err();
+
+            assert_eq!(err.code, ErrorCode::Internal);
+
+            assert_eq!(
+                err.message,
+                format!("switch system image uninstall failed: {reason}")
+            );
+
+            assert_eq!(poll_count.load(Ordering::SeqCst), expected_polls);
+            assert_phase_error(&span, ErrorCode::Internal);
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_for_uninstall_nothing_to_uninstall_succeeds() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/nvue_v1/action/15"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "state": "action_error", "issue": [{"message": "Nothing to uninstall"}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let sw = SwitchGb200Nvidia::for_test(&server.uri());
+        let cancel = CancellationToken::new();
+
+        wait_for_uninstall_completion(&sw, "15", &cancel, "job-id")
+            .await
+            .unwrap();
     }
 
     /// Tests wait_for_uninstall_completion when poll_firmware_task returns an HTTP error.
@@ -4259,6 +4445,7 @@ mod tests {
                 "password",
                 "rack-01",
                 "sw-01",
+                NodeType::SwitchGb200Nvidia,
                 recovery,
                 None,
                 SshUploadOptions::default(),
@@ -4784,6 +4971,106 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_stage_records_a_log_collection_on_the_job() {
+        let info = run_stage_two_push_job(PushFailureMode::GenuineFailure, false).await;
+
+        assert_eq!(info.state, JobState::Failed);
+        // Collection is switched off in the tests' service.
+        assert_eq!(info.log_collection, LogCollection::Disabled);
+    }
+
+    #[tokio::test]
+    async fn a_failed_setup_records_a_log_collection_on_the_job() {
+        // NVOS reads as not installed, and recovery is not allowed: the job
+        // fails in its setup, before the stages.
+        let info = run_stage_two_push_job_with_state(
+            PushFailureMode::GenuineFailure,
+            false,
+            SwitchSystemImageState::default(),
+            false,
+            Some(NvosInstallationState::NotInstalled),
+            TestSwitchTls::Default,
+            false,
+        )
+        .await;
+
+        assert_eq!(info.state, JobState::Failed);
+        // Collection is switched off in the tests' service.
+        assert_eq!(info.log_collection, LogCollection::Disabled);
+    }
+
+    #[tokio::test]
+    async fn switch_logs_collect_through_the_registered_switch_and_not_without_one() {
+        use crate::domain::log_collection::{
+            BundleId, LogCollectionNotRun, LogCollectionNotRunReason, LogCollectionRun,
+            LogCollectionStatus,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nvdebug");
+        std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let nvdebug = NvDebug::Enabled {
+            executable: nvdebug_cli::Executable::new(path).unwrap(),
+            output_root: dir.path().join("bundles"),
+            timeout: std::time::Duration::from_secs(30),
+        };
+        let switch = NodeInstance::from_config(
+            &NodeConfig {
+                id: "sw-01".to_owned(),
+                node_type: NodeType::SwitchGb200Nvidia,
+                bmc_endpoint: Some(EndpointConfig::with_credentials(
+                    Endpoint {
+                        ip_address: "192.0.2.20".to_owned(),
+                        mac_address: "00:11:22:33:44:55".to_owned(),
+                        port: 443,
+                        host_name: None,
+                    },
+                    Some(EndpointCredentials::new("admin", "password")),
+                    false,
+                )),
+                host_endpoint: None,
+                expected_inventory: None,
+                recovery: None,
+                runtime_config: None,
+            },
+            "rack-01",
+        )
+        .unwrap();
+        let tracker = JobTracker::new();
+        let job = tracker
+            .create_job("rack-01", "sw-01", JobType::SwitchSystemImageUpdate)
+            .unwrap();
+
+        let registered = SwitchLogs {
+            nvdebug: &nvdebug,
+            registered: Some(Arc::new(switch)),
+            node_type: NodeType::SwitchGb200Nvidia,
+        };
+        let unregistered = SwitchLogs {
+            registered: None,
+            ..registered
+        };
+
+        assert_eq!(
+            registered.collect(&job).await,
+            LogCollectionAttempt::Ran(LogCollectionRun::new(
+                LogCollectionTrigger::StepFailed,
+                LogCollectionStatus::Complete(BundleId::new(job.id().to_string()).unwrap()),
+            ))
+        );
+        // The request names the NVOS host only: no BMC login to run with.
+        assert_eq!(
+            unregistered.collect(&job).await,
+            LogCollectionAttempt::NotRun(LogCollectionNotRun::new(
+                LogCollectionTrigger::StepFailed,
+                LogCollectionNotRunReason::Unavailable,
+            ))
+        );
+    }
+
+    #[tokio::test]
     async fn nvos_setup_cancellation_records_other_job_error() {
         let info = run_stage_two_push_job_with_state(
             PushFailureMode::GenuineFailure,
@@ -4910,6 +5197,7 @@ mod tests {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum ImageJobFailure {
         None,
+        Uninstall,
         Install,
         BootNextRead,
         BootNextMismatch,
@@ -4985,7 +5273,12 @@ mod tests {
                 next_build_id: "nvos-old".to_owned(),
                 ..Default::default()
             };
+
             if read == 0 {
+                if self.failure == ImageJobFailure::Uninstall {
+                    state.partition2_build_id = "nvos-unused".to_owned();
+                }
+
                 return Ok(state);
             }
             if self.bmc_activation && read == 1 {
@@ -5015,8 +5308,11 @@ mod tests {
             _staged_install: bool,
         ) -> Result<crate::domain::node::FirmwareTaskStatus> {
             self.record("poll");
+
             Ok(crate::domain::node::FirmwareTaskStatus {
-                state: if self.failure == ImageJobFailure::Install {
+                state: if self.failure == ImageJobFailure::Install
+                    || self.failure == ImageJobFailure::Uninstall
+                {
                     "action_error"
                 } else {
                     "action_success"
@@ -5024,11 +5320,20 @@ mod tests {
                 .to_owned(),
                 completed: true,
                 percent: 100,
+                message: if self.failure == ImageJobFailure::Uninstall {
+                    "image is protected".to_owned()
+                } else {
+                    String::new()
+                },
                 ..Default::default()
             })
         }
+
         async fn uninstall_system_image(&self) -> Result<String> {
-            unreachable!("empty unused partition")
+            assert!(self.failure == ImageJobFailure::Uninstall);
+            self.record("uninstall");
+
+            Ok("15".to_owned())
         }
         async fn list_system_images(&self) -> Result<serde_json::Value> {
             self.record("list");
@@ -5101,6 +5406,7 @@ mod tests {
                     "password",
                     "rack-01",
                     "sw-01",
+                    NodeType::SwitchGb200Nvidia,
                     SwitchImageRecoveryOptions {
                         allow_onie_recovery: false,
                         onie_endpoint: None,
@@ -5116,6 +5422,42 @@ mod tests {
             .unwrap();
         let recorded = events.lock().unwrap().clone();
         (tracker.get_job(&job_id).unwrap(), recorded)
+    }
+
+    #[tokio::test]
+    async fn image_job_preserves_uninstall_failure_and_skips_upload_and_install() {
+        let (job, events) = run_image_job(false, ImageJobFailure::Uninstall).await;
+
+        assert_eq!(job.state, JobState::Failed);
+        assert!(job.error_message.contains("image is protected"));
+
+        assert_eq!(
+            events,
+            [
+                "verify_nvos",
+                "state",
+                "asic_preflight",
+                "uninstall",
+                "poll"
+            ]
+        );
+
+        let result: serde_json::Value = serde_json::from_str(&job.result_json).unwrap();
+        let stages = result["timing_summary"]["stages"].as_array().unwrap();
+
+        let cleanup_index = stages
+            .iter()
+            .position(|stage| stage["name"] == "cleanup_old_partition")
+            .unwrap();
+
+        assert_eq!(stages[cleanup_index]["status"], "failed");
+
+        assert!(
+            stages
+                .iter()
+                .skip(cleanup_index + 1)
+                .all(|stage| stage["status"] == "skipped")
+        );
     }
 
     #[tokio::test]

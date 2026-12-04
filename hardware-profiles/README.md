@@ -26,9 +26,9 @@ node-type match prevents startup. Disabled profiles are still validated.
 
 Empty and partial catalogs are valid. A node type without an enabled profile
 uses RMS's default behavior. Vendor upload/OEM defaults in that fallback can
-still come from the YAML embedded in the binary. Dell GB200 was introduced with
-profile-based planning and uses its complete embedded profile whenever its
-external override is missing or disabled.
+still come from the YAML embedded in the binary. Dell GB200 and NVIDIA LP30 use
+their complete embedded profiles whenever an external override is missing or
+disabled. Disabling an override does not disable firmware updates.
 
 Profiles are loaded once at startup. File edits, additions, and deletions do not
 affect either running jobs or subsequent requests until RMS restarts. Deploy
@@ -48,31 +48,46 @@ cargo run -p rackmanagementservice --example compile_hardware_profiles -- \
 
 RMS selects the enabled profile whose `matches.node_type` matches the node.
 There can be only one profile per node type in a catalog. API requests continue
-to identify nodes through their registered identity or supplied node descriptor;
-they do not accept a `profile_id` override.
+to identify nodes through the supplied node type or descriptor; they do not
+accept a `profile_id` override.
 
 | API | How the profile is used |
 | --- | --- |
-| `UpdateFirmware` | Uses the registered node's type. Each `firmware_targets[].target` selects a profile `component_key`; `filename` identifies the firmware file. |
-| `BatchUpdateFirmwareByNodeType` / `BatchUpdateFirmware` | Selects the profile for each node's type and applies the same component-selection rules as a direct update. |
+| `BatchUpdateFirmware` | Selects the profile for each supplied node's type. Each target selects a profile `component_key`; `filename` identifies the firmware file. |
 | `ApplyFirmwareObject` / `ApplyStoredFirmwareObject` | Uses the profile to map manifest artifacts to targets. Component filters select `component_key` values; without a filter, targets with `default_apply: true` are selected. |
 | Compute power and reboot APIs | Use the matching profile's configured Redfish resource IDs, power paths, and applicable timeouts. |
 
-For a registered node whose profile contains `component_key: BMC`, an
-`UpdateFirmware` request can use:
+For a compute node whose profile contains `component_key: BMC`, a
+`BatchUpdateFirmware` request can use:
 
 ```json
 {
-  "rack_id": "rack-01",
-  "node_id": "compute-1",
-  "firmware_targets": [
-    {"target": "BMC", "filename": "bmc.fwpkg"}
-  ],
+  "nodes": {
+    "nodes": [{
+      "rack_id": "rack-01",
+      "node_id": "compute-1",
+      "type": "COMPUTE_GB200_NVIDIA",
+      "bmc_endpoint": {
+        "interface": {"ip_address": "192.0.2.10"},
+        "port": 443,
+        "credentials": {
+          "user_pass": {
+            "username": "admin",
+            "password": "REPLACE_WITH_BMC_PASSWORD"
+          }
+        }
+      }
+    }]
+  },
+  "firmware_targets": {
+    "1": {"targets": [{"target": "BMC", "filename": "bmc.fwpkg"}]}
+  },
   "activate": true,
   "force_update": false
 }
 ```
 
+The target-map key `1` is the numeric value of `COMPUTE_GB200_NVIDIA`.
 The file must already be available in RMS's configured firmware directory.
 Component matching ignores ASCII case and surrounding whitespace. Target IDs,
 manifest source names, Redfish paths, and empty strings are not alternative
@@ -84,7 +99,7 @@ and the stage sets `activate_after_stage: true`, after at least one update in
 that stage was applied. Setting `activate: false` on a direct out-of-band update
 suppresses those boundaries.
 
-Poll the returned job IDs with `GetFirmwareJobStatus`. For complete request
+Poll the returned job IDs with `GetJobStatus`. For complete request
 formats, component filters, and the separate in-band NIC activation/verification
 rules, see [firmware operations](../docs/operations/firmware.md).
 
@@ -101,10 +116,10 @@ RMS reports an error when that is necessary.
 | `matches.node_type` | Existing canonical RMS node type to configure; selects the concrete node implementation. A profile does not define a new node type. |
 | `matches.enabled` | Defaults to `true`. Set `false` to leave the profile unselected and use RMS's default behavior for that node type. |
 | `driver` | Runtime settings for the implementation selected by `matches.node_type`. |
-| `driver.nvfwupd_server_profile` | Selects `compute_gb200`, `compute_gb300`, or `compute_vrnvl72` update/activation behavior. |
+| `driver.nvfwupd_server_profile` | Selects `compute_gb200`, `compute_gb300`, `compute_vrnvl72`, or `compute_lp30` update/activation behavior. |
 | `driver.redfish` | System and manager IDs, device-info timeout, HTTP timeouts, and optional power paths. |
 | `driver.timing` | Optional transport, readiness, activation, and recovery timing overrides. |
-| `firmware.activation.strategy` | `full_compute_power_cycle`; required when a stage enables activation. |
+| `firmware.activation.strategy` | `full_compute_power_cycle`; required at activation boundaries unless every target declares `activation_requirements`. |
 
 The `driver` block does not select a separate implementation. Its
 `nvfwupd_server_profile` selects NVFWUPD update/activation behavior and can differ
@@ -122,6 +137,8 @@ Each entry in `firmware.targets` defines a selectable update target:
 | `source_components` | Manifest components that supply firmware for this target. |
 | `filename` | Optional `suffix` and `contains` filters. Both must match when supplied. Omitted or `{}` accepts any otherwise eligible filename; `case_insensitive` defaults to `false`. |
 | `default_apply` | Defaults to `true`. Set `false` to require explicit component selection. A full package can still update that component. |
+| `require_host_power_on` | Defaults to `false`. When selected, require a readable host power state of `On` before recovery or firmware writes, and recheck before this target's stage. Applies independently of `activate` and `force_update`. |
+| `activation_requirements` | Optional nonempty, duplicate-free list of [activation requirements](#target-activation-requirements). Declare it on every target when using target-level policy. |
 | `stage` | Positive update-group number for each node. Lower numbers run first (for example, 10 before 20); targets within a group run sequentially in YAML order. |
 | `activate_after_stage` | Whether to activate after the selected targets in this group finish, when activation is enabled. All targets in a stage must agree. |
 
@@ -131,6 +148,13 @@ activation and verification for stage 10 before starting C. Stage numbers need n
 consecutive. Only selected targets run; stages with no selected targets are
 omitted. In-band NIC updates run in a separate phase before these configured
 out-of-band stages.
+
+When any selected target requires host power `On`, RMS checks it before recovery
+or any stage can write firmware, including earlier stages without that requirement.
+It checks again before each affected stage. An `Off`, `Unknown`, or unreadable
+state fails the job in phase `preflight`; RMS does not power on the host automatically.
+Unselected targets do not impose this prerequisite. Profiles that omit the field
+retain their existing behavior.
 
 One manifest component can list several firmware payloads in `Locations`.
 RMS applies every eligible package in manifest order within each target.
@@ -154,6 +178,49 @@ same package to the same destination within a configured target are rejected.
 Redfish destinations and power paths must be plain absolute paths within
 `/redfish/v1` on the configured BMC. URLs, traversal, escapes, backslashes,
 query strings, fragments, and whitespace are rejected.
+
+## Target activation requirements
+
+Targets can declare `activation_requirements`. RMS runs the automatic requirements and
+reports external AC as operator work:
+
+| Requirement | Meaning |
+| --- | --- |
+| `bmc_reset` | BMC Manager reset (`ForceRestart`). |
+| `full_compute_power_cycle` | Complete compute-tray power-cycle workflow. |
+| `system_power_cycle` | Host power cycle through the ComputerSystem reset (`PowerCycle`). |
+| `external_ac_cycle` | Operator-performed external AC cycle; RMS reports it and never runs it. Not equivalent to an auxiliary cycle. |
+
+For example, `activation_requirements: [bmc_reset, system_power_cycle]` declares both
+requirements for one target. When used, every target in the profile must declare its
+requirements, and `firmware.activation.strategy` remains limited to
+`full_compute_power_cycle`. A profile that declares no target requirements keeps its
+stage-level strategy.
+
+At an enabled stage boundary, RMS combines the requirements of only the targets it
+confirmed written in that stage; version-match skips and unselected targets add none, and
+a selected target does not imply another. RMS removes duplicates and runs BMC reset, full
+compute cycle, then host cycle. `activate: false` suppresses these
+automatic resets. Each reset is submitted once and must report completion and recovery
+before the next operation starts.
+
+A confirmed write whose target requires `external_ac_cycle` is listed in the job result's
+`pending_activation`, with `activated: false`, `activation_status:
+pending_external_ac_cycle`, and `operator_instructions`, even when `activate: false` or a
+later step fails. An otherwise successful job completes its automatic work with result
+status `pending_activation`; a failed job keeps status `failed`. Pending targets are excluded
+from this job's post-activation running-version checks. RMS does not track the later AC
+cycle or block subsequent updates; see [external AC handoff](../docs/operations/firmware.md#external-ac-handoff).
+
+A host reset requires power `On` when it is submitted. Set `require_host_power_on` on
+targets that require `system_power_cycle` to check this before any firmware write.
+
+A raw Flint or LINKX request that matches a target declaring `activation_requirements`
+fails during planning, because mandatory NIC activation and LINKX module activation cannot
+honor them. Request the resolved Redfish target instead. No bundled profile declares target requirements, and
+these declarations do not qualify a platform's power behavior. When rolling back to a
+binary that predates `activation_requirements`, also restore a compatible profile; older
+binaries reject the field.
 
 ## Multipart parameters
 
@@ -221,10 +288,10 @@ Disabling profile verification does not disable mandatory in-band NIC checks.
 | --- | --- |
 | `system_state_path` | Host power-state GET; also the resource used to discover the host reset action. |
 | `system_reset_path` | Host on/off/restart POST for direct power requests and firmware activation. |
-| `bmc_reset_path` | Host-BMC reset POST for direct power requests. |
+| `bmc_reset_path` | Host-BMC reset POST for direct power requests and the `bmc_reset` activation requirement. |
 | `hmc_reset_path` | HMC reset POST for direct power requests. |
 | `aux_power_cycle_path` | Auxiliary power-cycle POST during firmware activation. |
-| `bmc_ready_path` | Readiness GET after auxiliary power cycling. |
+| `bmc_ready_path` | Readiness GET after auxiliary power cycling or a `bmc_reset` activation. |
 
 Omitted or `null` fields retain resource/action discovery and driver defaults.
 Use an override when a system requires a resource or action path that RMS's
@@ -295,12 +362,12 @@ settings outside hardware profiles.
 
 ## Configuration traceability
 
-Use `GetFirmwareJobStatus` to inspect a completed per-node job's `result_json`.
+Use `GetJobStatus` to inspect a completed per-node job's `result_json`.
 The configuration identity is retained on successful, failed, and cancelled jobs:
 
 | Field | Meaning |
 | --- | --- |
-| `hardware_config_source` | `profile` when an enabled profile matched (for Dell GB200, also its embedded fallback); `code_defaults` otherwise; `unresolved` when the node type could not be resolved. |
+| `hardware_config_source` | `profile` when an enabled profile matched or RMS selected an embedded fallback (Dell GB200 or NVIDIA LP30); `code_defaults` otherwise; `unresolved` when the node type could not be resolved. |
 | `node_type` | Canonical node type, or `null` when unresolved. |
 | `hardware_profile` | Selected profile ID; omitted without a profile. |
 | `hardware_profile_sha256` | SHA-256 of the exact YAML bytes loaded at startup; omitted without a profile. |
@@ -318,7 +385,7 @@ configuration metadata to direct power/reboot job results.
 
 ## Built-in profiles
 
-All seven supported compute-tray types have enabled built-in profiles:
+All eight supported compute-tray types have enabled built-in profiles:
 
 | Node type | Profile |
 | --- | --- |
@@ -329,6 +396,7 @@ All seven supported compute-tray types have enabled built-in profiles:
 | `compute_gb300_lenovo` | [Lenovo GB300](v1/compute_gb300_lenovo.yaml) |
 | `compute_gb300_supermicro` | [Supermicro GB300](v1/compute_gb300_supermicro.yaml) |
 | `compute_vrnvl72_nvidia` | [NVIDIA VR NVL72](v1/compute_vrnvl72_nvidia.yaml) |
+| `compute_lp30_nvidia` | [NVIDIA LP30](v1/compute_lp30_nvidia.yaml) |
 
 Switches and power shelves have no profiles in this catalog. Only NVIDIA GB200
 has been exercised on physical hardware with this profile model; the other

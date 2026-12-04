@@ -31,7 +31,7 @@ use tokio::process::{Child, Command};
 use tokio_util::sync::CancellationToken;
 
 use crate::dut_dir::DutDir;
-use crate::{CollectRequest, Collection, Error, Executable, collect_args, render_dut_config};
+use crate::{CollectRequest, Collection, Error, Executable, Exit, collect_args, render_dut_config};
 
 /// How long nvdebug's process group gets after SIGTERM before SIGKILL.
 /// nvdebug traps SIGTERM: it cancels its collectors and kills its helpers,
@@ -40,10 +40,6 @@ const GRACE_AFTER_TERM: Duration = Duration::from_secs(10);
 
 /// How often a stopping run asks whether its process group is empty.
 const GROUP_POLL: Duration = Duration::from_millis(50);
-
-/// The start of the name nvdebug gives a run's directory under the output
-/// directory: `nvdebug_logs_<local time>`, to the second.
-const RUN_DIR_PREFIX: &str = "nvdebug_logs_";
 
 /// The caller's environment variables nvdebug and its helpers get, besides
 /// every `LC_*`: where to find ipmitool and ssh, ssh's home, where the
@@ -66,8 +62,7 @@ const KEPT_ENV: [&str; 8] = [
 const DUT_CONFIG_FILE: &str = "dut_config.json";
 
 // Error helpers for the failures only this module finds: the executable
-// unusable, the output directory refused. They live next to their call
-// sites.
+// unusable. They live next to their call sites.
 
 /// For map_err() calls on the executable: `what` failed on `path`, and the
 /// error is kept as the cause.
@@ -90,11 +85,6 @@ fn not_a_file(path: &Path) -> Error {
         "lookup failed {}: not a regular file",
         path.display()
     ))
-}
-
-/// The output directory is refused, for the reason `why` gives.
-fn invalid_output_dir(why: &str) -> Error {
-    Error::new_invalid("output directory", why)
 }
 
 impl Executable {
@@ -122,6 +112,13 @@ impl Executable {
             () = cancel.cancelled() => return Err(Error::Cancelled),
         };
 
+        // TODO: check the version this returns against the supported ones
+        // (crate doc) and return an error for any other, before RMS runs a
+        // collection. The contract with nvdebug is its command line, its DUT
+        // keys and its exit codes, and a version outside the supported ones
+        // may break any of them without a word. A hash of the executable
+        // does not cover this: it pins the bytes, and a matching hash of a
+        // wrapper script says nothing of the nvdebug behind it.
         if !output.status.success() {
             tracing::warn!(
                 status = %output.status,
@@ -177,10 +174,6 @@ impl Executable {
             "collecting with nvdebug"
         );
 
-        // Held until the run returns. A second run on the directory is
-        // refused meanwhile, whatever process makes it.
-        let _claim = claim_output_dir(&request.output_dir).await?;
-
         // Every return below removes the directory first, so the password
         // does not outlive the run. A future dropped outright leaves it to
         // `DutDir`'s drop, a best effort.
@@ -203,8 +196,10 @@ impl Executable {
         let status = status?;
 
         tracing::info!(%status, "nvdebug finished");
+        if !status.success() {
+            return Err(Error::Exited(Exit::of(status)));
+        }
         Ok(Collection {
-            status,
             output_dir: request.output_dir.clone(),
             started,
         })
@@ -275,7 +270,7 @@ impl Executable {
         self.check_file().await?;
 
         // TODO: nothing checks that this is the executable RMS was configured
-        // with, which RFD 0001 asks for: hash-verified or marked unavailable.
+        // with. It should be hash-verified, or marked unavailable.
         // A digest of a file's content belongs in a utility crate, not here.
         // The options:
         // - hash once, where the configuration is parsed. A swap after start
@@ -378,47 +373,6 @@ fn kept_env() -> impl Iterator<Item = (OsString, OsString)> {
         name.to_str()
             .is_some_and(|name| KEPT_ENV.contains(&name) || name.starts_with("LC_"))
     })
-}
-
-/// Claims the output directory for one run: creates it if missing, takes
-/// an exclusive lock on it, and refuses it if it already holds an nvdebug
-/// run. Two runs in one directory could share a name to the second, and a
-/// caller could not tell which is its own.
-///
-/// The lock is a `flock` on the directory itself, so nothing is left in
-/// the output, and the kernel releases it when the returned file closes or
-/// the process dies. It binds only callers that take it: nvdebug does not.
-/// The check runs under the lock, so two concurrent runs cannot both pass it.
-/// A caller killed outright drops the lock while its nvdebug may still run,
-/// and a later run can then share the directory with that nvdebug.
-async fn claim_output_dir(output_dir: &Path) -> Result<std::fs::File, Error> {
-    let output_dir = output_dir.to_owned();
-    let claim = tokio::task::spawn_blocking(move || {
-        std::fs::create_dir_all(&output_dir)?;
-        let dir = std::fs::File::open(&output_dir)?;
-        match dir.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => return Ok(Err("another run holds it")),
-            Err(std::fs::TryLockError::Error(error)) => return Err(error),
-        }
-
-        for entry in std::fs::read_dir(&output_dir)? {
-            let is_run = entry?
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.starts_with(RUN_DIR_PREFIX));
-            if is_run {
-                return Ok(Err("already holds an nvdebug run"));
-            }
-        }
-        std::io::Result::Ok(Ok(dir))
-    });
-
-    claim
-        .await
-        .map_err(Error::failed("could not claim output directory"))?
-        .map_err(Error::failed("could not claim output directory"))?
-        .map_err(invalid_output_dir)
 }
 
 /// nvdebug's process group: nvdebug leads it, and its helpers join it,

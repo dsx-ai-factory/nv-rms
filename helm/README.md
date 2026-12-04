@@ -6,68 +6,18 @@ applies embedded sqlx database migrations automatically on startup.
 
 ## Versioning
 
-The chart version is a plain **`MAJOR.MINOR.PATCH`** semver that is **versioned
-independently of the RMS application**. It carries **no `-rc` or `-dev` suffix**:
-every chart change ships under a single, monotonically increasing semver, and the
-developer chooses the bump for each change.
+RMS ships as this chart, so the chart version is the RMS release version
+without the `v`, as a plain `MAJOR.MINOR.PATCH` in `Chart.yaml`. Published
+chart versions never change.
 
-Two version axes stay independent:
-
-| Axis              | Source                        | Example  | Meaning                                   |
-| ----------------- | ----------------------------- | -------- | ----------------------------------------- |
-| **Chart version** | `Chart.yaml` `version`        | `1.0.0`  | Semver for template/values/schema changes |
-| **App image tag** | `global.image.tag` at install | `v1.2.3` | RMS container images to run               |
-
-- The chart version describes the **chart** only, not the RMS release. Pick the
-  RMS build to run with `global.image.tag` (or per-component
-  `apiServer.image.tag`) at install/upgrade; it is unrelated to the chart version.
-- CI packages with `helm package --version <chart-version> --app-version <git-describe>`.
-  The artifact is named `rack-manager-<chart-version>.tgz`.
-
-### When to bump
-
-Bump `Chart.yaml` `version` on **any** change to chart package inputs:
-`helm/Chart.yaml`, `helm/values.yaml`, `helm/values.schema.json`,
-`helm/.helmignore`, `helm/templates/**`, `helm/crds/**`, or `helm/charts/**`.
-Documentation, examples, tests, and helper scripts under `helm/` do **not**
-require a bump by themselves.
-
-| Change                                           | Bump  |
-| ------------------------------------------------ | ----- |
-| Breaking values rename/removal, removed template | major |
-| New values, optional resources, new template     | minor |
-| Template bugfix, default tweak, non-breaking     | patch |
-
-Set the version by hand, or use the helper:
-
-```bash
-./helm/scripts/bump-chart-version.sh patch   # or minor / major
-./helm/scripts/bump-chart-version.sh set 2.0.0
-./helm/scripts/bump-chart-version.sh show
-git add helm/Chart.yaml
-```
-
-### Enforcement
-
-CI (`build-helm-chart-to-ngc`) fails a pipeline when chart package inputs change
-but `Chart.yaml` `version` is unchanged, and also rejects any version that is not
-a plain `MAJOR.MINOR.PATCH` (no `-rc`/`-dev`). The same check runs locally as a
-pre-commit guard once you install the hooks:
-
-```bash
-./scripts/install-githooks.sh
-```
-
-The guard blocks a commit that stages chart package inputs without a version
-bump and suggests the bump kind from the staged diff. Skip it once with
-`SKIP_HELM_CHART_BUMP=1 git commit ...`.
-
-### Publishing (CI)
-
-The chart is versioned independently of RMS. Published versions are immutable:
-CI skips a version that is already published and never force-overwrites it. To
-ship a chart change, bump `version` in `Chart.yaml` (CI already fails a chart
-change that leaves it untouched).
+- The API server image defaults to the chart's `appVersion`, which is set when
+  the chart is published; `global.image.tag` (or per-component
+  `apiServer.image.tag`) overrides it.
+- Earlier charts used independent `2.x` versions. They sort above every `0.x`
+  version, so install an exact version.
+- Helm and Argo CD skip prereleases unless you ask for an exact version, pass
+  `--devel`, or use a range ending in `-0`.
+- The artifact is named `rack-manager-<version>.tgz`.
 
 ## Chart components
 
@@ -118,9 +68,9 @@ For the default **external database** mode:
 
 ## Install from NGC
 
-Replace `<NGC_TOKEN>` with your [NGC API key](https://ngc.nvidia.com/setup/api-key),
-`<CHART_VERSION>` with the chart semver (e.g. `1.0.0`), and `<APP_TAG>` with the RMS
-image tag (e.g. `v0.11.0-rc1-0-g9c01a464`):
+Replace `<NGC_TOKEN>` with your [NGC API key](https://ngc.nvidia.com/setup/api-key)
+and `<CHART_VERSION>` with the chart version (e.g. `X.Y.Z`). A chart from NGC
+deploys the RMS image it was published with, so it needs no image tag:
 
 ```bash
 helm pull https://helm.ngc.nvidia.com/0837451325059433/rms-dev/charts/rack-manager-<CHART_VERSION>.tgz \
@@ -136,7 +86,6 @@ Install with a dedicated namespace (recommended):
 
 ```bash
 helm install rack ./rack-manager-<CHART_VERSION>.tgz \
-  --set global.image.tag=<APP_TAG> \
   -n rack-manager --create-namespace
 ```
 
@@ -145,7 +94,6 @@ With a custom values file:
 ```bash
 helm install rack ./rack-manager-<CHART_VERSION>.tgz \
   -f my-values.yaml \
-  --set global.image.tag=<APP_TAG> \
   -n rack-manager --create-namespace
 ```
 
@@ -156,7 +104,8 @@ helm list -n rack-manager
 kubectl get pods -n rack-manager -l app.kubernetes.io/name=rack-manager
 ```
 
-To install from a local checkout of this chart instead:
+To install from a local checkout of this chart instead, set `<APP_TAG>` to an
+RMS image tag, because a local checkout has no `appVersion`:
 
 ```bash
 cd helm
@@ -218,8 +167,9 @@ helm upgrade --install rack ./helm \
   -n rack-manager --create-namespace
 ```
 
-Use a full git-describe NGC tag (e.g. `v0.8.0-rc4-0-g76cf66d`), not a short
-release name like `v0.8.0-rc4`. Confirm the secret exists:
+Use a tag that exists in NGC. Older releases have only full git-describe tags
+(e.g. `v0.8.0-rc4-0-g76cf66d`), while newer releases use the release name.
+Confirm the secret exists:
 `kubectl get secret -n rack-manager imagepullsecret`.
 
 Equivalent one-liner without a file:
@@ -234,9 +184,16 @@ helm upgrade --install rack ./helm \
 
 ## Upgrade
 
-### Application image only (same chart)
+### Different application image
 
-Set `NEW_TAG` to the desired RMS image tag (e.g. `export NEW_TAG=v0.1.0-32-g7d6a4ca`):
+Each chart deploys the RMS image it was published with, so upgrade to another
+build's chart to change the image. A release that sets `global.image.tag` or
+`apiServer.image.tag` keeps that image instead, because Helm reuses earlier
+values when you upgrade without values or with `--reuse-values`. To clear both,
+pass your install values again (for example `-f my-values.yaml`) together with
+`--set global.image.tag= --set apiServer.image.tag=`. An upgrade that passes any
+values uses only those, so leaving out your install values resets them. To run a
+different image with the same chart anyway, set `NEW_TAG` to that RMS image tag:
 
 ```bash
 helm upgrade rack ./rack-manager-<CHART_VERSION>.tgz -n rack-manager \
@@ -257,7 +214,7 @@ Use a file such as `upgrade-values.yaml`:
 ```yaml
 global:
   image:
-    tag: v0.11.0-rc1-0-g9c01a464
+    tag: <NEW_TAG>
 ```
 
 Or set the tag on the API server only:
@@ -265,7 +222,7 @@ Or set the tag on the API server only:
 ```yaml
 apiServer:
   image:
-    tag: v0.11.0-rc1-0-g9c01a464
+    tag: <NEW_TAG>
 ```
 
 Then run:
@@ -310,6 +267,48 @@ Key sections in `values.yaml`:
 | `rmsPostgres`               | ExternalSecret (ESO) and optional patch for external PostgreSQL.              |
 | `dropDatabaseOnUninstall`   | If `true`, a pre-delete hook drops the release DB on uninstall.               |
 
+### Standalone Postgres credentials
+
+`databaseMode: standalone` with `postgres.enabled: true` runs the chart's own
+Postgres StatefulSet. That database is published cluster-wide on a ClusterIP
+Service and the chart ships no NetworkPolicy, so it authenticates every
+connection with `scram-sha-256` — the password in the credentials Secret is what
+keeps other workloads out, not a network boundary.
+
+A credential is therefore required, and rendering fails without one. Supply it
+with `postgres.auth.existingSecret` (preferred — the password stays out of your
+values files) or `postgres.auth.password`:
+
+```yaml
+databaseMode: standalone
+postgres:
+  enabled: true
+  auth:
+    username: rms
+    existingSecret: site-postgres-credentials
+```
+
+The Secret must carry `username`, `password`, and `POSTGRES_PASSWORD` keys.
+
+> **Note — upgrading an existing standalone install**
+>
+> What matters is how the data directory was initialised, not which chart
+> version is installed now. The authentication method is baked into
+> `pg_hba.conf` when the data directory is first initialised, and the PVC
+> survives `helm uninstall`, so upgrading the chart does **not** change it for
+> an existing install; that file is the only reliable way to tell. If it still
+> uses `trust`, either reinitialise the volume or edit it in place:
+>
+> ```bash
+> kubectl exec -n <namespace> <postgres-pod> -- \
+>   sed -i 's/\btrust$/scram-sha-256/' /var/lib/postgresql/data/pg_hba.conf
+> kubectl exec -n <namespace> <postgres-pod> -- \
+>   psql -U <admin-user> -d postgres -c "SELECT pg_reload_conf();"
+> ```
+>
+> Set the role's password first (`ALTER USER <user> PASSWORD '<password>';`) to
+> match the credentials Secret, or the API server loses access on reload.
+
 All RMS runtime configuration is delivered through a TOML file. The chart renders
 it from `apiServer.*` values into a ConfigMap (`rms-api-config`) and mounts it
 read-only at `/etc/rms/config.toml`; the binary reads that path by default. The
@@ -341,6 +340,7 @@ your values or via `--set-file`; see the site and insecure-mode examples below.
 - `dbPoolMax` — maximum Postgres connection pool size (config.toml `[postgres] db_pool_max`). Must be greater than 0. Default: `20`.
 - `maxTrackedJobs` — maximum async job records retained (config.toml `[workflows] max_tracked_jobs`). Default: `10000`.
 - `terminalJobTtlSeconds` — retention period for completed and failed job records (config.toml `[workflows] terminal_job_ttl_seconds`). Default: `86400`.
+- `logCollection.*` — log collection with nvdebug when a firmware or switch image job fails (config.toml `[log_collection]`). Off by default. `enabled` needs `nvdebugPath`, the nvdebug executable's path inside the container, or the chart refuses to render. The RMS image does not ship nvdebug: bring it in an image of your own, or in a volume mounted at that path. `outputRoot` (default `/var/lib/rms/log-bundles`) holds one directory per bundle. `persistentVolumeClaim` mounts an existing claim there while `enabled` is true; without one, a restart loses the bundles. With `replicaCount` above 1, the claim must mount on every pod, as the firmware claim must (see Firmware PVC). `timeoutSeconds` (default `600`) bounds one nvdebug run. See `docs/configuration/configuring-rms.md`.
 - `expectedInventoryProfiles` — opaque profile identifiers mapped to NVFWUPD AP
   names and optional physical Flint device counts (config.toml
   `[workflows.expected_inventory_profiles]`). Legacy list values remain
@@ -371,6 +371,7 @@ your values or via `--set-file`; see the site and insecure-mode examples below.
 - `firmwareTaskTimeoutSeconds` — upper bound (seconds) on polling one firmware task for completion; config.toml `[workflows] firmware_task_timeout_seconds`. Default: `10800`.
 - `onieRecoveryTimeoutSeconds` — wait (seconds) after ONIE starts installing until NVOS SSH is ready; config.toml `[workflows] onie_recovery_timeout_seconds`. Default: `900`.
 - `recoveredCredentialSaveTimeoutSeconds` — wait (seconds) for NVUE to save recovered credentials; config.toml `[workflows] recovered_credential_save_timeout_seconds`. Default: `300`.
+- `passwordRecoveryTimeoutSeconds` — longest wait (seconds) for NVOS to confirm a replacement admin password during factory-default recovery over the mandatory SSH prompt; config.toml `[workflows] password_recovery_timeout_seconds`. Default: `600`.
 - `firmwareTaskPollIntervalSeconds` — delay (seconds) between polls of an in-flight firmware task; config.toml `[workflows] firmware_task_poll_interval_seconds`. Each poll emits one log line. Must be <= `firmwareTaskTimeoutSeconds`. Default: `30`.
 - `firmwareTaskTransientErrorTimeoutSeconds` — how long (seconds) to tolerate consecutive firmware task-status read failures before failing the update; config.toml `[workflows] firmware_task_transient_error_timeout_seconds`. Default: `900`.
 - `computePowerOnTimeoutSeconds` — how long (seconds) a compute firmware update waits for the tray to report power On after the power-on that opens the flow; config.toml `[workflows] compute_power_on_timeout_seconds`. Default: `60`.
@@ -760,7 +761,7 @@ Example overrides (shared tag):
 ```yaml
 global:
   image:
-    tag: v0.11.0-rc1-0-g9c01a464
+    tag: <APP_TAG>
 
 # Keep database on uninstall
 dropDatabaseOnUninstall: false
@@ -784,7 +785,7 @@ Per-component image tag (overrides `global.image.tag`):
 ```yaml
 apiServer:
   image:
-    tag: v0.11.0-rc1-0-g9c01a464
+    tag: <APP_TAG>
 ```
 
 ## Access the API in-cluster
@@ -821,8 +822,11 @@ If `dropDatabaseOnUninstall: true`, a pre-delete hook runs a job to drop the rel
 > the database manually:
 >
 > ```bash
-> kubectl exec -n <namespace> <postgres-pod> -- psql -U <admin-user> -c "CREATE DATABASE <db_name>;"
+> kubectl exec -n <namespace> <postgres-pod> -- \
+>   env PGPASSWORD=<password> psql -U <admin-user> -d postgres -c "CREATE DATABASE <db_name>;"
 > ```
+>
+> Local socket connections authenticate too, so `PGPASSWORD` is required.
 
 ## Configuration values reference
 
@@ -926,6 +930,8 @@ full value → `config.toml` key mapping.
   (`[workflows] onie_recovery_timeout_seconds`; default `900`).
 - `recoveredCredentialSaveTimeoutSeconds` — recovered credential save wait
   (`[workflows] recovered_credential_save_timeout_seconds`; default `300`).
+- `passwordRecoveryTimeoutSeconds` — admin password recovery apply wait
+  (`[workflows] password_recovery_timeout_seconds`; default `600`).
 - `firmwareTaskPollIntervalSeconds` — firmware task poll interval
   (`[workflows] firmware_task_poll_interval_seconds`; default `30`, must be ≤
   the firmware task timeout).

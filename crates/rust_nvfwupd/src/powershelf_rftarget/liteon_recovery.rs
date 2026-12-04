@@ -265,7 +265,7 @@ impl PowerShelfRFTarget {
         let started = Instant::now();
         let response = match self
             .bmc_access
-            .dispatch_get_response(uri, STEP_TIMEOUT)
+            .dispatch_response(reqwest::Method::GET, uri, None, STEP_TIMEOUT)
             .await
         {
             Ok(response) => response,

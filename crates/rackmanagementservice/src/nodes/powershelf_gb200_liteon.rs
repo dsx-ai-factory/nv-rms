@@ -22,6 +22,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use crate::domain::log_collection::LogCollectionAttempt;
 use crate::domain::node::*;
 use crate::domain::rack::{Endpoint, EndpointConfig, EndpointCredentials, NodeConfig};
 use crate::nodes::nvfwupd_adapter;
@@ -254,6 +255,12 @@ impl Node for PowershelfGb200Liteon {
         self.expected_inventory.as_ref()
     }
 
+    async fn collect_logs(&self, collector: &dyn LogCollector) -> LogCollectionAttempt {
+        collector
+            .collect(self.node_type(), Some(&self.bmc_endpoint))
+            .await
+    }
+
     /// Powershelf has no single chassis-wide PowerState we can trust. We model
     /// the shelf as `Off` as soon as any PSU reports `PowerState: "Off"` and
     /// `On` only when every PSU reports `On`. Any single failed PSU is treated
@@ -285,7 +292,7 @@ impl Node for PowershelfGb200Liteon {
     ///
     /// # Errors
     ///
-    /// Returns `InvalidArgument` for `PowerCycle`, `GracefulRestart`,
+    /// Returns `InvalidArgument` for `PowerCycle`, `AuxPowerCycle`, `GracefulRestart`,
     /// `ForceRestart`, and `Nmi`, and fails if the chassis advertises no usable
     /// action for the request.
     async fn set_power_state(&self, op: PowerOp, _target: PowerTargetType) -> Result<()> {
@@ -297,6 +304,7 @@ impl Node for PowershelfGb200Liteon {
             PowerOp::Off | PowerOp::GracefulShutdown => ChassisIntent::Off,
             PowerOp::ForceOff => ChassisIntent::ForceOff,
             PowerOp::PowerCycle
+            | PowerOp::AuxPowerCycle
             | PowerOp::GracefulRestart
             | PowerOp::ForceRestart
             | PowerOp::Nmi => {
@@ -338,6 +346,34 @@ impl Node for PowershelfGb200Liteon {
             .collect();
         tracing::info!(node = %self.id, count = inventory.len(), "get_firmware_inventory");
         Ok(inventory)
+    }
+
+    async fn compare_firmware_packages(
+        &self,
+        firmware_files: &[String],
+    ) -> Result<crate::domain::node::FirmwareVersionCheckSummary> {
+        let _op_guard = self.op_lock.lock().await;
+        let summary = nvfwupd::workflow_api::WorkflowContext::new()
+            .verify_firmware_versions(
+                self.nvfwupd_target_config(),
+                nvfwupd::workflow::FirmwareVersionCheckRequest {
+                    firmware_files: firmware_files.to_vec(),
+                },
+            )
+            .await
+            .map_err(nvfwupd_adapter::map_error)?;
+        Ok(nvfwupd_adapter::map_version_check_summary(summary))
+    }
+
+    async fn compare_firmware_metadata(
+        &self,
+        metadata: &[crate::domain::node::FirmwareVersionMetadata],
+    ) -> Result<Vec<crate::domain::node::FirmwareMetadataComparison>> {
+        let _op_guard = self.op_lock.lock().await;
+        nvfwupd::workflow_api::WorkflowContext::new()
+            .compare_firmware_metadata(self.nvfwupd_target_config(), metadata)
+            .await
+            .map_err(nvfwupd_adapter::map_error)
     }
 
     /// Updates shelf firmware through NVFWUPD.
@@ -1203,6 +1239,7 @@ mod tests {
         );
     }
 
+    /// Restart and auxiliary-cycle operations remain unsupported even though shutdown has a fallback.
     #[tokio::test]
     async fn set_power_state_rejects_unsupported_ops() {
         let ps = PowershelfGb200Liteon::new(
@@ -1222,6 +1259,7 @@ mod tests {
         // ForceOff when the shelf advertises no graceful path.
         for op in [
             PowerOp::PowerCycle,
+            PowerOp::AuxPowerCycle,
             PowerOp::GracefulRestart,
             PowerOp::ForceRestart,
             PowerOp::Nmi,

@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
 use secrecy::{ExposeSecret, SecretString};
@@ -309,6 +310,11 @@ pub(super) fn default_update_target(
     Ok(target)
 }
 
+/// Convert the activation command payload.
+///
+/// Compute resource resets also require a workflow context that selects their
+/// resource and recovery checks; compute nodes bind it before converting. Without
+/// that context, switches and PowerShelves reject the power-cycle command.
 pub fn to_activation_request(request: FirmwareActivationRequest) -> nv::ActivationRequest {
     nv::ActivationRequest {
         mode: to_activation_mode(request.mode),
@@ -538,6 +544,7 @@ pub fn to_firmware_info(component: nv::FirmwareComponent) -> FirmwareInfo {
     }
 }
 
+/// Preserve native task fields with separate rejection and no-write classifications.
 pub fn to_task_status(status: nv::TaskStatus) -> FirmwareTaskStatus {
     let state = task_state_str(status.state).to_owned();
     let task_status = status
@@ -553,6 +560,10 @@ pub fn to_task_status(status: nv::TaskStatus) -> FirmwareTaskStatus {
         && identical_image_rejection_from_details(&status.details))
     .then_some(FirmwareTaskRejection::IdenticalImage);
 
+    let version_match_skipped = status.state == nv::TaskState::Completed
+        && task_status.eq_ignore_ascii_case("OK")
+        && native_version_match_skipped(&status.details);
+
     FirmwareTaskStatus {
         completed: is_terminal_task_state(status.state),
         percent: i32::from(status.progress_percent.unwrap_or(0)),
@@ -560,7 +571,74 @@ pub fn to_task_status(status: nv::TaskStatus) -> FirmwareTaskStatus {
         status: task_status,
         message: status.message.unwrap_or_default(),
         rejection,
+        version_match_skipped,
     }
+}
+
+/// Transfers do not establish installation. Component target and success messages
+/// must be covered by explicit version-match skips; installation, activation, or
+/// unknown registry/message pairs prevent a skip.
+fn native_version_match_skipped(details: &Value) -> bool {
+    let Some(messages) = details.get("Messages").and_then(Value::as_array) else {
+        return false;
+    };
+
+    let skipped: BTreeSet<_> = messages
+        .iter()
+        .filter(|message| {
+            message
+                .get("MessageId")
+                .and_then(Value::as_str)
+                .is_some_and(|id| {
+                    id.starts_with("UpdateManager.")
+                        && id.ends_with(".FirmwareUpdateSkippedVersionMatch")
+                })
+        })
+        .filter_map(|message| message.get("MessageArgs")?.as_array()?.first()?.as_str())
+        .filter(|component| !component.trim().is_empty())
+        .collect();
+
+    if skipped.is_empty() {
+        return false;
+    }
+
+    messages.iter().all(|message| {
+        if message
+            .get("Severity")
+            .or_else(|| message.get("MessageSeverity"))
+            .is_some_and(|severity| severity.as_str() != Some("OK"))
+        {
+            return false;
+        }
+
+        let event = message
+            .get("MessageId")
+            .and_then(Value::as_str)
+            .and_then(|id| {
+                let (registry, qualified_event) = id.split_once('.')?;
+                let (_, event) = qualified_event.rsplit_once('.')?;
+
+                Some((registry, event))
+            });
+
+        match event {
+            Some(
+                ("UpdateManager", "FirmwareUpdateSkippedVersionMatch")
+                | ("Update", "TargetDetermined" | "UpdateSuccessful"),
+            ) => message
+                .get("MessageArgs")
+                .and_then(Value::as_array)
+                .and_then(|args| args.first())
+                .and_then(Value::as_str)
+                .is_some_and(|component| skipped.contains(component)),
+            Some(
+                ("Update", "TransferringToComponent")
+                | ("TaskEvent", "TaskStarted" | "TaskProgressChanged")
+                | ("Task", "Completed"),
+            ) => true,
+            _ => false,
+        }
+    })
 }
 
 fn identical_image_rejection_from_details(details: &Value) -> bool {
@@ -634,6 +712,7 @@ pub(crate) fn to_server_type(server_profile: NvfwupdServerProfile) -> nv::Server
         NvfwupdServerProfile::ComputeGb200 => nv::ServerType::GB200,
         NvfwupdServerProfile::ComputeGb300 => nv::ServerType::GB300,
         NvfwupdServerProfile::ComputeVrnvl72 => nv::ServerType::VRNVL72,
+        NvfwupdServerProfile::ComputeLp30 => nv::ServerType::LP30,
         NvfwupdServerProfile::Powershelf => nv::ServerType::PowerShelf,
         NvfwupdServerProfile::SwitchGb200 => nv::ServerType::GB200Switch,
         NvfwupdServerProfile::SwitchGb300 => nv::ServerType::GB300Switch,
@@ -650,6 +729,9 @@ fn to_activation_mode(mode: FirmwareActivationMode) -> nv::ActivationMode {
         FirmwareActivationMode::SwitchPowerCycle => nv::ActivationMode::SwitchPowerCycle,
         FirmwareActivationMode::PowerShelfReset { force } => {
             nv::ActivationMode::PowerShelfReset { force }
+        }
+        FirmwareActivationMode::ResourceReset(_) => {
+            nv::ActivationMode::SingleCommand(nv::ActivationCommand::PowerCycle)
         }
     }
 }
@@ -699,7 +781,7 @@ fn classify_firmware_type(value: &str) -> FirmwareType {
         FirmwareType::CPLD
     } else if lower.contains("fpga") || lower.contains("smr") {
         FirmwareType::FPGA
-    } else if lower.contains("nic") {
+    } else if lower.contains("nic") || is_connectx_firmware(&lower) {
         FirmwareType::NIC
     } else if lower.contains("hba") {
         FirmwareType::HBA
@@ -708,6 +790,26 @@ fn classify_firmware_type(value: &str) -> FirmwareType {
     } else {
         FirmwareType::Unknown
     }
+}
+
+fn is_connectx_firmware(value: &str) -> bool {
+    if ["erot", "sma", "nvconfig"]
+        .iter()
+        .any(|marker| value.contains(marker))
+    {
+        return false;
+    }
+    value
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|token| {
+            matches!(
+                token,
+                "cx" | "cx7" | "cx8" | "cx9" | "connectx7" | "connectx8" | "connectx9"
+            )
+        })
+        || value.contains("connectx-7")
+        || value.contains("connectx-8")
+        || value.contains("connectx-9")
 }
 
 fn task_state_str(state: nv::TaskState) -> &'static str {
@@ -748,9 +850,20 @@ fn sanitize(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::node::FirmwareResetResource;
     use crate::utilities::error::ErrorCode;
     use serde_json::json;
     use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn connectx_inventory_is_typed_as_nic_without_matching_auxiliary_firmware() {
+        for name in ["FW_CX_0", "FW_CX8_3", "FW_CX9_7", "ConnectX-7", "ConnectX8"] {
+            assert_eq!(classify_firmware_type(name), FirmwareType::NIC, "{name}");
+        }
+        for name in ["FW_CX9_SMA_0", "FW_CX_ERoT_0", "FW_CX_NVConfig_0", "CX80"] {
+            assert_ne!(classify_firmware_type(name), FirmwareType::NIC, "{name}");
+        }
+    }
 
     #[test]
     fn missing_embedded_target_returns_a_contextual_error() {
@@ -866,6 +979,18 @@ mod tests {
             )
             .server_type,
             nv::ServerType::VRNVL72
+        );
+        assert_eq!(
+            to_target_config_with_secret(
+                NodeType::ComputeLp30Nvidia,
+                "10.0.0.9",
+                443,
+                "u",
+                &SecretString::from("p".to_owned()),
+                true
+            )
+            .server_type,
+            nv::ServerType::LP30
         );
         assert_eq!(
             to_target_config_with_secret(
@@ -1089,6 +1214,22 @@ mod tests {
             powershelf.mode,
             nv::ActivationMode::PowerShelfReset { force: true }
         );
+
+        // The command payload alone does not select a resource; compute nodes bind that context.
+        for resource in [
+            FirmwareResetResource::System,
+            FirmwareResetResource::Manager,
+        ] {
+            let request = to_activation_request(FirmwareActivationRequest {
+                mode: FirmwareActivationMode::ResourceReset(resource),
+                cancellation: None,
+            });
+
+            assert_eq!(
+                request.mode,
+                nv::ActivationMode::SingleCommand(nv::ActivationCommand::PowerCycle)
+            );
+        }
     }
 
     #[test]
@@ -1271,6 +1412,203 @@ mod tests {
         assert_eq!(status.state, "Completed");
         assert_eq!(status.status, "OK");
         assert_eq!(status.message, "firmware update complete");
+    }
+
+    #[test]
+    fn task_status_maps_only_explicit_successful_version_match_skips() {
+        let skipped = json!({
+            "MessageId": "UpdateManager.1.0.FirmwareUpdateSkippedVersionMatch",
+            "MessageArgs": ["HostBIOS_0", "01.08.00"],
+            "Severity": "OK"
+        });
+
+        for (state, task_status, extra, should_skip) in [
+            (
+                nv::TaskState::Completed,
+                "OK",
+                json!({
+                    "MessageId": "Update.1.0.UpdateSuccessful",
+                    "MessageArgs": ["HostBIOS_0", "01.08.00"]
+                }),
+                true,
+            ),
+            (
+                nv::TaskState::Completed,
+                "OK",
+                json!({
+                    "MessageId": "Update.1.0.TransferringToComponent",
+                    "MessageArgs": ["/var/tmp/bundles/firmware.fwpkg", "HostBMC_0"],
+                    "Severity": "OK"
+                }),
+                true,
+            ),
+            (
+                nv::TaskState::Completed,
+                "OK",
+                json!({
+                    "MessageId": "TaskEvent.1.0.TaskStarted"
+                }),
+                true,
+            ),
+            (
+                nv::TaskState::Completed,
+                "OK",
+                json!({
+                    "MessageId": "Update.1.0.UpdateSuccessful",
+                    "MessageArgs": ["HostBMC_0", "26.06.24"]
+                }),
+                false,
+            ),
+            (
+                nv::TaskState::Completed,
+                "OK",
+                json!({
+                    "MessageId": "Update.1.0.AwaitToActivate"
+                }),
+                false,
+            ),
+            (
+                nv::TaskState::Completed,
+                "OK",
+                json!({
+                    "MessageId": "Update.1.0.TransferringToComponent",
+                    "MessageArgs": ["/var/tmp/images/bios.bin", "HostBIOS_0"],
+                    "Severity": "OK"
+                }),
+                true,
+            ),
+            (
+                nv::TaskState::Completed,
+                "OK",
+                json!({
+                    "MessageId": "Update.1.0.UnknownEvent"
+                }),
+                false,
+            ),
+            (
+                nv::TaskState::Completed,
+                "OK",
+                json!({
+                    "MessageId": "Task.1.0.Completed", "MessageSeverity": "Critical"
+                }),
+                false,
+            ),
+            (
+                nv::TaskState::Completed,
+                "OK",
+                json!({
+                    "MessageId": "UpdateManager.1.0.FirmwareUpdateSkippedVersionMatch",
+                    "MessageArgs": []
+                }),
+                false,
+            ),
+            (
+                nv::TaskState::Completed,
+                "Warning",
+                json!({
+                    "MessageId": "Task.1.0.Completed"
+                }),
+                false,
+            ),
+            (
+                nv::TaskState::Running,
+                "OK",
+                json!({
+                    "MessageId": "Task.1.0.Completed"
+                }),
+                false,
+            ),
+        ] {
+            let status = to_task_status(nv::TaskStatus {
+                task_id: "firmware-task".to_owned(),
+                state,
+                progress_percent: Some(100),
+                message: Some("native task message".to_owned()),
+                details: json!({"TaskStatus": task_status, "Messages": [skipped, extra]}),
+            });
+
+            assert_eq!(
+                status.status, task_status,
+                "state={state:?}, task_status={task_status}, extra={extra}"
+            );
+
+            assert_eq!(
+                status.rejection, None,
+                "state={state:?}, task_status={task_status}, extra={extra}"
+            );
+
+            assert_eq!(
+                status.message, "native task message",
+                "state={state:?}, task_status={task_status}, extra={extra}"
+            );
+
+            assert_eq!(
+                status.version_match_skipped, should_skip,
+                "state={state:?}, task_status={task_status}, extra={extra}"
+            );
+        }
+    }
+
+    #[test]
+    fn task_status_version_match_skips_require_known_registry_and_message_pairs() {
+        for (message_id, should_skip) in [
+            ("UpdateManager.1.0.FirmwareUpdateSkippedVersionMatch", true),
+            ("UpdateManager.2.7.FirmwareUpdateSkippedVersionMatch", true),
+            ("Update.1.0.TargetDetermined", true),
+            ("Update.1.0.UpdateSuccessful", true),
+            ("Update.1.0.TransferringToComponent", true),
+            ("Update.2.7.TransferringToComponent", true),
+            ("TaskEvent.1.0.TaskStarted", true),
+            ("TaskEvent.1.0.TaskProgressChanged", true),
+            ("Task.1.0.Completed", true),
+            (
+                "UnrelatedRegistry.1.0.FirmwareUpdateSkippedVersionMatch",
+                false,
+            ),
+            (
+                "UpdateManagerExtra.1.0.FirmwareUpdateSkippedVersionMatch",
+                false,
+            ),
+            ("Update.1.0.FirmwareUpdateSkippedVersionMatch", false),
+            ("UnrelatedRegistry.1.0.TargetDetermined", false),
+            ("UnrelatedRegistry.1.0.UpdateSuccessful", false),
+            ("UnrelatedRegistry.1.0.TransferringToComponent", false),
+            ("Update.1.0.InstallingOnComponent", false),
+            ("Update.1.0.ApplyingOnComponent", false),
+            ("Update.1.0.AwaitToActivate", false),
+            ("UpdateManager.1.0.FirmwareUpdateStarted", false),
+            ("UpdateManager.1.0.FirmwareUpdateCompleted", false),
+            ("UpdateManager.1.0.UpdateSuccessful", false),
+            ("UnrelatedRegistry.1.0.TaskStarted", false),
+            ("UnrelatedRegistry.1.0.TaskProgressChanged", false),
+            ("UnrelatedRegistry.1.0.Completed", false),
+            ("Task.1.0.TaskStarted", false),
+            ("TaskEvent.1.0.Completed", false),
+        ] {
+            let status = to_task_status(nv::TaskStatus {
+                task_id: "firmware-task".to_owned(),
+                state: nv::TaskState::Completed,
+                progress_percent: Some(100),
+                message: Some("native task message".to_owned()),
+                details: json!({
+                    "TaskStatus": "OK",
+                    "Messages": [
+                        {
+                            "MessageId": "UpdateManager.1.0.FirmwareUpdateSkippedVersionMatch",
+                            "MessageArgs": ["TEST_COMPONENT_0", "1.2.3"],
+                            "Severity": "OK"
+                        },
+                        {
+                            "MessageId": message_id,
+                            "MessageArgs": ["TEST_COMPONENT_0", "1.2.3"],
+                            "Severity": "OK"
+                        }
+                    ]
+                }),
+            });
+
+            assert_eq!(status.version_match_skipped, should_skip, "{message_id}");
+        }
     }
 
     #[test]

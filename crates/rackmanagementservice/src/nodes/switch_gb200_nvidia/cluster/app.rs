@@ -30,10 +30,11 @@ use nvswitch_cli::{ClusterApp as CliClusterApp, ManagerEncryption, NvCommand};
 use nvue_client::ClientError;
 use nvue_client::DEFAULT_TIMEOUT as NVUE_DEFAULT_TIMEOUT;
 use nvue_client::cluster::{
-    Cluster, ClusterApp, ClusterAppManagerState, ClusterAppManagerUpdateRequest,
+    Cluster, ClusterApp, ClusterAppManager, ClusterAppManagerState, ClusterAppManagerUpdateRequest,
     ClusterAppStartRequest, ClusterAppStopRequest, ClusterState, NMX_CONTROLLER_APP_NAME,
     NmxcConnection, NmxcConnectionState, app_endpoint, app_manager_endpoint,
 };
+use serde::Deserialize;
 use serde_json::Value;
 
 /// Outcome of waiting for a cluster app to accept NVUE manager updates.
@@ -58,6 +59,38 @@ enum ClusterAppManagerReadiness {
 
     /// NVUE kept reporting the app transitional until the retry budget ran out.
     Exhausted,
+}
+
+/// Manager configuration and reachability of the external gRPC port.
+struct ExternalGrpcStatus {
+    manager_state: ClusterAppManagerState,
+    grpc_port: u16,
+    port_reachable: bool,
+
+    /// The complete NVUE response, including fields absent from the typed model.
+    raw_manager_response: Value,
+}
+
+impl ExternalGrpcStatus {
+    /// Builds the status response, preserving the complete NVUE manager object.
+    fn into_json(self, app_name: &str, target_switch: &str) -> Value {
+        let grpc_enabled = self.manager_state != ClusterAppManagerState::Disabled;
+
+        serde_json::json!({
+            "app_name": app_name,
+            "target_switch": target_switch,
+            "grpc_status": self.raw_manager_response,
+            "port_connectivity": {
+                "reachable": self.port_reachable,
+                "port": self.grpc_port,
+            },
+            "summary": {
+                "grpc_enabled": grpc_enabled,
+                "port_reachable": self.port_reachable,
+                "ready_for_external_clients": grpc_enabled && self.port_reachable,
+            },
+        })
+    }
 }
 
 async fn test_port_connectivity(
@@ -296,8 +329,11 @@ impl SwitchGb200Nvidia {
         }
     }
 
-    // Idempotent: checks current gRPC state before toggling via the NVUE
-    // cluster-app manager `@update` action.
+    /// Sets external-client gRPC exposure through the NVUE manager `@update` action.
+    ///
+    /// A disable request skips the action only when the manager explicitly reports
+    /// disabled. Failed reads are logged and leave the manager state unknown;
+    /// reconciliation continues without assuming the port is closed.
     pub async fn enable_grpc_for_external_clients(
         &self,
         app_name: &str,
@@ -309,35 +345,41 @@ impl SwitchGb200Nvidia {
             )));
         }
 
-        let desired = if enabled { "enabled" } else { "disabled" };
+        let desired_manager_state = if enabled { "enabled" } else { "disabled" };
 
         let target_switch = self.require_host_endpoint()?.ip_address.clone();
 
         {
             tracing::info!(node = %self.id, app_name, enabled, "enable_grpc_for_external_clients");
 
-            // Short-circuit if already in desired state.
-            if let Ok(pre) = self.check_grpc_status(app_name, &target_switch).await
-                && let Some(summary) = pre.get("summary")
-            {
-                let already_enabled = summary
-                    .get("grpc_enabled")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
+            let current_status = self
+                .read_external_grpc_status(app_name, &target_switch)
+                .await;
 
-                let port_reachable = summary
-                    .get("port_reachable")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
+            if let Err(error) = &current_status {
+                tracing::warn!(
+                    node = %self.id,
+                    app_name,
+                    target_switch,
+                    enabled,
+                    error_code = %error.code,
+                    error = %error.message,
+                    "failed to read external-client gRPC state; continuing with unknown manager state"
+                );
+            }
 
-                if enabled && already_enabled && port_reachable {
+            if let Ok(current_status) = current_status {
+                if enabled
+                    && current_status.manager_state != ClusterAppManagerState::Disabled
+                    && current_status.port_reachable
+                {
                     tracing::info!(node = %self.id, "gRPC already enabled, skipping");
-                    return Ok(pre);
+                    return Ok(current_status.into_json(app_name, &target_switch));
                 }
 
-                if !enabled && !already_enabled {
+                if !enabled && current_status.manager_state == ClusterAppManagerState::Disabled {
                     tracing::info!(node = %self.id, "gRPC already disabled, skipping");
-                    return Ok(pre);
+                    return Ok(current_status.into_json(app_name, &target_switch));
                 }
             }
         }
@@ -348,7 +390,7 @@ impl SwitchGb200Nvidia {
                 .await?
             {
                 ClusterAppManagerReadiness::Ready(status, response)
-                    if app_manager_reached_state(&status, desired) =>
+                    if app_manager_reached_state(&status, desired_manager_state) =>
                 {
                     return Ok(response);
                 }
@@ -364,12 +406,12 @@ impl SwitchGb200Nvidia {
             }
         }
 
-        self.run_cluster_app_manager_action(app_name, desired)
+        self.run_cluster_app_manager_action(app_name, desired_manager_state)
             .await?;
 
         for attempt in 0..=config::MAX_RETRY_ATTEMPTS {
             if let Ok((status, response)) = self.read_cluster_app_status(app_name).await
-                && app_manager_reached_state(&status, desired)
+                && app_manager_reached_state(&status, desired_manager_state)
             {
                 return Ok(response);
             }
@@ -380,7 +422,7 @@ impl SwitchGb200Nvidia {
         }
 
         Err(RmsError::internal(format!(
-            "gRPC manager for {app_name} did not reach {desired}"
+            "gRPC manager for {app_name} did not reach {desired_manager_state}"
         )))
     }
 
@@ -731,7 +773,22 @@ impl SwitchGb200Nvidia {
         Ok(())
     }
 
+    /// Reads the external gRPC manager setting and probes its port.
+    ///
+    /// Failed manager reads and missing or invalid manager states return an error.
     pub async fn check_grpc_status(&self, app_name: &str, target_switch: &str) -> Result<Value> {
+        let status = self
+            .read_external_grpc_status(app_name, target_switch)
+            .await?;
+
+        Ok(status.into_json(app_name, target_switch))
+    }
+
+    async fn read_external_grpc_status(
+        &self,
+        app_name: &str,
+        target_switch: &str,
+    ) -> Result<ExternalGrpcStatus> {
         if !is_valid_identifier(app_name) {
             return Err(RmsError::invalid_argument(format!(
                 "invalid app name: {app_name}"
@@ -747,28 +804,34 @@ impl SwitchGb200Nvidia {
         let grpc_port = grpc_port_for_app(app_name);
         let endpoint = format!("/nvue_v1/cluster/apps/{app_name}/manager");
 
-        let manager_resp = self
+        let raw_manager_response = self
             .nvue_http_get(&endpoint, HttpClient::DEFAULT_TIMEOUT)
-            .await;
+            .await?;
 
-        let (grpc_enabled, grpc_status) = match manager_resp {
-            Ok(resp) => {
-                let s = resp
-                    .get("state")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
+        // Reject arrays because Serde also accepts positional arrays for structs.
+        if !raw_manager_response.is_object() {
+            return Err(RmsError::internal(format!(
+                "NVUE manager response for '{app_name}' must be an object"
+            )));
+        }
 
-                let enabled = matches!(
-                    ClusterAppManagerState::try_from(s),
-                    Ok(ClusterAppManagerState::Start
-                        | ClusterAppManagerState::Enabled
-                        | ClusterAppManagerState::Active)
-                );
+        let manager = ClusterAppManager::deserialize(&raw_manager_response).map_err(|error| {
+            RmsError::internal(format!(
+                "invalid NVUE manager response for '{app_name}': {error}"
+            ))
+        })?;
 
-                (enabled, resp)
-            }
-            Err(_) => (false, Value::Null),
-        };
+        let state_name = manager.state().ok_or_else(|| {
+            RmsError::internal(format!(
+                "NVUE manager response for '{app_name}' has no string state"
+            ))
+        })?;
+
+        let manager_state = ClusterAppManagerState::try_from(state_name).map_err(|error| {
+            RmsError::internal(format!(
+                "invalid NVUE manager state for '{app_name}': {error}"
+            ))
+        })?;
 
         let port_reachable =
             test_port_connectivity(target_switch, grpc_port, Duration::from_secs(10))
@@ -781,20 +844,12 @@ impl SwitchGb200Nvidia {
             tracing::info!("gRPC port {} is not reachable", grpc_port);
         }
 
-        Ok(serde_json::json!({
-            "app_name": app_name,
-            "target_switch": target_switch,
-            "grpc_status": grpc_status,
-            "port_connectivity": {
-                "reachable": port_reachable,
-                "port": grpc_port,
-            },
-            "summary": {
-                "grpc_enabled": grpc_enabled,
-                "port_reachable": port_reachable,
-                "ready_for_external_clients": grpc_enabled && port_reachable,
-            },
-        }))
+        Ok(ExternalGrpcStatus {
+            manager_state,
+            grpc_port,
+            port_reachable,
+            raw_manager_response,
+        })
     }
 }
 
@@ -811,8 +866,153 @@ mod tests {
     use crate::utilities::error::{ErrorCode, RmsError};
 
     use serde_json::{Value, json};
-    use wiremock::matchers::{method, path};
+    use tracing::instrument::WithSubscriber;
+    use wiremock::matchers::{body_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn external_grpc_status_preserves_manager_diagnostics() {
+        let server = MockServer::start().await;
+        let manager_response = json!({"state": "disabled", "encryption": "mtls"});
+
+        Mock::given(method("GET"))
+            .and(path("/nvue_v1/cluster/apps/nmx-controller/manager"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&manager_response))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let status = SwitchGb200Nvidia::for_test(&server.uri())
+            .check_grpc_status("nmx-controller", &server.uri())
+            .await
+            .expect("a disabled manager has a valid status response");
+
+        assert_eq!(
+            status,
+            json!({
+                "app_name": "nmx-controller",
+                "target_switch": server.uri(),
+                "grpc_status": manager_response,
+                "port_connectivity": {"reachable": false, "port": 9370},
+                "summary": {
+                    "grpc_enabled": false,
+                    "port_reachable": false,
+                    "ready_for_external_clients": false,
+                },
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn disable_grpc_attempts_action_when_manager_state_is_unknown() {
+        for manager_response in [
+            ResponseTemplate::new(503),
+            ResponseTemplate::new(200).set_body_json(json!({})),
+            ResponseTemplate::new(200).set_body_json(json!({"state": 5})),
+            ResponseTemplate::new(200).set_body_json(json!({"state": "unknown"})),
+            ResponseTemplate::new(200).set_body_json(json!(["disabled"])),
+        ] {
+            let server = MockServer::start().await;
+
+            Mock::given(method("GET"))
+                .and(path("/nvue_v1/cluster/apps/nmx-controller/manager"))
+                .respond_with(manager_response)
+                .expect(2)
+                .mount(&server)
+                .await;
+
+            Mock::given(method("POST"))
+                .and(path("/nvue_v1/cluster/apps/nmx-controller/manager"))
+                .and(body_json(json!({"@update": {
+                    "state": "start", "parameters": {"state": "disabled"}
+                }})))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            mock_controller_runtime(&server, json!({"manager": {"state": "disabled"}}), 1).await;
+
+            let switch = SwitchGb200Nvidia::for_test(&server.uri());
+
+            let error = switch
+                .check_grpc_status("nmx-controller", &server.uri())
+                .await
+                .expect_err("an unreadable manager state must remain unknown");
+
+            let logs = tempfile::NamedTempFile::new().expect("create log capture");
+
+            let subscriber = tracing_subscriber::fmt()
+                .json()
+                .without_time()
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(Arc::new(logs.reopen().expect("open log capture writer")))
+                .finish();
+
+            switch
+                .enable_grpc_for_external_clients("nmx-controller", false)
+                .with_subscriber(subscriber)
+                .await
+                .expect("disable must be attempted and confirmed after an unknown state");
+
+            let output = std::fs::read_to_string(logs.path()).expect("read captured logs");
+
+            let warning = output
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).expect("a JSON log event"))
+                .find(|event| {
+                    event["fields"]["message"]
+                        == "failed to read external-client gRPC state; continuing with unknown manager state"
+                })
+                .expect("an unknown manager state must be logged");
+
+            let fields = &warning["fields"];
+
+            assert_eq!(warning["level"], "WARN");
+            assert_eq!(fields["node"], switch.id);
+            assert_eq!(fields["app_name"], "nmx-controller");
+            assert_eq!(fields["target_switch"], server.uri());
+            assert_eq!(fields["enabled"], false);
+            assert_eq!(fields["error_code"], error.code.to_string());
+            assert_eq!(fields["error"], error.message);
+        }
+    }
+
+    #[tokio::test]
+    async fn disable_grpc_returns_error_when_action_or_state_confirmation_fails() {
+        for disable_response_status in [503, 200] {
+            let server = MockServer::start().await;
+
+            Mock::given(method("GET"))
+                .and(path("/nvue_v1/cluster/apps/nmx-controller/manager"))
+                .respond_with(ResponseTemplate::new(503))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            Mock::given(method("POST"))
+                .and(path("/nvue_v1/cluster/apps/nmx-controller/manager"))
+                .respond_with(
+                    ResponseTemplate::new(disable_response_status).set_body_json(json!({})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            Mock::given(method("GET"))
+                .and(path("/nvue_v1/cluster/apps/nmx-controller"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "manager": {"state": "enabled"}
+                })))
+                .mount(&server)
+                .await;
+
+            SwitchGb200Nvidia::for_test(&server.uri())
+                .enable_grpc_for_external_clients("nmx-controller", false)
+                .await
+                .expect_err("a failed action or unconfirmed disabled state must return an error");
+        }
+    }
 
     async fn mock_controller_runtime(server: &MockServer, runtime: Value, reads: u64) {
         Mock::given(method("GET"))

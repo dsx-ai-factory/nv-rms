@@ -79,7 +79,7 @@
 //!
 //! ## Contrast: bring-your-own-files
 //!
-//! The direct RPCs (`UpdateFirmware`, `BatchUpdateFirmware`, `PushSwitchFirmware`, direct
+//! The direct RPCs (`BatchUpdateFirmware`, `PushSwitchFirmware`, direct
 //! `ApplySwitchSystemImage`) do **not** flow through this module. There the caller stages files
 //! into `--firmware-dir` itself; RMS only validates path safety
 //! (`super::firmware_handlers::resolve_firmware_file`) and never fetches or hashes the bytes, so

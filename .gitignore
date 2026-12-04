@@ -7,6 +7,9 @@ crates/rust_nvfwupd/fwpkg_unpack_log.txt
 .cursor/**/debug*.log
 .cursor/skills/
 
+__pycache__/
+*.pyc
+
 # Ignore generated Helm package files
 helm/*.tgz
 

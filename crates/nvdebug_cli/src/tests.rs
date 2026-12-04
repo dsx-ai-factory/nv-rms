@@ -39,6 +39,7 @@
 //! `sweep_stale_dut_dirs`: it removes the DUT directories with this
 //! process's id, which would be the live ones of the tests next to it.
 
+use std::num::NonZeroU16;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -46,8 +47,12 @@ use std::time::{Duration, SystemTime};
 use secrecy::SecretString;
 
 use crate::{
-    Bmc, BmcHost, CancellationToken, CollectRequest, CollectorId, Error, Executable, Target,
+    Bmc, BmcTls, CancellationToken, CollectRequest, CollectorId, Error, Executable, Exit, Host,
+    Login, Target,
 };
+
+const HTTPS: NonZeroU16 = NonZeroU16::new(443).expect("443 is not zero");
+const SSH: NonZeroU16 = NonZeroU16::new(22).expect("22 is not zero");
 
 /// The checked-in stand-in for nvdebug (`fake-nvdebug.sh`). It records into
 /// the output directory, then exits with the first collector id as its code,
@@ -60,13 +65,18 @@ fn fake() -> Executable {
     Executable::new(fake_path()).expect("absolute")
 }
 
-fn bmc(host: &str, password: &str) -> Bmc {
-    Bmc::new(
-        BmcHost::parse(host).expect("a host"),
+fn login(addr: &str, port: NonZeroU16, password: &str) -> Login {
+    Login::new(
+        Host::parse(addr).expect("an address"),
+        port,
         "admin".to_owned(),
         SecretString::from(password),
     )
-    .expect("valid bmc")
+    .expect("valid login")
+}
+
+fn bmc(host: &str, password: &str) -> Bmc {
+    Bmc::new(login(host, HTTPS, password), BmcTls::Insecure)
 }
 
 fn target(name: &str) -> Target {
@@ -109,13 +119,13 @@ fn line_in(file: &Path) -> String {
 #[test]
 fn bmc_host_takes_an_ip_or_a_dns_name() {
     for text in ["10.0.0.1", "fd00::1"] {
-        let host = BmcHost::parse(text).expect(text);
-        assert!(matches!(host, BmcHost::Ip(_)), "{text}");
+        let host = Host::parse(text).expect(text);
+        assert!(matches!(host, Host::Ip(_)), "{text}");
         assert_eq!(host.to_string(), text);
     }
     for text in ["bmc-07", "bmc-07.rack1.example.com", "bmc_07.example"] {
-        let host = BmcHost::parse(text).expect(text);
-        assert!(matches!(host, BmcHost::Name(_)), "{text}");
+        let host = Host::parse(text).expect(text);
+        assert!(matches!(host, Host::Name(_)), "{text}");
         assert_eq!(host.to_string(), text);
     }
 }
@@ -139,17 +149,17 @@ fn bmc_host_refuses_what_is_not_a_host() {
         "10.0.0.256",
     ] {
         assert!(
-            matches!(BmcHost::parse(text), Err(Error::Invalid { .. })),
+            matches!(Host::parse(text), Err(Error::Invalid { .. })),
             "{text:?}"
         );
     }
 }
 
 #[test]
-fn bmc_refuses_an_empty_user_or_password() {
+fn login_refuses_an_empty_user_or_password() {
     for (user, password) in [("", "p"), ("admin", "")] {
-        let host = BmcHost::parse("10.1.2.30").expect("an IP address");
-        let result = Bmc::new(host, user.to_owned(), SecretString::from(password));
+        let addr = Host::parse("10.1.2.30").expect("an IP address");
+        let result = Login::new(addr, HTTPS, user.to_owned(), SecretString::from(password));
         assert!(matches!(result, Err(Error::Invalid { .. })), "{user:?}");
     }
 }
@@ -371,15 +381,24 @@ async fn a_dropped_run_still_removes_its_dut_directory() {
 async fn the_dut_file_maps_targets_by_name_with_the_host_bare_and_the_password_quoted() {
     let (_dir, root) = real_tempdir();
     let out = root.join("out");
-    let target = |name: &str, host: &str, password: &str| {
-        let host = BmcHost::parse(host).expect("a host");
-        let bmc = Bmc::new(host, "admin".to_owned(), SecretString::from(password)).expect("bmc");
+    let target = |name: &str, host: &str, port: u16, password: &str, tls: BmcTls| {
+        let host = Host::parse(host).expect("a host");
+        let port = NonZeroU16::new(port).expect("non-zero");
+        let password = SecretString::from(password);
+        let login = Login::new(host, port, "admin".to_owned(), password).expect("login");
+        let bmc = Bmc::new(login, tls);
         Target::new(name, bmc, "GB200 NVL").expect("target")
     };
     let targets = vec![
-        target("tray07", "10.1.2.30", "p@ss \"word\""),
-        target("a", "fd00::1", "p"),
-        target("c", "bmc-07.example.com", "p"),
+        target(
+            "tray07",
+            "10.1.2.30",
+            8443,
+            "p@ss \"word\"",
+            BmcTls::SystemCa,
+        ),
+        target("a", "fd00::1", 443, "p", BmcTls::Insecure),
+        target("c", "bmc-07.example.com", 443, "p", BmcTls::Insecure),
     ];
     let ids = vec![CollectorId::new("0").expect("valid")];
     let request = CollectRequest::new(targets, ids, &out, 5 * SECOND).expect("valid");
@@ -396,13 +415,95 @@ async fn the_dut_file_maps_targets_by_name_with_the_host_bare_and_the_password_q
     assert_eq!(tray.get("name"), None);
     assert_eq!(tray["baseboard"], "GB200 NVL");
     assert_eq!(tray["bmc_ip"], "10.1.2.30");
+    assert_eq!(tray["bmc_use_https"], true);
+    assert_eq!(tray["bmc_rf_port"], 8443);
+    assert_eq!(tray["bmc_rf_tls_mode"], "system_ca");
+    assert_eq!(tray["bmc_rf_verify_ssl"], true);
     assert_eq!(tray.get("IP_NETWORK"), None);
     assert_eq!(tray["bmc_user"], "admin");
     assert_eq!(tray["bmc_pass"], "p@ss \"word\"");
     assert_eq!(duts["a"]["bmc_ip"], "fd00::1");
     assert_eq!(duts["a"]["IP_NETWORK"], "ipv6");
+    assert_eq!(duts["a"]["bmc_rf_port"], 443);
+    assert_eq!(duts["a"]["bmc_rf_tls_mode"], "insecure");
+    assert_eq!(duts["a"]["bmc_rf_verify_ssl"], false);
     assert_eq!(duts["c"]["bmc_ip"], "bmc-07.example.com");
     assert_eq!(duts["c"].get("IP_NETWORK"), None);
+}
+
+#[test]
+fn a_target_keeps_its_bmc_and_host_to_one_address_family() {
+    let with_host = |bmc_addr: &str, host_addr: &str| {
+        Target::new("t", bmc(bmc_addr, "p"), "GB200 NVL NvswitchTray")
+            .expect("target")
+            .with_host(login(host_addr, SSH, "p"))
+    };
+
+    for (bmc_addr, host_addr) in [("10.1.2.31", "fd00::40"), ("fd00::31", "10.1.2.40")] {
+        assert!(
+            matches!(with_host(bmc_addr, host_addr), Err(Error::Invalid { .. })),
+            "{bmc_addr} {host_addr}"
+        );
+    }
+    for (bmc_addr, host_addr) in [
+        ("10.1.2.31", "10.1.2.40"),
+        ("fd00::31", "fd00::40"),
+        ("bmc-07.example.com", "fd00::40"),
+        ("10.1.2.31", "nvos-07.example.com"),
+    ] {
+        assert!(
+            with_host(bmc_addr, host_addr).is_ok(),
+            "{bmc_addr} {host_addr}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_dut_file_carries_host_keys_only_for_a_target_with_a_host() {
+    let (_dir, root) = real_tempdir();
+    let out = root.join("out");
+    let host = Login::new(
+        Host::parse("10.1.2.40").expect("an IP address"),
+        SSH,
+        "nvos".to_owned(),
+        SecretString::from("h0st \"pass\""),
+    )
+    .expect("host login");
+    let switch = Target::new("switch07", bmc("10.1.2.31", "p"), "GB200 NVL NvswitchTray")
+        .expect("target")
+        .with_host(host)
+        .expect("one family");
+    let named = Target::new(
+        "switch08",
+        bmc("bmc-08.example.com", "p"),
+        "GB200 NVL NvswitchTray",
+    )
+    .expect("target")
+    .with_host(login("fd00::48", SSH, "p"))
+    .expect("a name goes with either family");
+    let ids = vec![CollectorId::new("0").expect("valid")];
+    let request = CollectRequest::new(vec![switch, named, target("tray07")], ids, &out, 5 * SECOND)
+        .expect("valid");
+
+    fake()
+        .collect(&request, &CancellationToken::new())
+        .await
+        .expect("ran");
+
+    let text = std::fs::read_to_string(out.join("dut.json")).expect("copied by the fake");
+    let duts: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+    let switch = &duts["switch07"];
+    assert_eq!(switch["host_ip"], "10.1.2.40");
+    assert_eq!(switch["host_ssh_port"], 22);
+    assert_eq!(switch["host_user"], "nvos");
+    assert_eq!(switch["host_pass"], "h0st \"pass\"");
+    assert_eq!(switch["bmc_ip"], "10.1.2.31");
+    assert_eq!(switch.get("IP_NETWORK"), None);
+    // The host's IPv6 address sets the family that the BMC's name leaves.
+    assert_eq!(duts["switch08"]["IP_NETWORK"], "ipv6");
+    for key in ["host_ip", "host_ssh_port", "host_user", "host_pass"] {
+        assert_eq!(duts["tray07"].get(key), None, "{key}");
+    }
 }
 
 #[tokio::test]
@@ -446,57 +547,45 @@ async fn collect_and_dry_run_pass_the_committed_invocation() {
 }
 
 #[tokio::test]
-async fn an_output_directory_that_holds_a_run_is_refused_before_the_spawn() {
+async fn an_exit_of_0_is_a_collection_of_the_output_directory() {
     let (_dir, root) = real_tempdir();
     let out = root.join("out");
-    std::fs::create_dir_all(out.join("nvdebug_logs_23_10_2026_21_43_00")).expect("created");
 
-    let result = fake()
+    let collection = fake()
         .collect(
             &request(&out, &["0"], 5 * SECOND),
             &CancellationToken::new(),
         )
-        .await;
+        .await
+        .expect("ran");
 
-    assert!(matches!(result, Err(Error::Invalid { .. })));
-    assert!(!out.join("argv").exists(), "the fake ran");
+    assert_eq!(collection.output_dir, out);
+    assert!(collection.started <= SystemTime::now());
 }
 
 #[tokio::test]
-async fn a_run_concurrent_with_one_on_the_same_output_directory_is_refused() {
-    let (_dir, root) = real_tempdir();
-    let out = root.join("out");
-    let exe = fake();
-    let request = request(&out, &["HOLD"], 10 * SECOND);
-    let cancel = CancellationToken::new();
+async fn any_other_end_is_exited_with_how_nvdebug_ended() {
+    let cases = [
+        ("3", Exit::CollectionFailed),
+        ("1", Exit::Internal),
+        ("2", Exit::Other(2)),
+        ("KILL", Exit::Killed(9)),
+    ];
+    for (behavior, exit) in cases {
+        let (_dir, root) = real_tempdir();
+        let out = root.join("out");
 
-    let (first, second) = tokio::join!(exe.collect(&request, &cancel), async {
-        // The first run is past its claim once the fake is running.
-        written(&out.join("ready")).await;
-        let second = exe.collect(&request, &CancellationToken::new()).await;
-        cancel.cancel();
-        second
-    });
+        let result = fake()
+            .collect(
+                &request(&out, &[behavior], 5 * SECOND),
+                &CancellationToken::new(),
+            )
+            .await;
 
-    assert!(matches!(first, Err(Error::Cancelled)), "{first:?}");
-    assert!(matches!(second, Err(Error::Invalid { .. })), "{second:?}");
-}
-
-#[tokio::test]
-async fn collect_returns_the_status_uninterpreted_and_releases_the_output_directory() {
-    // The fake leaves no run directory, so only a claim still held could
-    // refuse the second run.
-    let (_dir, root) = real_tempdir();
-    let out = root.join("out");
-    let request = request(&out, &["1"], 5 * SECOND);
-
-    for run in ["first", "second"] {
-        let collection = fake()
-            .collect(&request, &CancellationToken::new())
-            .await
-            .unwrap_or_else(|error| panic!("{run}: {error}"));
-        assert!(!collection.status.success(), "{run}");
-        assert_eq!(collection.output_dir, out, "{run}");
-        assert!(collection.started <= SystemTime::now(), "{run}");
+        assert!(
+            matches!(result, Err(Error::Exited(ended)) if ended == exit),
+            "{behavior}: {result:?}"
+        );
+        assert!(out.join("argv").exists(), "the output directory is kept");
     }
 }

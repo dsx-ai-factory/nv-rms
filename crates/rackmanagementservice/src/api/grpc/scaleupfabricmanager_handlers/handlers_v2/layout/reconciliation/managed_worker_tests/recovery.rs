@@ -394,6 +394,7 @@ async fn failure_cleanup_releases_ownership_and_preserves_verified_siblings() {
         config: rm_v2::ScaleUpFabricConfig {
             topology_type: "layout-b".to_owned(),
             extra_static_configs: Vec::new(),
+            ha_config: None,
         },
         absent_static_configs: BTreeSet::new(),
     });

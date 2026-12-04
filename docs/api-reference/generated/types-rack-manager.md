@@ -198,6 +198,24 @@ BatchGetPowerStateResponse reports per-node power state results.
 | `response` | [`NodeBatchResponse`](types-rack-manager.md#nodebatchresponse) | - |
 | `node_power_states` | repeated [`NodePowerState`](types-rack-manager.md#nodepowerstate) | Power state for each successfully queried node |
 
+### BatchGetScaleUpFabricLinkConfigRequest
+
+Reads all supported fabric links from each supplied switch; no link selection is needed.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `nodes` | [`NodeSet`](types-rack-manager.md#nodeset) | Nonempty switch inventory with unique node IDs. |
+| `domain` | optional `string` | Switch certificate domain; uses the server's configured default when absent. |
+
+### BatchGetScaleUpFabricLinkConfigResponse
+
+Reports per-switch read results and successfully collected link states.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `response` | [`NodeBatchResponse`](types-rack-manager.md#nodebatchresponse) | Per-switch read results; response.job_id is empty. |
+| `switch_statuses` | repeated [`ScaleUpFabricSwitchLinkStatus`](types-rack-manager.md#scaleupfabricswitchlinkstatus) | Successfully read switches; failed reads appear only in response.node_results. |
+
 ### BatchGetScaleUpFabricServiceStatusRequest
 
 BatchGetScaleUpFabricServiceStatusRequest checks cluster health and fabric manager status on caller-supplied switches.
@@ -268,6 +286,23 @@ BatchSetPowerStateResponse reports per-node power operation results.
 | --- | --- | --- |
 | `response` | [`NodeBatchResponse`](types-rack-manager.md#nodebatchresponse) | - |
 
+### BatchSetScaleUpFabricLinkConfigRequest
+
+Sets link states independently on each supplied switch.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `switches` | repeated [`ScaleUpFabricSwitchLinkConfig`](types-rack-manager.md#scaleupfabricswitchlinkconfig) | At least 1 switch, with unique node IDs. Each entry supplies that switch's connection information and link settings; settings may differ between switches. |
+| `domain` | optional `string` | Switch certificate domain; uses the server's configured default when absent. |
+
+### BatchSetScaleUpFabricLinkConfigResponse
+
+Synchronous aggregate and per-switch results. Successful changes are saved.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `response` | [`NodeBatchResponse`](types-rack-manager.md#nodebatchresponse) | response.job_id is unused and left empty. |
+
 ### BatchSetScaleUpFabricStateRequest
 
 BatchSetScaleUpFabricStateRequest performs synchronous ScaleUpFabric state update and config save across caller-supplied switches.
@@ -330,6 +365,28 @@ BatchUpdateFirmwareResponse reports firmware update results.
 | `response` | [`NodeBatchResponse`](types-rack-manager.md#nodebatchresponse) | - |
 | `jobs` | repeated [`NodeFirmwareJobInfo`](types-rack-manager.md#nodefirmwarejobinfo) | Individual job ID per node |
 
+### CompareFirmwareObjectByPLDMRequest
+
+Exactly one of config_json or object_id is required. The manifest selects packages only: expected versions come from their PLDM metadata, not SOT versions.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `config_json` | `string` | - |
+| `firmware_type` | `string` | Channel; omitted uses the manifest default |
+| `nodes` | [`NodeSet`](types-rack-manager.md#nodeset) | Same node type/descriptor resolution as CompareFirmwareObject |
+| `component_filters` | map of `int32` to [`FirmwareObjectComponentFilter`](types-rack-manager.md#firmwareobjectcomponentfilter) | - |
+| `node_descriptor_component_filters` | repeated [`NodeDescriptorFirmwareObjectComponentFilter`](types-rack-manager.md#nodedescriptorfirmwareobjectcomponentfilter) | Supplements component_filters; an enum-keyed filter wins for the same node type. |
+| `object_id` | `string` | - |
+
+### CompareFirmwareObjectByPLDMResponse
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `response` | [`NodeBatchResponse`](types-rack-manager.md#nodebatchresponse) | RPC execution success, not version compliance |
+| `object_id` | `string` | - |
+| `matched` | `bool` | All requested nodes succeeded and their native matched values are true. False for an empty node set. Does not assert complete package coverage. |
+| `nodes` | repeated [`NodePLDMComparison`](types-rack-manager.md#nodepldmcomparison) | - |
+
 ### CompareFirmwareObjectRequest
 
 CompareFirmwareObjectRequest compares a proposed firmware object with caller-supplied nodes.
@@ -341,6 +398,8 @@ CompareFirmwareObjectRequest compares a proposed firmware object with caller-sup
 | `nodes` | [`NodeSet`](types-rack-manager.md#nodeset) | Caller-supplied node connection details. A concrete NodeInfo.type takes precedence; NodeInfo.node_descriptor is used to resolve the node type when type is unspecified. |
 | `component_filters` | map of `int32` to [`FirmwareObjectComponentFilter`](types-rack-manager.md#firmwareobjectcomponentfilter) | If non-empty, compare only listed node types and components. An empty component list for a listed node type selects all eligible components. |
 | `node_descriptor_component_filters` | repeated [`NodeDescriptorFirmwareObjectComponentFilter`](types-rack-manager.md#nodedescriptorfirmwareobjectcomponentfilter) | Descriptor filters are resolved to node types and supplement component_filters. A component_filters entry wins when both selectors resolve to the same node type. |
+| `object_id` | `string` | Exactly one of config_json or object_id is required. Stored objects need not have downloaded artifacts. Unscoped GPU applicability can require reading or downloading the selected PLDM package; unreadable packages yield UNVERIFIED GPU rows. Prepared cached packages are reused subject to hash policy. |
+| `inventory_components` | repeated `string` | Optional exact manifest component names, inventory IDs, or full inventory URIs. Case-insensitive; no substring matching. Applied within the package selection above. Every selector must match, or the node comparison fails. |
 
 ### CompareFirmwareObjectResponse
 
@@ -375,7 +434,7 @@ ConfigureScaleUpFabricManagerRequest performs complete ScaleUpFabricManager setu
 | Field | Type | Description |
 | --- | --- | --- |
 | `node` | [`NodeInfo`](types-rack-manager.md#nodeinfo) | Target switch identity and direct connection information |
-| `topology_type` | `string` | Topology to be set for ScaleUpFabric |
+| `topology_type` | `string` | Topology to be set for ScaleUpFabric. Required, and the reserved value "unknown" is rejected. The value is written verbatim into a fabric manager configuration file, so it must be a single unquoted literal: no control characters and none of the characters \ ' " # ; . Unlike rack_manager_v2.ScaleUpFabricConfig.topology_type, this field is not trimmed, so surrounding whitespace is rejected rather than removed. Requests that violate any of these rules are refused before the switch is contacted. |
 | `domain` | optional `string` | Optional site selector; defaults to --default-switch-domain when unset. |
 
 ### ConfigureScaleUpFabricManagerResponse
@@ -539,6 +598,8 @@ FirmwareManifestComponentComparison compares one manifest component with live in
 | `target` | `string` | Matching Redfish or logical firmware target |
 | `reason` | `string` | Human-readable explanation for non-matched results |
 | `sku_id` | `string` | Optional manifest SKU used to disambiguate fungible components |
+| `inventory_path` | `string` | Exact installed Redfish inventory URI or host device path; not a flash target |
+| `bundle` | `string` | Parent manifest component (e.g. BMC or HMC), separate from the installed instance |
 
 ### FirmwareObject
 
@@ -554,6 +615,7 @@ FirmwareObject is a managed firmware object catalog entry.
 | `metadata` | [`FirmwareObjectMetadata`](types-rack-manager.md#firmwareobjectmetadata) | - |
 | `hardware_type` | `string` | Hardware class this object applies to. Defaults are scoped by this value. |
 | `is_default` | `bool` | - |
+| `artifact_status` | [`FirmwareObjectArtifactStatus`](types-rack-manager.md#firmwareobjectartifactstatus) | - |
 
 ### FirmwareObjectArtifact
 
@@ -565,6 +627,17 @@ FirmwareObjectArtifact describes the local artifact RMS resolved for a component
 | `filename` | `string` | Cached artifact filename |
 | `target` | `string` | Firmware target RMS passes to the node update API |
 | `bundle` | `string` | Source bundle/package label for this artifact |
+
+### FirmwareObjectArtifactStatus
+
+Reports the total and successfully downloaded artifact counts, overall preparation state, and any current errors
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `state` | [`FirmwareObjectPreparationState`](types-rack-manager.md#firmwareobjectpreparationstate) | - |
+| `total_artifacts` | `uint32` | Number of eligible downloadable artifact references. |
+| `downloaded_artifacts` | `uint32` | Number successfully downloaded, validated, and cached. |
+| `error_summary` | `string` | Current preparation errors; empty when none. |
 
 ### FirmwareObjectComponent
 
@@ -676,32 +749,6 @@ GetConfigureSwitchCertificateJobStatusResponse returns the current state of a sw
 | `message` | `string` | Human-readable progress description |
 | `rack_id` | `string` | Rack ID associated with this job |
 | `node_id` | `string` | Node ID associated with this job; empty for parent jobs |
-| `error_message` | `string` | Error details if job failed |
-| `result_json` | `string` | JSON with detailed result data (populated on completion) |
-| `created_at` | `google.protobuf.Timestamp` | Time when job was created |
-| `updated_at` | `google.protobuf.Timestamp` | Time when job was last updated |
-
-### GetFirmwareJobStatusRequest
-
-GetFirmwareJobStatusRequest queries the status of an asynchronous firmware job.
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `job_id` | `string` | Job ID returned from UpdateFirmware or BatchUpdateFirmwareByNodeType |
-
-### GetFirmwareJobStatusResponse
-
-GetFirmwareJobStatusResponse returns the current state of a firmware job.
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `status` | [`ReturnCode`](types-rack-manager.md#returncode) | RETURN_CODE_SUCCESS if job found, RETURN_CODE_FAILURE if job_id not found |
-| `job_id` | `string` | Echoed job ID |
-| `job_state` | [`FirmwareJobState`](types-rack-manager.md#firmwarejobstate) | Current state of the firmware job |
-| `state_description` | `string` | Human-readable description of current state (e.g., "Installing firmware") |
-| `rack_id` | `string` | Rack ID associated with this job |
-| `node_id` | `string` | Node ID associated with this job |
-| `error_code` | [`FirmwareUpdateError`](types-rack-manager.md#firmwareupdateerror) | Error code if job failed |
 | `error_message` | `string` | Error details if job failed |
 | `result_json` | `string` | JSON with detailed result data (populated on completion) |
 | `created_at` | `google.protobuf.Timestamp` | Time when job was created |
@@ -895,13 +942,22 @@ GetVersionResponse reports server version information.
 | --- | --- | --- |
 | `version` | `string` | - |
 
+### HaConfig
+
+HaConfig requests NMX-C high availability (HA) for a fabric. RMS assigns each switch's HA role (PRIMARY or STANDBY) itself; callers choose only the strategy.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `selection_strategy` | [`HaSelectionStrategy`](types-rack-manager.md#haselectionstrategy) | How RMS selects the quorum of PRIMARY switches. |
+| `size` | `uint32` | NVOS cluster size: the number of PRIMARY switches. Must be 3 to 255. |
+
 ### InspectScaleUpFabricsRequest
 
 Live inspection uses caller-supplied inventory, without desired settings or job history.
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `nodes` | [`NodeSet`](types-rack-manager.md#nodeset) | Include the switches to inspect and, optionally, compute trays to identify in the results. At least one switch is required. Node IDs must be nonempty and unique. RMS uses NodeInfo.type when set to a value other than NODE_TYPE_UNSPECIFIED. Otherwise, RMS uses node_descriptor to identify the node's role. Unknown or unsupported node roles are rejected. Each switch needs host_endpoint and credentials. Each compute entry represents one tray and needs bmc_endpoint and credentials to read chassis and tray positions. RMS reads compute BMCs for discovery; it does not configure compute hosts. Without compute entries, RMS cannot match observed computes to caller node IDs. Unresolved nodes are reported as collection errors rather than silently omitted. |
+| `nodes` | [`NodeSet`](types-rack-manager.md#nodeset) | Include the switches to inspect and, optionally, compute trays to identify in the results. At least one switch is required. Node IDs must be nonempty and unique. RMS uses NodeInfo.type when set to a value other than NODE_TYPE_UNSPECIFIED. Otherwise, RMS uses node_descriptor to identify the node's role. Unknown or unsupported node roles are rejected. Each switch needs host_endpoint and credentials. Each compute entry represents one tray and needs bmc_endpoint and credentials to read chassis and tray positions. RMS reads compute BMCs for discovery; it does not configure compute hosts. Compute entries are optional. Without them, RMS does not match GPU observations to caller node IDs. Those GPUs appear in each fabric's unassociated_devices; omitting compute entries is not an error. When compute entries are supplied, failed or ambiguous matches appear in inspection_errors or discovery_errors. |
 | `domain` | optional `string` | Selects the CA and RMS client credentials for all switches in this request. If omitted, RMS uses --default-switch-domain. TLS server-name verification uses each endpoint's identity or the configured DNS override, not this value. |
 
 ### InspectScaleUpFabricsResponse
@@ -934,6 +990,22 @@ The detailed status of a Job
 | `created_at` | `google.protobuf.Timestamp` | Time when job was created |
 | `updated_at` | `google.protobuf.Timestamp` | Time when job was last updated |
 
+### JobSummary
+
+Lightweight discovery record. Use GetJobStatus for detailed errors, results and child IDs.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `job_id` | `string` | ID to pass to GetJobStatus. |
+| `parent_job_id` | optional `string` | For a batch child, the ID used to poll the whole batch. |
+| `workflow_type` | [`WorkflowType`](types-rack-manager.md#workflowtype) | Workflow that created this job. |
+| `execution_state` | [`JobExecutionState`](types-rack-manager.md#jobexecutionstate) | - |
+| `state_description` | `string` | - |
+| `rack_id` | `string` | Empty if not associated with one rack. |
+| `node_id` | `string` | Empty if not associated with one node. |
+| `created_at` | `google.protobuf.Timestamp` | - |
+| `updated_at` | `google.protobuf.Timestamp` | - |
+
 ### ListFirmwareObjectsRequest
 
 | Field | Type | Description |
@@ -946,6 +1018,27 @@ The detailed status of a Job
 | Field | Type | Description |
 | --- | --- | --- |
 | `objects` | repeated [`FirmwareObject`](types-rack-manager.md#firmwareobject) | - |
+
+### ListJobsRequest
+
+Set any combination of rack ID, node ID and workflow type. IDs match the job's own IDs exactly.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `rack_id` | `string` | Empty means any rack. |
+| `node_id` | `string` | Empty means any node, including rack-scoped jobs. |
+| `page_size` | `uint32` | Number of summaries per page. Zero uses 100. Values above 500 use 500. |
+| `page_token` | `string` | Opaque next_page_token from the same RPC and filters; omit for the first page. |
+| `workflow_type` | [`WorkflowType`](types-rack-manager.md#workflowtype) | Unspecified matches every workflow type. |
+
+### ListJobsResponse
+
+One row per matching job, newest creation first, then descending job ID for ties.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `jobs` | repeated [`JobSummary`](types-rack-manager.md#jobsummary) | May be empty. Each page reflects current state. |
+| `next_page_token` | `string` | Empty on the last page. |
 
 ### ListNodeDeviceInfoByNodeTypeRequest
 
@@ -1171,6 +1264,14 @@ NodeOperationStats reports aggregate node counts for batch-like RPCs.
 | `successful_nodes` | `uint32` | Number of nodes successfully processed |
 | `failed_nodes` | `uint32` | Number of nodes that failed |
 
+### NodePLDMComparison
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `node_id` | `string` | - |
+| `matched` | `bool` | Native NVFWUPD semantics: no detected mismatches. May be true even when some/all rows are unverified; inspect details.all_targets_matched and rows. |
+| `details` | [`PLDMComparisonDetails`](types-rack-manager.md#pldmcomparisondetails) | - |
+
 ### NodePowerState
 
 NodePowerState pairs a node identifier with its current power state.
@@ -1206,6 +1307,41 @@ OperationResponse reports the common result shape for simple RPCs.
 | `status` | [`ReturnCode`](types-rack-manager.md#returncode) | RETURN_CODE_SUCCESS if operation completed, RETURN_CODE_FAILURE otherwise |
 | `message` | `string` | Human-readable status or error message |
 
+### PLDMComparisonDetails
+
+Structured native NVFWUPD details, not a JSON-encoded string.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `status` | `string` | matched, mismatch, or unverified |
+| `all_targets_matched` | `bool` | - |
+| `reason` | `string` | - |
+| `packages` | repeated `string` | - |
+| `package_parse_errors` | repeated [`PLDMPackageParseError`](types-rack-manager.md#pldmpackageparseerror) | - |
+| `comparable_components` | `uint32` | - |
+| `components` | repeated [`PLDMComponentComparison`](types-rack-manager.md#pldmcomponentcomparison) | - |
+| `mismatches` | repeated [`PLDMComponentComparison`](types-rack-manager.md#pldmcomponentcomparison) | - |
+
+### PLDMComponentComparison
+
+Native package comparison row. Inventory drives the rows; package components absent from inventory are not necessarily reported. No update target is inferred.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `name` | `string` | - |
+| `inventory_path` | `string` | - |
+| `system_version` | `string` | - |
+| `package_version` | `string` | - |
+| `status` | `string` | Native values: matched, mismatched, unverified |
+| `reason` | `string` | - |
+
+### PLDMPackageParseError
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `firmware_file` | `string` | - |
+| `message` | `string` | - |
+
 ### PushSwitchFirmwareRequest
 
 PushSwitchFirmware request/response
@@ -1228,7 +1364,7 @@ PushSwitchFirmware request/response
 
 ### ScaleUpFabricComponentStatus
 
-Independently sampled NMX-C indicators for one observed fabric. ABNORMAL takes precedence over UNKNOWN, then NORMAL. Empty evidence is UNKNOWN. Individual raw device and port states are not included.
+Independently sampled NMX-C indicators for one observed fabric. ABNORMAL takes precedence over UNKNOWN, then NORMAL. Empty evidence is UNKNOWN. Supporting observations appear in nodes and unassociated_devices.
 
 | Field | Type | Description |
 | --- | --- | --- |
@@ -1236,6 +1372,18 @@ Independently sampled NMX-C indicators for one observed fabric. ABNORMAL takes p
 | `compute` | [`ScaleUpFabricReportedStatus`](types-rack-manager.md#scaleupfabricreportedstatus) | GPU and compute-node indicators from GetTopologyInfo and GetComputeNodeInfoList; these describe fabric participation, not host operating-system status. |
 | `switches` | [`ScaleUpFabricReportedStatus`](types-rack-manager.md#scaleupfabricreportedstatus) | Device and switch-node indicators from GetTopologyInfo and GetSwitchNodeInfoList. |
 | `links` | [`ScaleUpFabricReportedStatus`](types-rack-manager.md#scaleupfabricreportedstatus) | Operational port indicators from GetTopologyInfo. Administratively down ports and ports outside the scale-up data path do not contribute. |
+
+### ScaleUpFabricDeviceObservation
+
+One controller-reported device. Multiple devices can belong to the same node. Observed faults belong in status and status_reason, not inspection_errors.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `device_id` | `string` | Opaque controller-reported ID scoped to this fabric observation. Empty when unavailable; not a caller node ID, management address, or NVUE interface name. |
+| `kind` | [`ScaleUpFabricDeviceKind`](types-rack-manager.md#scaleupfabricdevicekind) | - |
+| `status` | [`ScaleUpFabricReportedStatus`](types-rack-manager.md#scaleupfabricreportedstatus) | Sampled device status. Node and port indicators are reported separately; all applicable indicators contribute to the parent node's status. |
+| `status_reason` | `string` | Explanation of status, such as a reported fault or missing data. Text is not a stable code. Empty means no explanation was supplied. |
+| `ports` | repeated [`ScaleUpFabricPortObservation`](types-rack-manager.md#scaleupfabricportobservation) | Ports reported for this device. An empty list does not prove that the device has no ports. Listed ports do not confirm complete physical connectivity. |
 
 ### ScaleUpFabricInspectionError
 
@@ -1252,13 +1400,62 @@ Observed node associations and component status sampled from one controller. The
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `switch_node_ids` | repeated `string` | Caller node IDs resolved from live topology and discovered physical identities. Lists are sorted and deduplicated; inspection_errors explain unresolved associations. |
+| `switch_node_ids` | repeated `string` | Caller node IDs matched using live topology and discovered physical identities. Lists are sorted and deduplicated. inspection_errors explain failed or ambiguous matches. compute_node_ids is empty when no compute entries were supplied. |
 | `compute_node_ids` | repeated `string` | - |
 | `primary_switch_node_id` | `string` | Switch whose enabled controller was inspected. |
 | `status` | [`ScaleUpFabricReportedStatus`](types-rack-manager.md#scaleupfabricreportedstatus) | NORMAL requires a configured control plane, NORMAL components, and complete, unambiguous collection. A failed control plane or ABNORMAL component yields ABNORMAL; incomplete evidence otherwise yields UNKNOWN. No communication or bandwidth test is performed. |
 | `control_plane_state` | [`ScaleUpFabricControlPlaneState`](types-rack-manager.md#scaleupfabriccontrolplanestate) | - |
 | `component_status` | [`ScaleUpFabricComponentStatus`](types-rack-manager.md#scaleupfabriccomponentstatus) | Independent sampled component indicators. |
 | `inspection_errors` | repeated [`ScaleUpFabricInspectionError`](types-rack-manager.md#scaleupfabricinspectionerror) | Failed reads and interpretation errors, not successfully observed ABNORMAL states. |
+| `nodes` | repeated [`ScaleUpFabricNodeObservation`](types-rack-manager.md#scaleupfabricnodeobservation) | Observations grouped by caller node ID, with 1 entry per matched node. Each entry contains the node's GPUs or switch ASICs and their ports. Older servers or failed reads may omit entries, so an empty list does not prove that no nodes exist. These are observed nodes, not expected inventory. |
+| `status_reason` | `string` | Explanation of status, including controller or node conditions that have no device observation. Text is not a stable code. Empty means no explanation was supplied, not that the fabric is NORMAL. |
+| `unassociated_devices` | repeated [`ScaleUpFabricDeviceObservation`](types-rack-manager.md#scaleupfabricdeviceobservation) | Devices not matched to a caller node, including GPUs when compute entries were omitted. Each device appears here or under nodes, not both. Device and port observations are retained when no node match is available. |
+
+### ScaleUpFabricLinkConfig
+
+Applies the same administrative state to a list of interfaces on one switch.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `interface_ids` | repeated `string` | Supply at least 1 exact interface name supported by the target switch. BatchGetScaleUpFabricLinkConfig returns these names in interface_id. Empty names and range expressions are invalid. |
+| `state` | [`ScaleUpFabricLinkState`](types-rack-manager.md#scaleupfabriclinkstate) | Administrative state to apply to every interface in interface_ids. Must be UP or DOWN; UNSPECIFIED and unrecognized values are invalid. |
+
+### ScaleUpFabricLinkStatus
+
+Reports the administrative state currently applied to a link interface.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `interface_id` | `string` | Exact switch interface name. Use this value in ScaleUpFabricLinkConfig.interface_ids to change its administrative state. |
+| `state` | [`ScaleUpFabricLinkState`](types-rack-manager.md#scaleupfabriclinkstate) | UNSPECIFIED means the state could not be determined. |
+
+### ScaleUpFabricNodeObservation
+
+One caller-supplied compute or switch node observed in this fabric.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `node_id` | `string` | Nonempty node ID from the request, also listed in compute_node_ids or switch_node_ids. Device IDs are not substituted for caller node IDs. |
+| `status` | [`ScaleUpFabricReportedStatus`](types-rack-manager.md#scaleupfabricreportedstatus) | Combined status of this node, its devices, and ports counted in link status. ABNORMAL takes precedence over UNKNOWN, then NORMAL. Without evidence, status is UNKNOWN. Excluded ports do not contribute. No communication or bandwidth test is performed. |
+| `status_reason` | `string` | Explanation of status, such as a reported fault or missing data. Text is not a stable code. Empty does not mean that the node is NORMAL. |
+| `devices` | repeated [`ScaleUpFabricDeviceObservation`](types-rack-manager.md#scaleupfabricdeviceobservation) | GPUs or switch ASICs matched to this node. A node can contain multiple devices; an empty list does not prove that the node has no devices. |
+
+### ScaleUpFabricPortObservation
+
+One device's port observation, not a verified end-to-end link. Port-type and state strings contain the source enum label when recognized, or its decimal number when unrecognized. Empty means no value was collected. An UNKNOWN source label remains an unknown observation.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `port_number` | optional `uint64` | Source-reported port number within the containing device, not its tray. Unset means unavailable; no translation to an NVUE interface name is implied. |
+| `port_type` | `string` | - |
+| `administrative_state` | `string` | - |
+| `physical_state` | `string` | - |
+| `logical_state` | `string` | - |
+| `peer_device_id` | `string` | Reported peer's device_id in this fabric. Empty means unavailable, not disconnected. The peer need not have its own observation in a partial result. |
+| `peer_port_number` | optional `uint64` | Reported number within the peer device. Unset means unavailable. A reported peer does not confirm that both endpoints agree on the connection. |
+| `status` | [`ScaleUpFabricReportedStatus`](types-rack-manager.md#scaleupfabricreportedstatus) | Port indicator used by component_status.links when included_in_link_status is true. UNKNOWN when excluded; exclusion does not make fabric status UNKNOWN. |
+| `status_reason` | `string` | Explanation of status or why the port was excluded from link status. Text is not a stable code. Empty means no explanation was supplied. |
+| `included_in_link_status` | `bool` | Whether this port contributes to component_status.links. Administratively DOWN ports and ports outside the scale-up data path are excluded but remain visible. |
 
 ### ScaleUpFabricServiceStatusEntry
 
@@ -1271,7 +1468,7 @@ ScaleUpFabricServiceStatusEntry stores per-switch status keyed by node_id.
 
 ### ScaleUpFabricStaticConfig
 
-ScaleUpFabricStaticConfig is a single fabric manager static configuration entry, identified by the config file it lives in and the key within that file. It is shared by requests and status, so value is the desired value in a rack_manager_v2.ScaleUpFabricConfig and the observed value in a ScaleUpFabricStatus.
+ScaleUpFabricStaticConfig is a single fabric manager static configuration entry, identified by the config file it lives in and the key within that file. It is shared by requests and status, so value is the desired value in a rack_manager_v2.ScaleUpFabricConfig and the observed value in a ScaleUpFabricStatus. Syntax requirements apply only on the request side; see rack_manager_v2.ScaleUpFabricConfig.extra_static_configs. Observed entries report whatever the fabric manager holds and are not constrained by those rules.
 
 | Field | Type | Description |
 | --- | --- | --- |
@@ -1288,6 +1485,24 @@ ScaleUpFabricStatus reports the observed scale-up fabric configuration as read b
 | `topology_type` | `string` | Topology type currently configured for the scale-up fabric. |
 | `extra_static_configs` | repeated [`ScaleUpFabricStaticConfig`](types-rack-manager.md#scaleupfabricstaticconfig) | All observed static configuration entries except the topology entry represented by topology_type above. |
 | `switches` | repeated [`ScaleUpFabricSwitchStatus`](types-rack-manager.md#scaleupfabricswitchstatus) | Per-switch observed state across the fabric: which switch runs the fabric manager (the primary), each switch's enabled/disabled state, and fabric manager status. Lets a caller see membership and whether any switch is out of sync. |
+
+### ScaleUpFabricSwitchLinkConfig
+
+Desired link settings for one switch. Unselected applied link states remain unchanged.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `node` | [`NodeInfo`](types-rack-manager.md#nodeinfo) | Required target switch identity and direct connection information. |
+| `links` | repeated [`ScaleUpFabricLinkConfig`](types-rack-manager.md#scaleupfabriclinkconfig) | Supply at least 1 entry. Use separate entries for different states. Each interface name may appear only once, within an entry or across entries for this switch, even when the requested states match. |
+
+### ScaleUpFabricSwitchLinkStatus
+
+All supported fabric link interfaces on one switch, in deterministic order.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `node_id` | `string` | Caller-supplied switch node ID. |
+| `links` | repeated [`ScaleUpFabricLinkStatus`](types-rack-manager.md#scaleupfabriclinkstatus) | - |
 
 ### ScaleUpFabricSwitchStatus
 
@@ -1413,7 +1628,7 @@ UpdateFirmwareResponse reports the firmware update result.
 | `status` | [`ReturnCode`](types-rack-manager.md#returncode) | RETURN_CODE_SUCCESS if update completed, RETURN_CODE_FAILURE otherwise |
 | `message` | `string` | Human-readable status or error message |
 | `error_code` | [`FirmwareUpdateError`](types-rack-manager.md#firmwareupdateerror) | Detailed error code for troubleshooting |
-| `job_id` | `string` | Job ID for async operations (use with GetFirmwareJobStatus to track progress) |
+| `job_id` | `string` | Job ID for async operations (use with GetJobStatus to track progress) |
 
 ### UpdateNodeRequest
 
@@ -1494,17 +1709,16 @@ FirmwareComparisonStatus describes one installed-to-proposed version comparison.
 | `FIRMWARE_COMPARISON_STATUS_MISSING` | 3 | - |
 | `FIRMWARE_COMPARISON_STATUS_UNVERIFIED` | 4 | - |
 
-### FirmwareJobState
+### FirmwareObjectPreparationState
 
-FirmwareJobState represents the lifecycle state of an asynchronous firmware job. Deprecated: Use the equivalent and binary compatible JobState definition
+Indicates whether artifact preparation is in progress, ready, failed, or unspecified.
 
 | Value | Number | Description |
 | --- | --- | --- |
-| `FIRMWARE_JOB_STATE_UNSPECIFIED` | 0 | Server left the job state unset or at the proto3 default |
-| `FIRMWARE_JOB_STATE_QUEUED` | 1 | Job has been created and is waiting to start |
-| `FIRMWARE_JOB_STATE_RUNNING` | 2 | Job is actively executing |
-| `FIRMWARE_JOB_STATE_COMPLETED` | 3 | Job finished successfully |
-| `FIRMWARE_JOB_STATE_FAILED` | 4 | Job finished with an error |
+| `UNSPECIFIED` | 0 | - |
+| `PREPARING` | 1 | - |
+| `READY` | 2 | - |
+| `FAILED` | 3 | - |
 
 ### FirmwareUpdateError
 
@@ -1526,6 +1740,17 @@ FirmwareUpdateError provides detailed error codes for firmware update operations
 | `FIRMWARE_UPDATE_ERROR_TASK_EXCEPTION` | 11 | Exception in task monitoring |
 | `FIRMWARE_UPDATE_ERROR_UNKNOWN` | 12 | Unknown or unclassified error |
 | `FIRMWARE_UPDATE_ERROR_UPDATE_IN_PROGRESS` | 13 | The node already has an active firmware update. |
+
+### HaSelectionStrategy
+
+Strategy RMS uses to choose the NMX-C high-availability (HA) quorum.
+
+| Value | Number | Description |
+| --- | --- | --- |
+| `HA_SELECTION_STRATEGY_UNSPECIFIED` | 0 | Not set; rejected when HaConfig is present. |
+| `HA_SELECTION_STRATEGY_DEFAULT` | 1 | PRIMARY switches are the switches at tray index 0. |
+| `HA_SELECTION_STRATEGY_DIAGONAL_PER_RACK` | 2 | One PRIMARY per rack, chosen in a diagonal pattern across racks. |
+| `HA_SELECTION_STRATEGY_SINGLE_RACK` | 3 | All PRIMARY switches come from the same rack. |
 
 ### JobError
 
@@ -1592,6 +1817,7 @@ PowerOperation defines the power control actions for individual nodes.
 | `POWER_OPERATION_GRACEFUL_SHUTDOWN` | 6 | Redfish ResetType GracefulShutdown |
 | `POWER_OPERATION_GRACEFUL_RESTART` | 7 | Redfish ResetType GracefulRestart |
 | `POWER_OPERATION_FORCE_RESTART` | 8 | Redfish ResetType ForceRestart |
+| `POWER_OPERATION_AUX_POWER_CYCLE` | 9 | Cycle the tray's AC power through its BMC (compute and switch only). |
 
 ### ReturnCode
 
@@ -1612,6 +1838,26 @@ Configuration state reported by NMX-C, not compared with caller intent.
 | `SCALE_UP_FABRIC_CONTROL_PLANE_STATE_UNKNOWN` | 0 | No configured or failed state was established. |
 | `SCALE_UP_FABRIC_CONTROL_PLANE_STATE_CONFIGURED` | 1 | NMX-C reports CONFIGURED, not a match to requested settings. |
 | `SCALE_UP_FABRIC_CONTROL_PLANE_STATE_FAILED` | 2 | NMX-C reports a control-plane timeout or error. |
+
+### ScaleUpFabricDeviceKind
+
+Device category within the controller's topology, not the caller node's type.
+
+| Value | Number | Description |
+| --- | --- | --- |
+| `SCALE_UP_FABRIC_DEVICE_KIND_UNKNOWN` | 0 | Device category was not established. |
+| `SCALE_UP_FABRIC_DEVICE_KIND_GPU` | 1 | An individual GPU. |
+| `SCALE_UP_FABRIC_DEVICE_KIND_SWITCH` | 2 | An individual switch ASIC. |
+
+### ScaleUpFabricLinkState
+
+Administrative state requested for a link or reported by a switch.
+
+| Value | Number | Description |
+| --- | --- | --- |
+| `SCALE_UP_FABRIC_LINK_STATE_UNSPECIFIED` | 0 | Administrative state is unknown; invalid in set requests. |
+| `SCALE_UP_FABRIC_LINK_STATE_UP` | 1 | Link is administratively enabled. |
+| `SCALE_UP_FABRIC_LINK_STATE_DOWN` | 2 | Link is administratively disabled. |
 
 ### ScaleUpFabricReportedStatus
 
@@ -1649,3 +1895,21 @@ SwitchService identifies a switch service whose mTLS state should be managed.
 | `SWITCH_SERVICE_SCALE_UP_FABRIC_TELEMETRY` | 2 | Scale-up fabric telemetry service |
 | `SWITCH_SERVICE_SCALE_UP_FABRIC_MANAGER` | 3 | Scale-up fabric manager service |
 | `SWITCH_SERVICE_SCALE_UP_FABRIC_TELEMETRY_INTERFACE` | 4 | Scale-up fabric telemetry interface service |
+
+### WorkflowType
+
+Public workflow classifications for job discovery.
+
+| Value | Number | Description |
+| --- | --- | --- |
+| `WORKFLOW_TYPE_UNSPECIFIED` | 0 | Matches every workflow when used as a filter. |
+| `WORKFLOW_TYPE_FIRMWARE_UPDATE` | 1 | - |
+| `WORKFLOW_TYPE_SWITCH_CERTIFICATE` | 2 | - |
+| `WORKFLOW_TYPE_SWITCH_MTLS_DISABLE` | 3 | - |
+| `WORKFLOW_TYPE_SWITCH_SDN_FACTORY_DEFAULT_RESET` | 4 | - |
+| `WORKFLOW_TYPE_SWITCH_FACTORY_DEFAULT_RESET` | 5 | - |
+| `WORKFLOW_TYPE_SWITCH_SYSTEM_PASSWORD_UPDATE` | 6 | - |
+| `WORKFLOW_TYPE_SWITCH_SYSTEM_IMAGE_UPDATE` | 7 | - |
+| `WORKFLOW_TYPE_CONFIGURE_SCALE_UP_FABRIC_MANAGER_V2` | 8 | - |
+| `WORKFLOW_TYPE_COLD_REBOOT_SEQUENCE` | 9 | - |
+| `WORKFLOW_TYPE_SYSTEM_VALIDATION` | 10 | - |

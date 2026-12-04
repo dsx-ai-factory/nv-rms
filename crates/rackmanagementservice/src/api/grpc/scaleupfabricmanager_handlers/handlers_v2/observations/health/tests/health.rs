@@ -27,7 +27,7 @@ async fn partial_topology_retains_identified_node_failures_without_trusting_plac
 
         switches.node_info_list[0].node_health = raw;
 
-        switches.node_info_list.push(nmx::NmxSwitchNodeInfo {
+        switches.node_info_list.push(nmx::SwitchNodeInfo {
             node_health: 2,
             ..Default::default()
         });
@@ -36,7 +36,7 @@ async fn partial_topology_retains_identified_node_failures_without_trusting_plac
 
         computes.node_info_list[0].node_health = raw;
 
-        computes.node_info_list.push(nmx::NmxComputeNodeInfo {
+        computes.node_info_list.push(nmx::ComputeNodeInfo {
             node_health: 2,
             ..Default::default()
         });
@@ -64,7 +64,7 @@ async fn omitted_unhealthy_node_rows_override_other_healthy_topology_devices() {
 
     let mut client = healthy_client();
 
-    let omitted_location = nmx::NmxLocationInfo {
+    let omitted_location = nmx::LocationInfo {
         chassis_serial_number: "rack-A01".into(),
         tray_index: 9,
         ..Default::default()
@@ -72,7 +72,7 @@ async fn omitted_unhealthy_node_rows_override_other_healthy_topology_devices() {
 
     scripted_response_mut(&mut client.compute_node_results)
         .node_info_list
-        .push(nmx::NmxComputeNodeInfo {
+        .push(nmx::ComputeNodeInfo {
             loc: Some(omitted_location.clone()),
             node_health: 2,
             ..Default::default()
@@ -80,7 +80,7 @@ async fn omitted_unhealthy_node_rows_override_other_healthy_topology_devices() {
 
     scripted_response_mut(&mut client.switch_node_results)
         .node_info_list
-        .push(nmx::NmxSwitchNodeInfo {
+        .push(nmx::SwitchNodeInfo {
             loc: Some(omitted_location),
             node_health: 2,
             ..Default::default()
@@ -101,11 +101,11 @@ async fn configured_controller_does_not_hide_unhealthy_gpu_switch_and_links() {
 
     for device in &mut topology.device_topo_info {
         match device.device.as_mut().unwrap() {
-            nmx::nmx_device_topo_info::Device::SwitchTopoInfo(switch) => {
+            nmx::device_topo_info::Device::SwitchTopoInfo(switch) => {
                 switch.device_health = 2;
                 switch.port_topo_info.first_mut().unwrap().logical_state = 1;
             }
-            nmx::nmx_device_topo_info::Device::GpuTopoInfo(gpu) => gpu.device_health = 3,
+            nmx::device_topo_info::Device::GpuTopoInfo(gpu) => gpu.device_health = 3,
         }
     }
 
@@ -169,11 +169,11 @@ async fn unknown_raw_states_stay_unknown_and_unhealthy_overrides_unknown() {
 
     for device in &mut topology.device_topo_info {
         let ports = match device.device.as_mut().unwrap() {
-            nmx::nmx_device_topo_info::Device::SwitchTopoInfo(switch) => {
+            nmx::device_topo_info::Device::SwitchTopoInfo(switch) => {
                 switch.device_health = 999;
                 &mut switch.port_topo_info
             }
-            nmx::nmx_device_topo_info::Device::GpuTopoInfo(gpu) => {
+            nmx::device_topo_info::Device::GpuTopoInfo(gpu) => {
                 gpu.device_health = 999;
                 &mut gpu.port_topo_info
             }
@@ -279,12 +279,12 @@ async fn missing_topology_preserves_node_failures_without_reporting_healthy_link
             computes.node_info_list.push(compute);
 
             // A failure without a physical identity is not an observed node.
-            switches.node_info_list.push(nmx::NmxSwitchNodeInfo {
+            switches.node_info_list.push(nmx::SwitchNodeInfo {
                 node_health: 2,
                 ..Default::default()
             });
 
-            computes.node_info_list.push(nmx::NmxComputeNodeInfo {
+            computes.node_info_list.push(nmx::ComputeNodeInfo {
                 node_health: 2,
                 ..Default::default()
             });
@@ -355,10 +355,10 @@ async fn missing_node_health_reads_are_unavailable_and_unhealthy_devices_take_pr
 
         for device in &mut topology.device_topo_info {
             match device.device.as_mut().unwrap() {
-                nmx::nmx_device_topo_info::Device::SwitchTopoInfo(switch) => {
+                nmx::device_topo_info::Device::SwitchTopoInfo(switch) => {
                     switch.device_health = device_health
                 }
-                nmx::nmx_device_topo_info::Device::GpuTopoInfo(gpu) => {
+                nmx::device_topo_info::Device::GpuTopoInfo(gpu) => {
                     gpu.device_health = device_health
                 }
             }

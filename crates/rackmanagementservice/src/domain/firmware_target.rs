@@ -3,6 +3,8 @@
 
 //! Resolved firmware destinations, distinct from logical component identity.
 
+use std::sync::Arc;
+
 use serde_json::{Map, Value};
 
 use super::redfish_path::RedfishPath;
@@ -30,4 +32,6 @@ pub struct FirmwareTargetResolution {
     pub update_parameters: Option<Map<String, Value>>,
     /// Configured multipart OemParameters; absence omits the multipart field.
     pub oem_parameters: Option<Map<String, Value>>,
+    /// Inventory members pending activation, set only on post-activation verification copies.
+    pub post_activation_excluded_inventory: Arc<[RedfishPath]>,
 }

@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+use crate::domain::log_collection::LogCollectionAttempt;
 use std::fmt;
 use std::future::Future;
 use std::ops::Deref;
@@ -75,8 +76,24 @@ impl<D: JobDomain> JobHandle<D> {
         mut self,
         metadata: serde_json::Map<String, serde_json::Value>,
     ) -> Self {
-        self.result_metadata.extend(metadata);
+        self.extend_result_metadata(metadata);
         self
+    }
+
+    /// Adds terminal result metadata while the job is still running.
+    ///
+    /// The registry keeps the resulting shutdown failure, so a forced shutdown that
+    /// seals the job before this handle finishes still includes the metadata.
+    pub(crate) fn extend_result_metadata(
+        &mut self,
+        metadata: serde_json::Map<String, serde_json::Value>,
+    ) {
+        self.result_metadata.extend(metadata);
+
+        let shutdown = self.failure_with_metadata(D::shutdown_failure());
+
+        self.registry
+            .set_shutdown_result(&self.job_id, shutdown.result_json);
     }
 
     fn result_with_metadata(&self, result_json: String) -> String {
@@ -119,6 +136,12 @@ impl<D: JobDomain> JobHandle<D> {
     /// Returns this job's cooperative cancellation token.
     pub fn cancellation_token(&self) -> CancellationToken {
         self.cancellation_token.clone()
+    }
+
+    /// Adds what a collection point of the job gave. A job that has ended
+    /// takes none.
+    pub fn add_log_collection(&self, attempt: LogCollectionAttempt) {
+        self.registry.add_log_collection(&self.job_id, attempt);
     }
 
     /// Updates the visible progress message when the job is still active.

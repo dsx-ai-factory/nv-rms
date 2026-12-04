@@ -64,6 +64,49 @@ pub(super) fn project_observation(
             observed.inspection_errors = read_errors(reads.into_iter());
             observed.status = fabric_status(&observed, complete).into();
 
+            // Read errors explain incomplete samples even when no topology was returned.
+            let mut reasons: BTreeSet<_> = observed
+                .inspection_errors
+                .iter()
+                .map(|error| error.message.as_str())
+                .collect();
+
+            if !observed.status_reason.is_empty() {
+                reasons.insert(&observed.status_reason);
+            }
+
+            reasons.extend(
+                observed
+                    .nodes
+                    .iter()
+                    .map(|node| node.status_reason.as_str())
+                    .chain(observed.unassociated_devices.iter().flat_map(|device| {
+                        std::iter::once(device.status_reason.as_str()).chain(
+                            device
+                                .ports
+                                .iter()
+                                .filter(|port| port.included_in_link_status)
+                                .map(|port| port.status_reason.as_str()),
+                        )
+                    }))
+                    .filter(|reason| !reason.is_empty()),
+            );
+
+            if let Some(components) = &observed.component_status {
+                for (reason, status) in [
+                    ("controller status is unknown", components.controller),
+                    ("compute status is unknown", components.compute),
+                    ("switch status is unknown", components.switches),
+                    ("link status is unknown", components.links),
+                ] {
+                    if status == rm::ScaleUpFabricReportedStatus::Unknown as i32 {
+                        reasons.insert(reason);
+                    }
+                }
+            }
+
+            observed.status_reason = reasons.into_iter().collect::<Vec<_>>().join("; ");
+
             observed
         })
         .collect();

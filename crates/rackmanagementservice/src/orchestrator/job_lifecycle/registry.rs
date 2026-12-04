@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+use crate::domain::log_collection::{LogCollection, LogCollectionAttempt};
 use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
 use std::net::{IpAddr, Ipv6Addr};
@@ -27,6 +28,8 @@ use super::error::job_error_of;
 use super::handle::JobHandle;
 use super::ids::JobId;
 use super::job_type::JobType;
+use super::listing::{JobListQuery, JobListScope, JobSummary, select_page};
+use super::state::JobState;
 use super::store::JobStore;
 
 use anyhow::Error;
@@ -70,9 +73,19 @@ pub enum JobLifecycleState {
 }
 
 impl JobLifecycleState {
+    /// Returns the lifecycle category without copying its description or result.
+    pub(crate) fn execution_state(&self) -> JobState {
+        match self {
+            Self::Queued { .. } => JobState::Queued,
+            Self::Running { .. } => JobState::Running,
+            Self::Completed { .. } => JobState::Completed,
+            Self::Failed { .. } => JobState::Failed,
+        }
+    }
+
     /// Returns true when the state is terminal.
     pub fn is_terminal(&self) -> bool {
-        matches!(self, Self::Completed { .. } | Self::Failed { .. })
+        self.execution_state().is_terminal()
     }
 
     /// Returns the user-visible state description.
@@ -181,7 +194,7 @@ impl JobSpec {
         }
     }
 
-    /// Marks this job as an externally visible workflow for metrics.
+    /// Marks a workflow or its pollable batch child. Only roots count in workflow metrics.
     pub fn with_workflow_type(mut self, workflow_type: JobType) -> Self {
         self.workflow_type = Some(workflow_type);
         self
@@ -207,6 +220,78 @@ impl ParentJobSpec {
     }
 }
 
+/// Counts of attached children, maintained in the same write as their state.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ChildCounts {
+    pub(crate) queued: usize,
+    pub(crate) running: usize,
+    pub(crate) completed: usize,
+    pub(crate) failed: usize,
+    /// Number of live guards whose callers may still attach children. The parent
+    /// can finish only after the last guard drops, even if every child is done.
+    open_admissions: usize,
+    finalization: ParentFinalization,
+}
+
+/// A shutdown caller can help publish a frozen result. Once shutdown has
+/// chosen cancellation, a later guard drop cannot turn it into a success.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum ParentFinalization {
+    #[default]
+    Open,
+    Aggregating,
+    Cancelling,
+}
+
+/// Terminal children in request order, with the failure count at the time membership froze.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct FinishedChildren {
+    pub(crate) job_type: JobType,
+    pub(crate) ids: Vec<JobId>,
+    pub(crate) failed: usize,
+}
+
+/// Keeps admission open until the caller exits, including on cancellation.
+#[must_use = "keep the guard until all the request's children have been considered"]
+struct ParentAdmission<'a, D: JobDomain, F: Fn(&JobId)> {
+    registry: &'a JobRegistry<D>,
+    parent_id: JobId,
+    on_close: F,
+}
+
+impl<D: JobDomain, F: Fn(&JobId)> Drop for ParentAdmission<'_, D, F> {
+    fn drop(&mut self) {
+        let mut jobs = self.registry.jobs.write().unwrap();
+        if let Some(counts) = jobs
+            .get_mut(&self.parent_id)
+            .and_then(|job| job.child_counts.as_mut())
+        {
+            counts.open_admissions -= 1;
+        }
+        drop(jobs);
+        (self.on_close)(&self.parent_id);
+    }
+}
+
+impl ChildCounts {
+    pub(crate) fn total(&self) -> usize {
+        self.queued + self.running + self.done()
+    }
+
+    pub(crate) fn done(&self) -> usize {
+        self.completed + self.failed
+    }
+
+    pub(super) fn count_mut(&mut self, state: JobState) -> &mut usize {
+        match state {
+            JobState::Queued => &mut self.queued,
+            JobState::Running => &mut self.running,
+            JobState::Completed => &mut self.completed,
+            JobState::Failed => &mut self.failed,
+        }
+    }
+}
+
 /// Point-in-time job record returned to status adapters.
 #[derive(Debug, Clone)]
 pub struct JobSnapshot {
@@ -224,16 +309,61 @@ pub struct JobSnapshot {
     /// stamp does not log on every reaper sweep.
     pub(crate) mono_inversion_warned: bool,
     pub child_job_ids: Vec<JobId>,
+    pub(crate) child_counts: Option<Box<ChildCounts>>,
     pub parent_job_id: Option<JobId>,
     pub cancellation_token: CancellationToken,
-    /// Workflow type for metrics when this job is externally visible to API callers.
+    /// Present on discoverable workflows and their pollable batch children, not internal holds.
     pub workflow_type: Option<JobType>,
+    /// The job's log collections.
+    pub log_collection: LogCollection,
+    /// Result a forced shutdown publishes if the worker cannot finish the job.
+    pub(crate) shutdown_result_json: Option<String>,
 }
 
 impl JobSnapshot {
     /// Returns `true` when this job aggregates child jobs (a parent job).
     pub fn is_parent(&self) -> bool {
         !self.child_job_ids.is_empty()
+    }
+
+    pub(super) fn accepts_children(&self) -> bool {
+        self.parent_job_id.is_none()
+            && !self.state.is_terminal()
+            && self
+                .child_counts
+                .as_ref()
+                .is_none_or(|counts| counts.finalization == ParentFinalization::Open)
+    }
+
+    fn finished_workflow_type(&self) -> Option<JobType> {
+        let counts = self.child_counts.as_ref()?;
+        if !self.is_parent()
+            || self.state.is_terminal()
+            || counts.open_admissions != 0
+            || counts.finalization == ParentFinalization::Cancelling
+            || counts.queued != 0
+            || counts.running != 0
+        {
+            return None;
+        }
+        self.workflow_type
+    }
+
+    fn claimable_workflow_type(&self) -> Option<JobType> {
+        if self.child_counts.as_ref()?.finalization != ParentFinalization::Open {
+            return None;
+        }
+        self.finished_workflow_type()
+    }
+
+    fn freeze_finished_children(&mut self, job_type: JobType) -> FinishedChildren {
+        let counts = self.child_counts.get_or_insert_default();
+        counts.finalization = ParentFinalization::Aggregating;
+        FinishedChildren {
+            job_type,
+            ids: self.child_job_ids.clone(),
+            failed: counts.failed,
+        }
     }
 
     fn new(spec: JobSpec, parent_job_id: Option<JobId>) -> Self {
@@ -253,8 +383,11 @@ impl JobSnapshot {
             rack_id: spec.rack_id,
             node_id: spec.node_id,
             child_job_ids: Vec::new(),
+            child_counts: None,
             parent_job_id,
             workflow_type: spec.workflow_type,
+            log_collection: LogCollection::NotCollected,
+            shutdown_result_json: None,
         }
     }
 
@@ -629,7 +762,101 @@ impl<D: JobDomain> JobRegistry<D> {
 
     /// Returns a point-in-time snapshot for a known job.
     pub fn get(&self, job_id: &JobId) -> Option<JobSnapshot> {
-        self.jobs.read().unwrap().get(job_id).cloned()
+        self.read_job(job_id, Clone::clone)
+    }
+
+    /// Copies just the requested fields while holding the store's read lock.
+    pub(crate) fn read_job<T>(
+        &self,
+        job_id: &JobId,
+        read: impl FnOnce(&JobSnapshot) -> T,
+    ) -> Option<T> {
+        self.jobs.read().unwrap().get(job_id).map(read)
+    }
+
+    /// Holds finalization open while children are added. Dropping the guard closes
+    /// admission and invokes `on_close` after releasing the registry lock.
+    pub(crate) fn begin_admission<'a>(
+        &'a self,
+        parent_id: JobId,
+        on_close: impl Fn(&JobId) + 'a,
+    ) -> Option<impl Drop + 'a> {
+        let mut jobs = self.jobs.write().unwrap();
+        let parent = jobs
+            .get_mut(&parent_id)
+            .filter(|parent| parent.accepts_children())?;
+        parent.child_counts.get_or_insert_default().open_admissions += 1;
+        Some(ParentAdmission {
+            registry: self,
+            parent_id,
+            on_close,
+        })
+    }
+
+    /// Claims a completed batch once, freezing membership before copying its IDs.
+    /// Ineligible jobs need only a shared lock, including live parents being polled.
+    pub(crate) fn claim_finished_children(&self, job_id: &JobId) -> Option<FinishedChildren> {
+        self.jobs
+            .read()
+            .unwrap()
+            .get(job_id)?
+            .claimable_workflow_type()?;
+        let mut jobs = self.jobs.write().unwrap();
+        let parent = jobs.get_mut(job_id)?;
+        let job_type = parent.claimable_workflow_type()?;
+        Some(parent.freeze_finished_children(job_type))
+    }
+
+    /// Freezes the shutdown decision under the same lock as normal claims. If
+    /// another caller already claimed a finished batch, shutdown can publish
+    /// its result without waiting for that caller to resume.
+    pub(crate) fn close_parent_for_shutdown(&self, job_id: &JobId) -> Option<FinishedChildren> {
+        let mut jobs = self.jobs.write().unwrap();
+        let parent = jobs
+            .get_mut(job_id)
+            .filter(|parent| !parent.state.is_terminal())?;
+        if let Some(job_type) = parent.finished_workflow_type() {
+            return Some(parent.freeze_finished_children(job_type));
+        }
+        parent.child_counts.get_or_insert_default().finalization = ParentFinalization::Cancelling;
+        None
+    }
+
+    /// Adds a log collection to an active job. A terminal job takes none:
+    /// a job collects before it ends.
+    pub fn add_log_collection(&self, job_id: &JobId, attempt: LogCollectionAttempt) {
+        self.jobs
+            .write()
+            .unwrap()
+            .add_log_collection(job_id, attempt);
+    }
+
+    /// Stores the result a forced shutdown publishes for a still-active job.
+    pub(crate) fn set_shutdown_result(&self, job_id: &JobId, result_json: Option<String>) {
+        self.jobs
+            .write()
+            .unwrap()
+            .set_shutdown_result(job_id, result_json);
+    }
+
+    /// Reads the lifecycle state without copying job payloads or child IDs.
+    pub(crate) fn execution_state(&self, job_id: &JobId) -> Option<JobState> {
+        self.read_job(job_id, |job| job.state.execution_state())
+    }
+
+    /// Return owned summaries without cloning full results, child lists, or worker handles.
+    pub(crate) fn list_jobs(&self, query: &JobListQuery<'_>) -> Vec<JobSummary> {
+        select_page(self.jobs.read().unwrap().snapshots(), query)
+    }
+
+    pub(crate) fn active_parents_in_scope(&self, scope: JobListScope<'_>) -> Vec<JobId> {
+        self.jobs
+            .read()
+            .unwrap()
+            .snapshots()
+            .filter(|job| job.is_parent() && !job.state.is_terminal() && scope.matches(job))
+            .map(|job| job.job_id.clone())
+            .collect()
     }
 
     /// Returns the parent job ID for a known child job, if one was linked.
@@ -663,8 +890,8 @@ impl<D: JobDomain> JobRegistry<D> {
 
     /// Marks a job running with a new description.
     pub fn mark_running(&self, job_id: &JobId, description: impl Into<String>) -> bool {
-        self.update(job_id, false, |state| {
-            if state.is_terminal() {
+        self.update(job_id, false, |job| {
+            if job.state.is_terminal() {
                 return None;
             }
 
@@ -682,8 +909,8 @@ impl<D: JobDomain> JobRegistry<D> {
         result_json: impl Into<String>,
         verified_completion: bool,
     ) -> bool {
-        self.update(job_id, verified_completion, |state| {
-            if state.is_terminal() {
+        self.update(job_id, verified_completion, |job| {
+            if job.state.is_terminal() {
                 tracing::error!(
                     "Job was terminal before mark_completed or mark_failed had been called"
                 );
@@ -699,8 +926,8 @@ impl<D: JobDomain> JobRegistry<D> {
 
     /// Marks a non-terminal job failed on behalf of its owned [`JobHandle`].
     pub(super) fn mark_failed(&self, job_id: &JobId, failure: JobFailure) -> bool {
-        self.update(job_id, false, |state| {
-            if state.is_terminal() {
+        self.update(job_id, false, |job| {
+            if job.state.is_terminal() {
                 tracing::error!("Job was terminal before mark_failed had been called");
                 return None;
             }
@@ -713,9 +940,9 @@ impl<D: JobDomain> JobRegistry<D> {
     ///
     /// Only queued leaf jobs are eligible. Running, terminal, and parent jobs
     /// remain tracked so callers cannot erase observable job history. A child
-    /// already linked to a parent is also retained: removing it would leave the
-    /// parent's `child_job_ids` referencing an absent record, which
-    /// `collect_parent_counts` treats as missing and would fail the parent.
+    /// already linked to a parent is also retained. Removing it would require
+    /// removing its ID from the parent's membership and decrementing the queued
+    /// count in the same write. A stale queued count prevents finalization.
     pub fn remove_queued_leaf(&self, job_id: &JobId) -> bool {
         self.jobs.write().unwrap().remove_queued_leaf(job_id)
     }
@@ -832,6 +1059,7 @@ impl<D: JobDomain> JobRegistry<D> {
         self.workers_finished(&job_ids.iter().cloned().collect())
     }
 
+    #[cfg(test)]
     pub(crate) fn non_terminal_job_ids(&self) -> Vec<JobId> {
         self.jobs
             .read()
@@ -844,7 +1072,16 @@ impl<D: JobDomain> JobRegistry<D> {
 
     pub(crate) fn fail_non_terminal_for_shutdown(&self, job_ids: &[JobId]) {
         for job_id in job_ids {
-            self.mark_failed(job_id, D::shutdown_failure());
+            // A worker that cannot finish still publishes the result it prepared.
+            // Read it under the sealing lock, so metadata the worker records
+            // concurrently cannot be replaced by an older copy.
+            self.update(job_id, false, |job| {
+                (!job.state.is_terminal()).then(|| {
+                    let mut failure = D::shutdown_failure();
+                    failure.result_json = job.shutdown_result_json.clone().or(failure.result_json);
+                    failed_state(failure)
+                })
+            });
         }
     }
 
@@ -944,7 +1181,7 @@ impl<D: JobDomain> JobRegistry<D> {
         &self,
         job_id: &JobId,
         verified_completion: bool,
-        transition: impl FnOnce(&JobLifecycleState) -> Option<JobLifecycleState>,
+        transition: impl FnOnce(&JobSnapshot) -> Option<JobLifecycleState>,
     ) -> bool {
         let (changed, event) = {
             let mut jobs = self.jobs.write().unwrap();

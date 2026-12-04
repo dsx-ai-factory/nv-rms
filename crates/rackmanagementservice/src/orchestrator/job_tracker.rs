@@ -20,9 +20,12 @@ use std::fmt::Display;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use crate::domain::log_collection::LogCollection;
+use crate::orchestrator::job_lifecycle::listing::{JobListQuery, JobListScope, JobSummary};
 use crate::orchestrator::job_lifecycle::{
-    JobDomain, JobError, JobFailure, JobHandle, JobId, JobJoinHandle, JobLifecycleState,
-    JobRegistry, JobScope, JobSnapshot, JobSpec, JobState, MutationReservation,
+    ChildCounts, FinishedChildren, JobDomain, JobError, JobFailure, JobHandle, JobId,
+    JobJoinHandle, JobLifecycleState, JobRegistry, JobScope, JobSnapshot, JobSpec, JobState,
+    MutationReservation,
 };
 use crate::utilities::error::RmsError;
 
@@ -39,6 +42,7 @@ pub(crate) use crate::orchestrator::job_lifecycle::job_error_of;
 
 const FORCED_TASK_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const CANCELLED_JOB_DESCRIPTION: &str = "Cancelled";
+const MAX_UNVERIFIED_NODE_NAMES: usize = 5;
 
 /// The shared lifecycle domain for every async job the `JobTracker` owns
 /// (firmware updates and switch system image updates alike). Because it is not
@@ -150,6 +154,8 @@ pub struct JobInfo {
     pub updated_at: DateTime<Utc>,
     pub child_job_ids: Vec<String>,
     pub parent_job_id: Option<String>,
+    /// The job's log collections.
+    pub log_collection: LogCollection,
 }
 
 impl JobInfo {
@@ -194,7 +200,8 @@ fn reaper_interval(ttl: Duration) -> Duration {
 /// monotonic clock, then cleaned up by the background reaper or when an
 /// admission encounters a full registry.
 ///
-/// Parent jobs aggregate state from their children on read.
+/// Parent progress uses registry-maintained child counts. Detailed results are
+/// assembled once after admission closes and all children have finished.
 pub struct JobTracker {
     registry: Arc<JobRegistry<RmsJobDomain>>,
     /// Owned handles for aggregate parents, which do not have a dedicated
@@ -377,14 +384,8 @@ impl JobTracker {
 
     /// One reaper pass: aggregate parent state, then evict expired terminal jobs.
     ///
-    /// The parent refresh is what keeps eviction self-sufficient. A parent job
-    /// only transitions to terminal via [`refresh_parent_state`], and outside
-    /// this pass its sole caller is [`Self::get_job`]. Without the refresh
-    /// here, a parent whose children are all terminal stays `Running` until an
-    /// external caller polls it, so [`JobRegistry::cleanup_expired`] (which
-    /// only evicts terminal jobs) can never reap it. A batch that is created
-    /// but never polled would then leak its parent record permanently and
-    /// eventually exhaust tracker capacity, rejecting new jobs.
+    /// This also finalizes unpolled parents whose children were completed
+    /// directly, without a worker exit to trigger finalization.
     fn reaper_sweep(&self) {
         self.refresh_all_parents();
         self.registry.cleanup_expired();
@@ -393,9 +394,19 @@ impl JobTracker {
     /// Aggregates every tracked parent's state so parents whose children are
     /// all terminal transition to terminal without an external `get_job`.
     fn refresh_all_parents(&self) {
-        for parent_id in self.registry.parent_job_ids() {
+        self.refresh_parents_in_scope(JobListScope::default());
+    }
+
+    fn refresh_parents_in_scope(&self, scope: JobListScope<'_>) {
+        for parent_id in self.registry.active_parents_in_scope(scope) {
             refresh_parent_state(self, &parent_id);
         }
+    }
+
+    /// Classify aggregate jobs just as a poll by ID would, including unpolled batches.
+    pub(crate) fn list_jobs(&self, query: &JobListQuery<'_>) -> Vec<JobSummary> {
+        self.refresh_parents_in_scope(query.scope);
+        self.registry.list_jobs(query)
     }
 
     /// Creates an owned job handle without checking for an active job on the
@@ -472,15 +483,42 @@ impl JobTracker {
             .span_for_job(&parent_id)
             .and_then(|span| otel_context(&span));
         let parent_job_id = parent_job_id.to_string();
-        let job = self.registry.create_job(
+        self.registry.create_job(
             JobSpec::new_deferred(rack_id, node_id, "Queued", move |_job_id| {
                 job_span(job_type, &parent_job_id, parent_context)
-            }),
+            })
+            .with_workflow_type(job_type),
             Some(&parent_id),
             true,
-        )?;
-        refresh_parent_state(self, &parent_id);
-        Ok(job)
+        )
+    }
+
+    /// Reports the first child attached to a repeated target in the same request.
+    pub(crate) fn duplicate_child_failure(
+        &self,
+        rack_id: &str,
+        node_id: &str,
+        child_id: &JobId,
+    ) -> JobFailure {
+        if self
+            .registry
+            .execution_state(child_id)
+            .is_some_and(|state| !state.is_terminal())
+        {
+            return RmsJobDomain::node_busy_failure(rack_id, node_id, child_id);
+        }
+        job_failure(
+            JobError::UpdateInProgress,
+            format!("duplicate target rack_id/node_id: {rack_id}/{node_id} (job_id {child_id})"),
+        )
+    }
+
+    /// Keeps a fast child from finishing the parent while the caller admits siblings.
+    pub(crate) fn open_parent_admission(&self, parent_job_id: &str) -> Option<impl Drop + '_> {
+        self.registry
+            .begin_admission(JobId::from(parent_job_id), |id| {
+                refresh_parent_state(self, id)
+            })
     }
 
     /// Reserves one child job per batch target, in request order.
@@ -495,6 +533,7 @@ impl JobTracker {
         targets: Vec<(String, String, P)>,
         mut check: impl FnMut(&P) -> std::result::Result<S, String>,
     ) -> (Vec<AdmittedBatchJob<P, S>>, Vec<RejectedBatchTarget>) {
+        let _admission = self.open_parent_admission(parent_job_id);
         let mut admitted = Vec::with_capacity(targets.len());
         let mut rejected = Vec::new();
         let mut seen_nodes = HashSet::with_capacity(targets.len());
@@ -632,6 +671,16 @@ impl JobTracker {
         self.registry.clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_terminal_observer_for_test(
+        &mut self,
+        observer: impl Fn(&JobSnapshot) + Send + Sync + 'static,
+    ) {
+        Arc::get_mut(&mut self.registry)
+            .expect("configure the observer before sharing the tracker")
+            .set_terminal_observer(Arc::new(observer));
+    }
+
     pub fn create_parent_job(&self, rack_id: &str, job_type: JobType) -> Option<String> {
         let parent_context = current_otel_context();
         let parent_handle = self
@@ -654,22 +703,23 @@ impl JobTracker {
             .unwrap()
             .insert(parent_id.clone(), parent_handle);
 
-        // Started/in-flight metrics were already emitted by the registry's
-        // creation observer inside `create_parent`. Refresh afterward
-        // re-aggregates any children that completed before this thread returned
-        // from `create_parent`.
         Some(job_id)
     }
 
     pub fn get_job(&self, job_id: &str) -> Option<JobInfo> {
+        self.read_job(job_id, Clone::clone)
+            .map(snapshot_to_job_info)
+    }
+
+    /// Refreshes the job before copying the fields requested by a status adapter.
+    pub(crate) fn read_job<T>(
+        &self,
+        job_id: &str,
+        read: impl FnOnce(&JobSnapshot) -> T,
+    ) -> Option<T> {
         let id = JobId::from(job_id);
-        let job = self.registry.get(&id)?;
-
-        if job.is_parent() {
-            refresh_parent_state(self, &id);
-        }
-
-        self.registry.get(&id).map(snapshot_to_job_info)
+        refresh_parent_state(self, &id);
+        self.registry.read_job(&id, read)
     }
 
     pub fn span_for_job(&self, job_id: &str) -> Option<tracing::Span> {
@@ -851,25 +901,29 @@ impl JobTracker {
             }
         }
 
-        self.refresh_all_parents();
-        self.fail_remaining_parents_for_shutdown();
-        let still_active = self.registry.non_terminal_job_ids();
-        self.registry.fail_non_terminal_for_shutdown(&still_active);
-        self.refresh_all_parents();
+        // Admission was closed before this snapshot. Only these leaves can
+        // still need forced cancellation. Seal them first, so parents aggregate
+        // every child's result, including pending external AC work.
+        self.registry.fail_non_terminal_for_shutdown(&job_ids);
+        self.finish_remaining_parents_for_shutdown();
 
         to_cancel
     }
 
-    fn fail_remaining_parents_for_shutdown(&self) {
-        let handles: Vec<_> = self
+    fn finish_remaining_parents_for_shutdown(&self) {
+        let parent_ids: Vec<_> = self
             .parent_job_handles
             .lock()
             .unwrap()
-            .drain()
-            .map(|(_, handle)| handle)
+            .keys()
+            .cloned()
             .collect();
-        for handle in handles {
-            handle.fail(RmsJobDomain::shutdown_failure());
+        for id in parent_ids {
+            if let Some(children) = self.registry.close_parent_for_shutdown(&id) {
+                finish_parent(self, &id, children);
+            } else if let Some(handle) = self.parent_job_handles.lock().unwrap().remove(&id) {
+                handle.fail(RmsJobDomain::shutdown_failure());
+            }
         }
     }
 
@@ -887,28 +941,13 @@ impl Default for JobTracker {
     }
 }
 
-#[derive(Default)]
-struct ParentCounts {
-    total: usize,
-    completed: usize,
-    failed: usize,
-    running: usize,
-    queued: usize,
-    missing: usize,
-    failed_children: Vec<FailedChild>,
-}
-
-impl ParentCounts {
-    fn done(&self) -> usize {
-        self.completed + self.failed + self.missing
-    }
-
+impl ChildCounts {
     fn running_description(&self, job_type: JobType) -> String {
         format!(
             "Batch {} in progress ({}/{} complete{}{})",
             job_type.batch_noun(),
             self.done(),
-            self.total,
+            self.total(),
             count_fragment(self.running, "running"),
             count_fragment(self.queued, "queued"),
         )
@@ -954,6 +993,8 @@ struct FirmwareParentFailureResult {
     missing: usize,
     total: usize,
     failed_jobs: Vec<FirmwareFailedChildDetail>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_activation_nodes: Vec<FirmwarePendingActivationNode>,
 }
 
 /// Switch system image batches surface a lean per-child detail (no firmware
@@ -979,6 +1020,63 @@ struct SwitchParentFailureResult {
 #[derive(Deserialize)]
 struct FirmwareResultStatus {
     status: Option<String>,
+}
+
+/// The child job records whether any activation stage had unverified firmware versions.
+#[derive(Deserialize)]
+struct FirmwareActivationResult {
+    #[serde(default)]
+    post_activation_versions_unverified: bool,
+}
+
+#[derive(Default, Serialize)]
+struct FirmwareParentCompletionResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<&'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    unverified_nodes: Vec<FirmwareUnverifiedNode>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pending_activation_nodes: Vec<FirmwarePendingActivationNode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct FirmwarePendingActivationNode {
+    rack_id: String,
+    node_id: String,
+    job_id: String,
+    #[serde(flatten)]
+    activation: FirmwarePendingActivation,
+}
+
+/// Extract the operator-facing fields without copying unrelated child diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct FirmwarePendingActivation {
+    pending_activation: Vec<FirmwarePendingActivationTarget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    activated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    activation_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    operator_instructions: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct FirmwarePendingActivationTarget {
+    component: String,
+    target: String,
+    #[serde(default)]
+    request_targets: Vec<String>,
+    firmware_file: String,
+    requirement: String,
+    activation_status: String,
+    verification_status: String,
+}
+
+#[derive(Serialize)]
+struct FirmwareUnverifiedNode {
+    rack_id: String,
+    node_id: String,
+    job_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1189,7 +1287,10 @@ fn record_workflow_started_metrics(
     workflows_in_flight: &IntGaugeVec,
     snapshot: &JobSnapshot,
 ) {
-    let Some(workflow_type) = snapshot.workflow_type else {
+    let Some(workflow_type) = snapshot
+        .workflow_type
+        .filter(|_| snapshot.parent_job_id.is_none())
+    else {
         return;
     };
     let workflow_type_label = workflow_type.span_name();
@@ -1220,7 +1321,10 @@ fn record_workflow_terminal_metrics(
     workflows_in_flight: &IntGaugeVec,
     snapshot: &JobSnapshot,
 ) {
-    let Some(workflow_type) = snapshot.workflow_type else {
+    let Some(workflow_type) = snapshot
+        .workflow_type
+        .filter(|_| snapshot.parent_job_id.is_none())
+    else {
         return;
     };
     let workflow_type_label = workflow_type.span_name();
@@ -1248,10 +1352,24 @@ fn record_workflow_terminal_metrics(
         .dec();
 }
 
+impl JobSnapshot {
+    /// Describes batch progress from the counters kept with this snapshot.
+    pub(crate) fn status_description(&self) -> String {
+        match (&self.state, &self.child_counts, self.workflow_type) {
+            (JobLifecycleState::Running { .. }, Some(counts), Some(job_type))
+                if counts.total() > 0 =>
+            {
+                counts.running_description(job_type)
+            }
+            _ => self.state.description().to_owned(),
+        }
+    }
+}
+
 fn snapshot_to_job_info(snapshot: JobSnapshot) -> JobInfo {
-    let state = snapshot_state(&snapshot.state);
-    let state_description = snapshot.state.description().to_owned();
-    let (error_code, error_message, result_json) = snapshot_payload(snapshot.state);
+    let state = snapshot.state.execution_state();
+    let state_description = snapshot.status_description();
+    let (error_code, error_message, result_json) = snapshot.state.into_status_payload();
 
     JobInfo {
         job_id: snapshot.job_id.to_string(),
@@ -1271,88 +1389,118 @@ fn snapshot_to_job_info(snapshot: JobSnapshot) -> JobInfo {
             .map(String::from)
             .collect(),
         parent_job_id: snapshot.parent_job_id.map(String::from),
+        log_collection: snapshot.log_collection,
     }
 }
 
-fn snapshot_state(state: &JobLifecycleState) -> JobState {
-    match state {
-        JobLifecycleState::Queued { .. } => JobState::Queued,
-        JobLifecycleState::Running { .. } => JobState::Running,
-        JobLifecycleState::Completed { .. } => JobState::Completed,
-        JobLifecycleState::Failed { .. } => JobState::Failed,
-    }
-}
-
-fn snapshot_payload(state: JobLifecycleState) -> (JobError, String, String) {
-    match state {
-        JobLifecycleState::Failed {
-            failure,
-            message,
-            result_json,
-            ..
-        } => (job_error_of(&failure), message, result_json),
-        JobLifecycleState::Completed { result_json, .. } => {
-            (JobError::Unspecified, String::new(), result_json)
-        }
-        JobLifecycleState::Queued { .. } | JobLifecycleState::Running { .. } => {
-            (JobError::Unspecified, String::new(), String::new())
+impl JobLifecycleState {
+    /// Extracts the error and result fields returned by job-status RPCs.
+    pub(crate) fn into_status_payload(self) -> (JobError, String, String) {
+        match self {
+            Self::Failed {
+                failure,
+                message,
+                result_json,
+                ..
+            } => (job_error_of(&failure), message, result_json),
+            Self::Completed { result_json, .. } => {
+                (JobError::Unspecified, String::new(), result_json)
+            }
+            Self::Queued { .. } | Self::Running { .. } => {
+                (JobError::Unspecified, String::new(), String::new())
+            }
         }
     }
 }
 
 fn refresh_parent_state(tracker: &JobTracker, parent_id: &JobId) {
-    let registry = &tracker.registry;
-    let Some(parent) = registry.get(parent_id) else {
-        return;
-    };
-    if !parent.is_parent() || parent.state.is_terminal() {
-        return;
+    if let Some(children) = tracker.registry.claim_finished_children(parent_id) {
+        finish_parent(tracker, parent_id, children);
     }
-    let Some(job_type) = parent.workflow_type else {
-        return;
-    };
+}
 
-    let counts = collect_parent_counts(registry, &parent.child_job_ids);
-    if counts.total == 0 {
-        return;
+fn finish_parent(tracker: &JobTracker, parent_id: &JobId, children: FinishedChildren) {
+    let total = children.ids.len();
+    let job_type = children.job_type;
+
+    let mut failed_children = Vec::with_capacity(children.failed);
+    let mut missing = 0;
+    let mut skipped = 0;
+    let mut activation = FirmwareParentCompletionResult::default();
+
+    for child_id in children.ids {
+        // Firmware batches also retain successful payloads for pending AC work.
+        // Parse retained payloads outside the registry lock.
+        let Some(detail) = tracker.registry.read_job(&child_id, |child| {
+            (children.failed == 0
+                || job_type == JobType::FirmwareUpdate
+                || !matches!(child.state, JobLifecycleState::Completed { .. }))
+            .then(|| child.clone())
+        }) else {
+            missing += 1;
+            continue;
+        };
+
+        let Some(child) = detail else { continue };
+
+        let (result_json, completed) = match &child.state {
+            JobLifecycleState::Failed { result_json, .. } => (result_json, false),
+            JobLifecycleState::Completed { result_json, .. } => (result_json, true),
+            JobLifecycleState::Queued { .. } | JobLifecycleState::Running { .. } => {
+                unreachable!("claimed parents have only terminal children")
+            }
+        };
+
+        if job_type == JobType::FirmwareUpdate
+            && let Ok(pending) = serde_json::from_str::<FirmwarePendingActivation>(result_json)
+            && !pending.pending_activation.is_empty()
+        {
+            activation
+                .pending_activation_nodes
+                .push(FirmwarePendingActivationNode {
+                    rack_id: child.rack_id.clone(),
+                    node_id: child.node_id.clone(),
+                    job_id: child_id.to_string(),
+                    activation: pending,
+                });
+        }
+
+        if completed {
+            if result_is_already_up_to_date(result_json) {
+                skipped += 1;
+            }
+
+            if job_type == JobType::FirmwareUpdate
+                && serde_json::from_str::<FirmwareActivationResult>(result_json)
+                    .is_ok_and(|result| result.post_activation_versions_unverified)
+            {
+                activation.unverified_nodes.push(FirmwareUnverifiedNode {
+                    rack_id: child.rack_id,
+                    node_id: child.node_id,
+                    job_id: child_id.to_string(),
+                });
+            }
+        } else {
+            failed_children.push(failed_child(child));
+        }
     }
-    if counts.done() == counts.total {
-        refresh_terminal_parent(tracker, parent_id, &parent.child_job_ids, counts, job_type);
-    } else if let Some(handle) = tracker.parent_job_handles.lock().unwrap().get(parent_id) {
-        handle.progress(counts.running_description(job_type));
+
+    if !activation.pending_activation_nodes.is_empty() {
+        activation.status = Some("pending_activation");
+    }
+
+    if failed_children.is_empty() && missing == 0 {
+        complete_parent(tracker, parent_id, total, skipped, job_type, activation);
     } else {
-        registry.mark_running(parent_id, counts.running_description(job_type));
-    }
-}
-
-fn collect_parent_counts(
-    registry: &JobRegistry<RmsJobDomain>,
-    child_ids: &[JobId],
-) -> ParentCounts {
-    let mut counts = ParentCounts {
-        total: child_ids.len(),
-        ..ParentCounts::default()
-    };
-
-    for child_id in child_ids {
-        match registry.get(child_id) {
-            None => counts.missing += 1,
-            Some(child) => count_child(&mut counts, child),
-        }
-    }
-
-    counts
-}
-
-fn count_child(counts: &mut ParentCounts, child: JobSnapshot) {
-    match &child.state {
-        JobLifecycleState::Completed { .. } => counts.completed += 1,
-        JobLifecycleState::Failed { .. } => {
-            counts.failed += 1;
-            counts.failed_children.push(failed_child(child));
-        }
-        JobLifecycleState::Running { .. } => counts.running += 1,
-        JobLifecycleState::Queued { .. } => counts.queued += 1,
+        fail_parent(
+            tracker,
+            parent_id,
+            total,
+            failed_children,
+            missing,
+            job_type,
+            activation.pending_activation_nodes,
+        );
     }
 }
 
@@ -1388,33 +1536,22 @@ fn switch_failed_child_detail(child: FailedChild) -> SwitchFailedChildDetail {
     }
 }
 
-fn refresh_terminal_parent(
+fn fail_parent(
     tracker: &JobTracker,
     parent_id: &JobId,
-    child_ids: &[JobId],
-    counts: ParentCounts,
+    total: usize,
+    failed_children: Vec<FailedChild>,
+    missing: usize,
     job_type: JobType,
+    pending_activation_nodes: Vec<FirmwarePendingActivationNode>,
 ) {
-    if counts.failed > 0 || counts.missing > 0 {
-        fail_parent(tracker, parent_id, counts, job_type);
-    } else {
-        complete_parent(tracker, parent_id, child_ids, counts.total, job_type);
-    }
-}
-
-fn fail_parent(tracker: &JobTracker, parent_id: &JobId, counts: ParentCounts, job_type: JobType) {
-    let ParentCounts {
-        total,
-        completed,
-        failed,
-        missing,
-        failed_children,
-        ..
-    } = counts;
+    let failed = failed_children.len();
+    let completed = total - failed - missing;
 
     let description = format!(
-        "Batch complete: {completed}/{total} succeeded, {failed} failed{}",
+        "Batch complete: {completed}/{total} succeeded, {failed} failed{}{}",
         count_fragment(missing, "missing"),
+        pending_activation_description(pending_activation_nodes.len(), total),
     );
     let message = format!(
         "{} of {total} {} failed{}",
@@ -1422,8 +1559,17 @@ fn fail_parent(tracker: &JobTracker, parent_id: &JobId, counts: ParentCounts, jo
         job_type.batch_noun_plural(),
         missing_jobs_suffix(missing),
     );
-    let result_json =
-        parent_failure_result_json(job_type, completed, failed, missing, total, failed_children);
+
+    let result_json = parent_failure_result_json(
+        job_type,
+        completed,
+        failed,
+        missing,
+        total,
+        failed_children,
+        pending_activation_nodes,
+    );
+
     let failure = JobFailure::new(JobError::Other, message)
         .with_description(description)
         .with_result_json(result_json);
@@ -1432,16 +1578,16 @@ fn fail_parent(tracker: &JobTracker, parent_id: &JobId, counts: ParentCounts, jo
     // resulting transition.
     if let Some(handle) = tracker.parent_job_handles.lock().unwrap().remove(parent_id) {
         handle.fail(failure);
-    } else if !parent_already_sealed(tracker, parent_id) {
+    } else if parent_still_active(tracker, parent_id) {
         tracing::error!(%parent_id, "parent job handle missing during failure aggregation");
     }
 }
 
-fn parent_already_sealed(tracker: &JobTracker, parent_id: &JobId) -> bool {
+fn parent_still_active(tracker: &JobTracker, parent_id: &JobId) -> bool {
     tracker
         .registry
-        .get(parent_id)
-        .is_some_and(|parent| parent.state.is_terminal())
+        .execution_state(parent_id)
+        .is_some_and(|state| !state.is_terminal())
 }
 
 fn parent_failure_result_json(
@@ -1451,6 +1597,7 @@ fn parent_failure_result_json(
     missing: usize,
     total: usize,
     failed_children: Vec<FailedChild>,
+    pending_activation_nodes: Vec<FirmwarePendingActivationNode>,
 ) -> String {
     match job_type {
         JobType::FirmwareUpdate => serialize_result_json(&FirmwareParentFailureResult {
@@ -1462,6 +1609,7 @@ fn parent_failure_result_json(
                 .into_iter()
                 .map(firmware_failed_child_detail)
                 .collect(),
+            pending_activation_nodes,
         }),
         JobType::SwitchCertificate
         | JobType::SwitchMtlsDisable
@@ -1487,13 +1635,15 @@ fn parent_failure_result_json(
 fn complete_parent(
     tracker: &JobTracker,
     parent_id: &JobId,
-    child_ids: &[JobId],
     total: usize,
+    skipped: usize,
     job_type: JobType,
+    activation: FirmwareParentCompletionResult,
 ) {
-    let registry = &tracker.registry;
-    let skipped = count_skipped_children(registry, child_ids);
-    let description = if skipped == total {
+    let unverified = activation.unverified_nodes.len();
+    let pending = activation.pending_activation_nodes.len();
+
+    let mut description = if skipped == total {
         format!("All {total} nodes already up to date")
     } else if skipped > 0 {
         format!(
@@ -1501,6 +1651,8 @@ fn complete_parent(
             total - skipped,
             job_type.batch_noun_plural()
         )
+    } else if unverified > 0 || pending > 0 {
+        format!("All {total} {} completed", job_type.batch_noun_plural())
     } else {
         format!(
             "All {total} {} completed successfully",
@@ -1508,25 +1660,53 @@ fn complete_parent(
         )
     };
 
+    if unverified > 0 {
+        let node_names = activation
+            .unverified_nodes
+            .iter()
+            .take(MAX_UNVERIFIED_NODE_NAMES)
+            .map(|node| node.node_id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        description.push_str(&format!(
+            "; installed firmware versions remain unverified on {unverified}/{total} nodes: {node_names}"
+        ));
+
+        if unverified > MAX_UNVERIFIED_NODE_NAMES {
+            description.push_str(&format!(
+                ", and {} more",
+                unverified - MAX_UNVERIFIED_NODE_NAMES
+            ));
+        }
+    }
+
+    description.push_str(&pending_activation_description(pending, total));
+
+    // Keep every affected identity in the result even when the description is truncated.
+    let result_json = if unverified == 0 && pending == 0 {
+        String::new()
+    } else {
+        serialize_result_json(&activation)
+    };
+
     // The registry's terminal observer records workflow metrics on the
     // resulting transition.
     if let Some(handle) = tracker.parent_job_handles.lock().unwrap().remove(parent_id) {
-        handle.complete(description, "");
-    } else if !parent_already_sealed(tracker, parent_id) {
+        handle.complete(description, result_json);
+    } else if parent_still_active(tracker, parent_id) {
         tracing::error!(%parent_id, "parent job handle missing during completion aggregation");
     }
 }
 
-fn count_skipped_children(registry: &JobRegistry<RmsJobDomain>, child_ids: &[JobId]) -> usize {
-    child_ids
-        .iter()
-        .filter(|child_id| {
-            registry.get(child_id).is_some_and(|child| {
-                let info = snapshot_to_job_info(child);
-                result_is_already_up_to_date(&info.result_json)
-            })
-        })
-        .count()
+fn pending_activation_description(pending: usize, total: usize) -> String {
+    if pending == 0 {
+        return String::new();
+    }
+
+    format!(
+        "; external AC activation and running firmware verification remain pending on {pending}/{total} nodes"
+    )
 }
 
 fn result_is_already_up_to_date(result_json: &str) -> bool {
@@ -2412,7 +2592,7 @@ mod tests {
 
             tracing::subscriber::with_default(subscriber, || {
                 let tracker = JobTracker::new();
-                let request = tracing::info_span!("request", rpc.method = "UpdateFirmware");
+                let request = tracing::info_span!("request", rpc.method = "BatchUpdateFirmware");
                 let _entered = request.enter();
                 for job_type in [JobType::FirmwareUpdate, JobType::SwitchSystemImageUpdate] {
                     let parent = parent.clone();
@@ -3316,6 +3496,296 @@ mod tests {
         assert!(parent.state_description.contains("completed successfully"));
     }
 
+    // The same result can come from a completed child or one cancelled after a write.
+    const CHILD_WITH_PENDING_AC: &str = r#"{
+        "post_activation_versions_unverified": true,
+        "pending_activation": [{
+            "component": "BMC",
+            "target": "/redfish/v1/Managers/BMC_0",
+            "request_targets": [],
+            "firmware_file": "/firmware/bmc.fwpkg",
+            "requirement": "external_ac_cycle",
+            "activation_status": "pending_external_ac_cycle",
+            "verification_status": "pending_activation"
+        }],
+        "operator_instructions": "Cycle external AC and verify the running firmware."
+    }"#;
+
+    #[test]
+    fn completed_firmware_parent_reports_pending_ac_alongside_unverified_versions() {
+        let tracker = JobTracker::new();
+
+        let (parent_id, children) = create_test_batch(
+            &tracker,
+            "rack-01",
+            &["n-01", "n-02"],
+            JobType::FirmwareUpdate,
+        );
+
+        let [pending, verified] = children.try_into().ok().unwrap();
+        let pending_id = pending.id().to_string();
+
+        complete_child_and_refresh(&tracker, pending, CHILD_WITH_PENDING_AC);
+        complete_child_and_refresh(&tracker, verified, r#"{"status":"completed"}"#);
+
+        let parent = tracker.get_job(&parent_id).unwrap();
+        let result: serde_json::Value = serde_json::from_str(&parent.result_json).unwrap();
+
+        assert_eq!(parent.state, JobState::Completed);
+        assert_eq!(result["status"], "pending_activation");
+        assert_eq!(result["unverified_nodes"][0]["job_id"], pending_id);
+        assert_eq!(result["pending_activation_nodes"][0]["job_id"], pending_id);
+        assert!(parent.state_description.contains("external AC"));
+    }
+
+    #[test]
+    fn failed_firmware_parent_reports_pending_ac_from_completed_and_cancelled_children() {
+        let tracker = JobTracker::new();
+
+        let (parent_id, children) = create_test_batch(
+            &tracker,
+            "rack-01",
+            &["n-01", "n-02", "n-03"],
+            JobType::FirmwareUpdate,
+        );
+
+        let [pending, failed, cancelled] = children.try_into().ok().unwrap();
+        let pending_id = pending.id().to_string();
+        let cancelled_id = cancelled.id().to_string();
+
+        pending.complete("Completed", CHILD_WITH_PENDING_AC);
+        failed.fail(JobFailure::new(JobError::ClientError, "connection lost"));
+
+        let mut cancelled_result: serde_json::Value =
+            serde_json::from_str(CHILD_WITH_PENDING_AC).unwrap();
+
+        cancelled_result["status"] = "failed".into();
+        cancelled_result["phase"] = "cancelled".into();
+        cancelled_result["summary"] = "Cancelled after writing firmware".into();
+
+        cancelled.fail(
+            JobFailure::new(JobError::Other, "cancelled")
+                .with_result_json(cancelled_result.to_string()),
+        );
+
+        let parent = tracker.get_job(&parent_id).unwrap();
+        let result: serde_json::Value = serde_json::from_str(&parent.result_json).unwrap();
+        let activation_nodes = result["pending_activation_nodes"].as_array().unwrap();
+        let failed_jobs = result["failed_jobs"].as_array().unwrap();
+
+        assert_eq!(parent.state, JobState::Failed);
+        assert_eq!(failed_jobs.len(), 2);
+        assert_eq!(activation_nodes.len(), 2);
+        assert!(parent.state_description.contains("pending on 2/3 nodes"));
+
+        let cancelled_job = failed_jobs
+            .iter()
+            .find(|entry| entry["job_id"] == cancelled_id)
+            .unwrap();
+
+        assert_eq!(cancelled_job["result"]["phase"], "cancelled");
+        assert_eq!(cancelled_job["summary"], "Cancelled after writing firmware");
+
+        for (entry, expected_id) in activation_nodes.iter().zip([pending_id, cancelled_id]) {
+            assert_eq!(entry["job_id"], expected_id);
+
+            // The batch keeps each child's pending target shape, including empty arrays.
+            assert_eq!(
+                entry["pending_activation"],
+                serde_json::from_str::<serde_json::Value>(CHILD_WITH_PENDING_AC).unwrap()["pending_activation"]
+            );
+
+            assert!(entry["operator_instructions"].is_string());
+        }
+
+        tracker.reaper_sweep();
+
+        let refreshed = tracker.get_job(&parent_id).unwrap();
+
+        assert_eq!(refreshed.result_json, parent.result_json);
+        assert_eq!(refreshed.updated_at, parent.updated_at);
+    }
+
+    #[tokio::test]
+    async fn forced_shutdown_keeps_pending_ac_from_completed_and_active_children() {
+        let tracker = JobTracker::new();
+
+        let (parent_id, children) = create_test_batch(
+            &tracker,
+            "rack-01",
+            &["n-01", "n-02"],
+            JobType::FirmwareUpdate,
+        );
+
+        let [completed, active] = children.try_into().ok().unwrap();
+        let active_id = active.id().clone();
+
+        completed.complete("Completed", CHILD_WITH_PENDING_AC);
+
+        // The active worker prepared its result but never finishes.
+        tracker
+            .registry
+            .set_shutdown_result(&active_id, Some(CHILD_WITH_PENDING_AC.to_owned()));
+
+        tracker.shutdown_and_await_terminal(Duration::ZERO).await;
+
+        let parent = tracker.get_job(&parent_id).unwrap();
+        let result: serde_json::Value = serde_json::from_str(&parent.result_json).unwrap();
+        let nodes = result["pending_activation_nodes"].as_array().map(Vec::len);
+
+        assert_eq!(parent.state, JobState::Failed);
+        assert_eq!(nodes, Some(2));
+
+        drop(active);
+    }
+
+    #[test]
+    fn completed_firmware_parent_describes_unverified_activation() {
+        for verification in [
+            serde_json::json!({"status": "unverified"}),
+            serde_json::json!({"stages": [
+                {"status": "unverified"}, {"status": "matched"}, {"status": "unverified"}
+            ]}),
+        ] {
+            let tracker = JobTracker::new();
+
+            let (parent_id, children) = create_test_batch(
+                &tracker,
+                "rack-01",
+                &["n-01", "n-02"],
+                JobType::FirmwareUpdate,
+            );
+
+            let [unverified, verified] = children.try_into().unwrap_or_else(|_| {
+                panic!("expected two child jobs");
+            });
+
+            let unverified_job_id = unverified.id().to_string();
+
+            let result = serde_json::json!({
+                "status": "completed",
+                "post_activation_version_check": verification,
+                "post_activation_versions_unverified": true,
+            });
+
+            complete_child_and_refresh(&tracker, unverified, &result.to_string());
+
+            complete_child_and_refresh(
+                &tracker,
+                verified,
+                r#"{"status":"completed","post_activation_version_check":{"status":"matched"}}"#,
+            );
+
+            let parent = tracker.get_job(&parent_id).unwrap();
+
+            assert_eq!(parent.state, JobState::Completed);
+            assert_eq!(parent.error_code, JobError::Unspecified);
+            assert!(parent.error_message.is_empty());
+
+            assert_eq!(
+                parent.state_description,
+                "All 2 firmware updates completed; installed firmware versions remain unverified on 1/2 nodes: n-01"
+            );
+
+            let result: serde_json::Value = serde_json::from_str(&parent.result_json).unwrap();
+
+            assert_eq!(
+                result,
+                serde_json::json!({
+                    "unverified_nodes": [{
+                        "rack_id": "rack-01",
+                        "node_id": "n-01",
+                        "job_id": unverified_job_id,
+                    }],
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn completed_firmware_parent_bounds_node_names_but_preserves_all_unverified_jobs() {
+        for count in [5, 7] {
+            let tracker = JobTracker::new();
+            let node_ids: Vec<_> = (1..=count).map(|n| format!("n-{n:02}")).collect();
+            let names: Vec<_> = node_ids.iter().map(String::as_str).collect();
+
+            let (parent_id, children) =
+                create_test_batch(&tracker, "rack-01", &names, JobType::FirmwareUpdate);
+
+            let expected_nodes: Vec<_> = children
+                .iter()
+                .zip(&node_ids)
+                .map(|(child, node_id)| {
+                    serde_json::json!({
+                        "rack_id": "rack-01",
+                        "node_id": node_id,
+                        "job_id": child.id().to_string(),
+                    })
+                })
+                .collect();
+
+            for child in children {
+                complete_child_and_refresh(
+                    &tracker,
+                    child,
+                    r#"{"status":"completed","post_activation_versions_unverified":true,"post_activation_version_check":{"status":"unverified"}}"#,
+                );
+            }
+
+            let parent = tracker.get_job(&parent_id).unwrap();
+            let result: serde_json::Value = serde_json::from_str(&parent.result_json).unwrap();
+            let suffix = if count == 7 { ", and 2 more" } else { "" };
+
+            assert_eq!(parent.state, JobState::Completed);
+
+            assert_eq!(
+                parent.state_description,
+                format!(
+                    "All {count} firmware updates completed; installed firmware versions remain unverified on {count}/{count} nodes: n-01, n-02, n-03, n-04, n-05{suffix}"
+                )
+            );
+
+            assert!(!parent.state_description.contains("n-06"));
+            assert!(!parent.state_description.contains("n-07"));
+
+            assert_eq!(
+                result["unverified_nodes"],
+                serde_json::json!(expected_nodes)
+            );
+        }
+    }
+
+    #[test]
+    fn completed_parent_ignores_preflight_and_absent_verification() {
+        for result in [
+            r#"{"status":"completed","post_activation_version_check":null}"#,
+            r#"{"status":"completed","pre_update_version_check":{"status":"unverified"},"post_activation_version_check":{"status":"matched"}}"#,
+            r#"{"status":"completed","post_activation_version_check":{"stages":[{"status":"matched"},{"status":"matched"}]}}"#,
+            "{}",
+            "invalid JSON",
+        ] {
+            let tracker = JobTracker::new();
+
+            let (parent_id, children) =
+                create_test_batch(&tracker, "rack-01", &["n-01"], JobType::FirmwareUpdate);
+
+            let child = children.into_iter().next().expect("expected one child job");
+
+            complete_child_and_refresh(&tracker, child, result);
+
+            let parent = tracker.get_job(&parent_id).unwrap();
+
+            assert_eq!(parent.state, JobState::Completed);
+
+            assert_eq!(
+                parent.state_description,
+                "All 1 firmware updates completed successfully"
+            );
+
+            assert!(parent.result_json.is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn spawned_child_completion_refreshes_parent_without_polling() {
         let tracker = Arc::new(JobTracker::new());
@@ -3339,7 +3809,7 @@ mod tests {
             .registry
             .get(&JobId::from(parent_id.as_str()))
             .expect("parent job should exist");
-        assert_eq!(snapshot_state(&parent.state), JobState::Completed);
+        assert_eq!(parent.state.execution_state(), JobState::Completed);
     }
 
     /// A panicking worker still terminalizes its child through the RAII drop
@@ -3383,7 +3853,7 @@ mod tests {
             .get(&child_id)
             .expect("child job should exist");
         assert_eq!(
-            snapshot_state(&child.state),
+            child.state.execution_state(),
             JobState::Failed,
             "the drop guard should seal a panicking child"
         );
@@ -3395,7 +3865,7 @@ mod tests {
             .get(&JobId::from(parent_id.as_str()))
             .expect("parent job should exist");
         assert_eq!(
-            snapshot_state(&parent.state),
+            parent.state.execution_state(),
             JobState::Failed,
             "the parent must not still be Running after its only child panicked"
         );
@@ -3476,7 +3946,7 @@ mod tests {
             .get(&JobId::from(parent_id.as_str()))
             .expect("parent job should exist");
         assert_eq!(
-            snapshot_state(&parent.state),
+            parent.state.execution_state(),
             JobState::Failed,
             "a parent whose children were all sealed directly must not stay Running"
         );
@@ -3495,7 +3965,10 @@ mod tests {
             panic!("expected two child jobs");
         });
 
-        c1.complete("Completed", "");
+        c1.complete(
+            "Completed",
+            r#"{"status":"already_up_to_date","post_activation_versions_unverified":true}"#,
+        );
         c2.fail(
             JobFailure::new(JobError::ClientError, "connection lost").with_result_json(
                 default_failure_result_json(JobError::ClientError, "connection lost"),
@@ -3506,6 +3979,8 @@ mod tests {
         assert_eq!(parent.state, JobState::Failed);
         assert!(parent.state_description.contains("1/2 succeeded"));
         assert!(parent.result_json.contains("connection lost"));
+        assert!(!parent.result_json.contains("unverified"));
+        assert!(!parent.result_json.contains("already_up_to_date"));
         assert!(parent.result_json.contains(r#""error_code":"ClientError""#));
         let result = serde_json::from_str::<FirmwareParentFailureResult>(&parent.result_json)
             .expect("parent failure result should deserialize");
@@ -4160,6 +4635,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_preserves_the_result_of_a_claimed_batch() {
+        for failed in [false, true] {
+            let tracker = JobTracker::new();
+            let (parent_id, mut children) = create_test_batch(
+                &tracker,
+                "rack",
+                &["first", "second"],
+                JobType::FirmwareUpdate,
+            );
+            let last = children.pop().unwrap();
+            children.pop().unwrap().complete("done", "{}");
+            if failed {
+                last.fail(JobFailure::new(
+                    JobError::ClientError,
+                    "device verification failed",
+                ));
+            } else {
+                last.complete("done", "{}");
+            }
+            let id = JobId::from(parent_id.as_str());
+            // A status reader has frozen membership but has not published the result.
+            let claimed = tracker.registry.claim_finished_children(&id).unwrap();
+            tracker.shutdown_and_await_terminal(Duration::ZERO).await;
+
+            let parent = tracker.get_job(&parent_id).unwrap();
+            if failed {
+                assert_eq!(parent.state, JobState::Failed);
+                assert!(parent.result_json.contains("device verification failed"));
+            } else {
+                assert_eq!(parent.state, JobState::Completed);
+            }
+            // The original finalizer resumes after shutdown. The published result wins once.
+            finish_parent(&tracker, &id, claimed);
+            let after = tracker.get_job(&parent_id).unwrap();
+            assert_eq!(after.updated_at, parent.updated_at);
+            assert_eq!(after.result_json, parent.result_json);
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_a_cancelled_admission_refreshes_the_parent() {
+        let tracker = JobTracker::new();
+        let parent = tracker
+            .create_parent_job("rack", JobType::FirmwareUpdate)
+            .unwrap();
+        let mut request = Box::pin(async {
+            let _admission = tracker.open_parent_admission(&parent).unwrap();
+            let child = tracker
+                .create_child_job(&parent, "rack", "node", JobType::FirmwareUpdate)
+                .unwrap();
+            child.complete("done", "{}");
+            std::future::pending::<()>().await;
+        });
+        assert!(futures::poll!(request.as_mut()).is_pending());
+        assert_eq!(tracker.get_job(&parent).unwrap().state, JobState::Running);
+        drop(request);
+        let record = tracker.registry.get(&JobId::from(parent)).unwrap();
+        assert_eq!(record.state.execution_state(), JobState::Completed);
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_an_unfinished_admission() {
+        let tracker = JobTracker::new();
+        let parent = tracker
+            .create_parent_job("rack", JobType::FirmwareUpdate)
+            .unwrap();
+        let admission = tracker.open_parent_admission(&parent).unwrap();
+        tracker
+            .create_child_job(&parent, "rack", "node", JobType::FirmwareUpdate)
+            .unwrap()
+            .complete("done", "{}");
+        // One shutdown caller chooses cancellation while the request is open.
+        // A second one must honor that decision after the guard closes.
+        assert!(
+            tracker
+                .registry
+                .close_parent_for_shutdown(&JobId::from(parent.as_str()))
+                .is_none()
+        );
+        drop(admission);
+        tracker.shutdown_and_await_terminal(Duration::ZERO).await;
+        let parent = tracker.get_job(&parent).unwrap();
+        assert_eq!(parent.state, JobState::Failed);
+        assert_eq!(parent.state_description, CANCELLED_JOB_DESCRIPTION);
+    }
+
+    #[tokio::test]
     async fn shutdown_and_await_terminal_returns_after_jobs_reach_terminal() {
         let tracker = Arc::new(JobTracker::new());
         let running = tracker
@@ -4608,20 +5170,32 @@ mod tests {
     #[test]
     fn batch_child_jobs_do_not_emit_workflow_metrics() {
         let (registry, tracker) = workflow_metrics_setup();
-        let started_key = r#"rms_workflows_counts_total{error_code="none",is_leaf="true",workflow_state="queued",workflow_type="firmware_update"}"#;
-        let finished_key = r#"rms_workflows_counts_total{error_code="none",is_leaf="true",workflow_state="completed",workflow_type="firmware_update"}"#;
-        let before = gather_workflow_metrics(registry.as_ref());
-        let started_before = metric_value(&before, started_key);
-        let finished_before = metric_value(&before, finished_key);
+        let assert_no_leaf_metrics = || {
+            let body = gather_workflow_metrics(&registry);
+            assert!(!body.contains(r#"is_leaf="true""#), "{body}");
+        };
+        assert_no_leaf_metrics();
 
-        let child = tracker
-            .create_job("rack-01", "n-01", JobType::FirmwareUpdate)
-            .unwrap();
-        child.complete("Completed", "");
+        let (_parent_id, children) = create_test_batch(
+            &tracker,
+            "rack-01",
+            &["n-01", "n-02"],
+            JobType::FirmwareUpdate,
+        );
+        let [success, failure] = children
+            .try_into()
+            .unwrap_or_else(|_| panic!("expected two child jobs"));
+        assert_no_leaf_metrics();
 
-        let after = gather_workflow_metrics(registry.as_ref());
-        assert_eq!(metric_value(&after, started_key), started_before);
-        assert_eq!(metric_value(&after, finished_key), finished_before);
+        complete_child_and_refresh(&tracker, success, "");
+        assert_no_leaf_metrics();
+
+        fail_child_and_refresh(
+            &tracker,
+            failure,
+            JobFailure::new(JobError::ClientError, "connection lost"),
+        );
+        assert_no_leaf_metrics();
     }
 
     #[test]
@@ -4909,7 +5483,7 @@ mod tests {
             .registry
             .get(&JobId::from(parent_id.as_str()))
             .unwrap();
-        assert_eq!(snapshot_state(&raw.state), JobState::Completed);
+        assert_eq!(raw.state.execution_state(), JobState::Completed);
         assert!(tracker.get_job(&child_id).is_some());
     }
 

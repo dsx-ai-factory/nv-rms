@@ -17,8 +17,6 @@
 
 //! Firmware inventory, staging, and NVFWUPD workflows for NVIDIA GB200 switches.
 
-#[cfg(test)]
-use regex::Regex;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
@@ -28,112 +26,12 @@ use super::validation::{
 };
 use super::{SwitchGb200Nvidia, config};
 use crate::domain::node::FirmwareTaskStatus;
-#[cfg(test)]
-use crate::domain::node::FirmwareType;
 use crate::domain::rack::EndpointCredentials;
 use crate::nodes::nvfwupd_adapter;
 use crate::transport::http_client::HttpClient;
 use crate::transport::ssh_client::SshClient;
 use crate::utilities::error::{Result, RmsError};
 use nvswitch_cli::RemotePath;
-
-#[cfg(test)]
-pub(super) fn classify_firmware_type_switch(name: &str) -> FirmwareType {
-    let lower = name.to_ascii_lowercase();
-
-    if lower.contains("bmc") {
-        FirmwareType::BMC
-    } else if lower.contains("bios") {
-        FirmwareType::BIOS
-    } else if lower.contains("fpga") {
-        FirmwareType::FPGA
-    } else if lower.contains("cpld") {
-        FirmwareType::CPLD
-    } else {
-        FirmwareType::Unknown
-    }
-}
-
-#[cfg(test)]
-#[allow(dead_code)]
-pub(super) struct FwpkgCpldSubcomponent {
-    pub(super) cpld_name: String,
-    pub(super) component_id: String,
-    pub(super) revision: String,
-    pub(super) parent_device_name: String,
-    pub(super) component_index: usize,
-}
-
-#[cfg(test)]
-pub(super) fn map_package_device_name(component: &str) -> Option<&'static str> {
-    match component.to_ascii_lowercase().as_str() {
-        "bmc" => Some("BMC"),
-        "fpga" => Some("SMR"),
-        "erot" => Some("EROT"),
-        "bios" => Some("SBIOS"),
-        "transceiver" => Some("TRANSCEIVER"),
-        _ => None,
-    }
-}
-
-#[cfg(test)]
-pub(super) fn extract_switch_version_string(firmware: &Value) -> String {
-    for field in &["actual-firmware", "version", "Version", "sys_version"] {
-        if let Some(v) = firmware.get(*field).and_then(Value::as_str) {
-            return v.to_owned();
-        }
-    }
-    "unknown".to_owned()
-}
-
-#[cfg(test)]
-pub(super) fn build_cpld_package_version(sub: &FwpkgCpldSubcomponent) -> String {
-    format!("CPLD{}_{}", sub.component_id, sub.revision)
-}
-
-#[cfg(test)]
-pub(super) fn strip_leading_zeros(value: &str) -> String {
-    match value.find(|c: char| c != '0') {
-        Some(pos) => value[pos..].to_owned(),
-        None => "0".to_owned(),
-    }
-}
-
-#[cfg(test)]
-pub(super) fn normalize_cpld_version_string(version: &str) -> String {
-    if version.is_empty() {
-        return String::new();
-    }
-
-    let upper = version.to_ascii_uppercase();
-
-    let mut collapsed = String::with_capacity(upper.len());
-    let mut prev_separator = false;
-
-    for c in upper.chars() {
-        if c.is_ascii_alphanumeric() {
-            collapsed.push(c);
-
-            prev_separator = false;
-        } else if !prev_separator {
-            collapsed.push('_');
-
-            prev_separator = true;
-        }
-    }
-
-    let re = Regex::new(r"(?:^|_)(?:CPLD_*)?([0-9]+)_*REV_?([0-9]+)(?:_|$)").expect("valid regex");
-
-    if let Some(caps) = re.captures(&collapsed) {
-        format!(
-            "CPLD{}_REV{}",
-            strip_leading_zeros(&caps[1]),
-            strip_leading_zeros(&caps[2])
-        )
-    } else {
-        collapsed
-    }
-}
 
 // ── Reboot hints / job ID extraction ────────────────────────────────
 

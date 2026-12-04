@@ -486,6 +486,7 @@ sftp_step_timeout_seconds = {{ .Values.apiServer.sftpStepTimeoutSeconds }}
 firmware_task_timeout_seconds = {{ .Values.apiServer.firmwareTaskTimeoutSeconds }}
 onie_recovery_timeout_seconds = {{ .Values.apiServer.onieRecoveryTimeoutSeconds }}
 recovered_credential_save_timeout_seconds = {{ .Values.apiServer.recoveredCredentialSaveTimeoutSeconds }}
+password_recovery_timeout_seconds = {{ .Values.apiServer.passwordRecoveryTimeoutSeconds }}
 firmware_task_poll_interval_seconds = {{ .Values.apiServer.firmwareTaskPollIntervalSeconds }}
 firmware_task_transient_error_timeout_seconds = {{ .Values.apiServer.firmwareTaskTransientErrorTimeoutSeconds }}
 compute_power_on_timeout_seconds = {{ .Values.apiServer.computePowerOnTimeoutSeconds }}
@@ -519,6 +520,20 @@ bf3_nic = {{ index $flintDevices "bf3Nic" }}
 {{- end }}
 {{- end }}
 {{- end }}
+{{- end }}
+
+{{- $logCollection := .Values.apiServer.logCollection | default dict }}
+{{- if dig "enabled" false $logCollection }}
+
+[log_collection]
+enabled = true
+{{- $nvdebugPath := dig "nvdebugPath" "" $logCollection }}
+{{- if not $nvdebugPath }}
+{{- fail "apiServer.logCollection.nvdebugPath must be set when apiServer.logCollection.enabled is true" }}
+{{- end }}
+nvdebug_path = {{ $nvdebugPath | quote }}
+output_root = {{ dig "outputRoot" "/var/lib/rms/log-bundles" $logCollection | quote }}
+timeout_seconds = {{ dig "timeoutSeconds" 600 $logCollection }}
 {{- end }}
 
 {{- $tracing := .Values.apiServer.tracing | default dict }}

@@ -30,6 +30,7 @@ nvfwupd = { workspace = true }
 noyalib = { workspace = true }
 nvssvt = { workspace = true }
 nvswitch_cli = { workspace = true }
+nvdebug_cli = { workspace = true }
 nvue_client = { workspace = true }
 opentelemetry = { workspace = true }
 opentelemetry-http = { workspace = true }

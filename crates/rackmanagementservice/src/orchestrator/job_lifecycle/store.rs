@@ -15,12 +15,14 @@
  * limitations under the License.
  */
 
+use crate::domain::log_collection::LogCollectionAttempt;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use super::ids::JobId;
 use super::registry::{JobLifecycleState, JobScope, JobSnapshot, LifecycleTransition};
+use super::state::JobState;
 
 /// Authoritative job records and the indexes derived from them.
 ///
@@ -62,6 +64,10 @@ impl JobStore {
     /// Returns a borrowed snapshot for a known job.
     pub(super) fn get(&self, job_id: &JobId) -> Option<&JobSnapshot> {
         self.by_id.get(job_id)
+    }
+
+    pub(super) fn get_mut(&mut self, job_id: &JobId) -> Option<&mut JobSnapshot> {
+        self.by_id.get_mut(job_id)
     }
 
     /// Iterates over every authoritative job snapshot.
@@ -153,10 +159,9 @@ impl JobStore {
 
     /// Returns whether a top-level job can accept a newly constructed child.
     pub(super) fn can_accept_child(&self, parent_job_id: &JobId) -> bool {
-        let Some(parent) = self.by_id.get(parent_job_id) else {
-            return false;
-        };
-        !parent.state.is_terminal() && parent.parent_job_id.is_none()
+        self.by_id
+            .get(parent_job_id)
+            .is_some_and(JobSnapshot::accepts_children)
     }
 
     /// Appends an already-inserted child snapshot's ID to its parent.
@@ -167,10 +172,12 @@ impl JobStore {
         let Some(parent) = self.by_id.get_mut(parent_job_id) else {
             return false;
         };
-        if parent.state.is_terminal() || parent.parent_job_id.is_some() {
+        if !parent.accepts_children() {
             return false;
         }
         parent.child_job_ids.push(child.job_id.clone());
+        let counts = parent.child_counts.get_or_insert_default();
+        *counts.count_mut(child.state.execution_state()) += 1;
         parent.touch();
         true
     }
@@ -195,8 +202,9 @@ impl JobStore {
 
     /// Applies a lifecycle-state transition and reconciles active-node indexing.
     ///
-    /// The transition returns `Some` with the replacement state when it should
-    /// be applied, or `None` to leave the job unchanged. The result reports
+    /// The transition reads the whole record under the store lock and returns
+    /// `Some` with the replacement state when it should be applied, or `None`
+    /// to leave the job unchanged. The result reports
     /// whether the state changed and classifies the change as a
     /// [`LifecycleTransition`]: the first `Queued -> Running` move
     /// (`Started`), a later `Running -> Running` description update
@@ -204,20 +212,26 @@ impl JobStore {
     pub(super) fn transition_state(
         &mut self,
         job_id: &JobId,
-        transition: impl FnOnce(&JobLifecycleState) -> Option<JobLifecycleState>,
+        transition: impl FnOnce(&JobSnapshot) -> Option<JobLifecycleState>,
     ) -> (bool, Option<LifecycleTransition>) {
-        let (index_change, event) = {
+        let (index_change, parent_change, event) = {
             let Some(record) = self.by_id.get_mut(job_id) else {
                 return (false, None);
             };
+
             let was_indexed = should_index(record);
-            let was_queued = matches!(record.state, JobLifecycleState::Queued { .. });
-            let was_running = matches!(record.state, JobLifecycleState::Running { .. });
-            let was_terminal = record.state.is_terminal();
-            let Some(next_state) = transition(&record.state) else {
+
+            let Some(next_state) = transition(record) else {
                 return (false, None);
             };
 
+            let previous = record.state.execution_state();
+            let next = next_state.execution_state();
+            let parent_change = record
+                .parent_job_id
+                .as_ref()
+                .filter(|_| previous != next)
+                .map(|id| (id.clone(), previous, next));
             record.state = next_state;
             record.touch();
 
@@ -230,18 +244,33 @@ impl JobStore {
                     is_indexed,
                 )
             });
-            let is_running = matches!(record.state, JobLifecycleState::Running { .. });
-            let event = if was_queued && is_running {
-                Some(LifecycleTransition::Started(record.clone()))
-            } else if was_running && is_running {
-                Some(LifecycleTransition::Progress(record.clone()))
-            } else if !was_terminal && record.state.is_terminal() {
-                Some(LifecycleTransition::Terminal(record.clone()))
-            } else {
-                None
+            let event = match (previous, next) {
+                (JobState::Queued, JobState::Running) => {
+                    Some(LifecycleTransition::Started(record.clone()))
+                }
+                (JobState::Running, JobState::Running) => {
+                    Some(LifecycleTransition::Progress(record.clone()))
+                }
+                (before, after) if !before.is_terminal() && after.is_terminal() => {
+                    Some(LifecycleTransition::Terminal(record.clone()))
+                }
+                _ => None,
             };
-            (index_change, event)
+            (index_change, parent_change, event)
         };
+
+        if let Some((parent_id, previous, next)) = parent_change
+            && let Some(parent) = self.by_id.get_mut(&parent_id)
+            && !parent.state.is_terminal()
+        {
+            let counts = parent
+                .child_counts
+                .as_mut()
+                .expect("attached child has parent counters");
+            *counts.count_mut(previous) -= 1;
+            *counts.count_mut(next) += 1;
+            parent.touch();
+        }
 
         if matches!(event, Some(LifecycleTransition::Terminal(_))) {
             self.release_scopes(job_id);
@@ -286,6 +315,36 @@ impl JobStore {
 
         for job_id in expired {
             self.remove(&job_id);
+        }
+    }
+
+    /// Adds a log collection to an active job.
+    ///
+    /// Returns nothing, unlike this store's other writes:
+    /// a refused update belongs to a job that is gone or has ended,
+    /// and _no caller can act on that_.
+    ///
+    /// The warning is enough.
+    pub(super) fn add_log_collection(&mut self, job_id: &JobId, attempt: LogCollectionAttempt) {
+        let Some(record) = self.by_id.get_mut(job_id) else {
+            tracing::warn!(%job_id, "log collection not recorded; no such job");
+            return;
+        };
+        if record.state.is_terminal() {
+            tracing::warn!(%job_id, "log collection not recorded; the job has ended");
+        } else {
+            record.log_collection.record(attempt);
+        }
+    }
+
+    /// Stores the result a forced shutdown publishes; an ended job keeps its result.
+    pub(super) fn set_shutdown_result(&mut self, job_id: &JobId, result_json: Option<String>) {
+        if let Some(record) = self
+            .by_id
+            .get_mut(job_id)
+            .filter(|record| !record.state.is_terminal())
+        {
+            record.shutdown_result_json = result_json;
         }
     }
 
@@ -475,6 +534,10 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::*;
+    use crate::domain::log_collection::{
+        LogCollection, LogCollectionEntry, LogCollectionNotRun, LogCollectionNotRunReason,
+        LogCollectionTrigger,
+    };
 
     fn leaf(description: &str) -> JobSnapshot {
         let now = Utc::now();
@@ -491,9 +554,12 @@ mod tests {
             updated_at_mono: Instant::now(),
             mono_inversion_warned: false,
             child_job_ids: Vec::new(),
+            child_counts: None,
             parent_job_id: None,
             cancellation_token: CancellationToken::new(),
             workflow_type: None,
+            log_collection: LogCollection::NotCollected,
+            shutdown_result_json: None,
         }
     }
 
@@ -631,6 +697,33 @@ mod tests {
                 result_json: String::new(),
             })
         });
+    }
+
+    #[test]
+    fn an_active_job_takes_log_collections_and_an_ended_one_does_not() {
+        let mut store = JobStore::default();
+        let job = store.insert(leaf("queued"));
+
+        let not_run =
+            |trigger| LogCollectionNotRun::new(trigger, LogCollectionNotRunReason::Unavailable);
+
+        // Collection is on, so only the store can drop the second one.
+        store.add_log_collection(
+            &job.job_id,
+            LogCollectionAttempt::NotRun(not_run(LogCollectionTrigger::ComponentInRecovery)),
+        );
+        complete_leaf(&mut store, &job.job_id);
+        store.add_log_collection(
+            &job.job_id,
+            LogCollectionAttempt::NotRun(not_run(LogCollectionTrigger::StepFailed)),
+        );
+
+        assert_eq!(
+            store.by_id[&job.job_id].log_collection,
+            LogCollection::Enabled(vec![LogCollectionEntry::NotRun(not_run(
+                LogCollectionTrigger::ComponentInRecovery
+            ))])
+        );
     }
 
     #[test]

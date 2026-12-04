@@ -558,6 +558,41 @@ pub struct FirmwareVersionCheckSummary {
     pub details: Value,
 }
 
+/// A version advertised by a manifest, without a local firmware package.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FirmwareVersionMetadata {
+    /// Logical component name, including any variant or instance suffix.
+    pub component: String,
+    pub version: String,
+    pub sku_id: String,
+    /// Selected update/inventory target; an inventory URI restricts the instance.
+    pub target: String,
+    /// Parent manifest component, such as BMC or HMC, to preserve package scope.
+    pub bundle: String,
+    /// Optional platform matching scope; the original bundle remains the result identity.
+    pub matching_bundle: String,
+}
+
+/// Outcome of a manifest-to-inventory comparison.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirmwareMetadataStatus {
+    Matched,
+    Mismatched,
+    Missing,
+    Unverified,
+}
+
+/// One manifest expectation resolved to a single installed instance.
+/// An absent instance is retained as a missing/unverified result.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FirmwareMetadataComparison {
+    pub metadata: FirmwareVersionMetadata,
+    /// Zero or one entry; separate physical instances have separate results.
+    pub installed: Vec<FirmwareComponent>,
+    pub status: FirmwareMetadataStatus,
+    pub reason: String,
+}
+
 /// Firmware inventory entry returned by the workflow API.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FirmwareComponent {

@@ -43,11 +43,8 @@ pub const NMX_C_FM_CONFIG_FILE: &str = "fm_config";
 pub const NMX_C_SM_CONFIG_FILE: &str = "sm_config";
 pub const NMX_C_TOPOLOGY_KEY: &str = "MNNVL_TOPOLOGY";
 
-/// Generated protobuf types from `switch_client.proto`.
-pub mod nmxc_model {
-    #![allow(clippy::all, unused_qualifications, non_snake_case)]
-    pub use crate::api::grpc::proto::switch_client::*;
-}
+/// Generated protobuf types from `nmx_c.proto`.
+pub use crate::api::grpc::proto::nmx_c as nmxc_model;
 
 pub use response::find_static_config_value;
 pub(crate) use response::static_config_file_values;
@@ -71,6 +68,13 @@ pub enum NmxcError {
         return_code: i32,
         operation: &'static str,
     },
+
+    /// The controller rejected the protocol version sent in Hello.
+    #[error("NMX-C Hello version mismatch (sent {major_version}.{minor_version})")]
+    HelloVersionMismatch {
+        major_version: i32,
+        minor_version: i32,
+    },
 }
 
 impl NmxcError {
@@ -79,10 +83,13 @@ impl NmxcError {
         Self::Status(tonic::Status::unknown(msg.into()))
     }
 
-    /// NMX-C `server_header.return_code` when this error is [`NmxcError::NmxReturnCode`].
+    /// Returns the NMX-C `server_header.return_code` for an application error.
     pub fn nmx_return_code(&self) -> Option<i32> {
         match self {
             Self::NmxReturnCode { return_code, .. } => Some(*return_code),
+            Self::HelloVersionMismatch { .. } => {
+                Some(nmxc_model::StReturnCode::NmxStVersionMismatch as i32)
+            }
             _ => None,
         }
     }
@@ -322,14 +329,20 @@ impl NmxcPool for NmxcClientPool {
 /// Optional capability defaults return `Unimplemented` when a client lacks support.
 #[async_trait::async_trait]
 pub trait Nmxc: Send + Sync + 'static {
-    /// Perform a Hello handshake with the NMX-C controller.
-    async fn hello(&mut self, gateway_id: &str) -> Result<nmxc_model::NmxHelloResponse, NmxcError>;
+    /// Perform a Hello handshake with the protocol version defined by RMS's
+    /// vendored NMX-C schema.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NmxcError::HelloVersionMismatch`] with the sent version when the
+    /// controller reports a version mismatch.
+    async fn hello(&mut self, gateway_id: &str) -> Result<nmxc_model::ServerHello, NmxcError>;
 
     /// Read control-plane state and independent controller health.
     async fn get_domain_state_info(
         &mut self,
         _gateway_id: &str,
-    ) -> Result<nmxc_model::NmxDomainStateInfo, NmxcError> {
+    ) -> Result<nmxc_model::DomainStateInfo, NmxcError> {
         Err(NmxcError::Status(tonic::Status::unimplemented(
             "GetDomainStateInfo is not supported by this NMX client",
         )))
@@ -339,7 +352,7 @@ pub trait Nmxc: Send + Sync + 'static {
     async fn get_topology_info(
         &mut self,
         _gateway_id: &str,
-    ) -> Result<nmxc_model::NmxFmTopologyInfo, NmxcError> {
+    ) -> Result<nmxc_model::FmTopologyInfo, NmxcError> {
         Err(NmxcError::Status(tonic::Status::unimplemented(
             "GetTopologyInfo is not supported by this NMX client",
         )))
@@ -349,7 +362,7 @@ pub trait Nmxc: Send + Sync + 'static {
     async fn get_switch_node_info_list(
         &mut self,
         _gateway_id: &str,
-    ) -> Result<nmxc_model::NmxGetSwitchNodeInfoListResponse, NmxcError> {
+    ) -> Result<nmxc_model::GetSwitchNodeInfoListResponse, NmxcError> {
         Err(NmxcError::Status(tonic::Status::unimplemented(
             "GetSwitchNodeInfoList is not supported by this NMX client",
         )))
@@ -359,7 +372,7 @@ pub trait Nmxc: Send + Sync + 'static {
     async fn get_compute_node_info_list(
         &mut self,
         _gateway_id: &str,
-    ) -> Result<nmxc_model::NmxGetComputeNodeInfoListResponse, NmxcError> {
+    ) -> Result<nmxc_model::GetComputeNodeInfoListResponse, NmxcError> {
         Err(NmxcError::Status(tonic::Status::unimplemented(
             "GetComputeNodeInfoList is not supported by this NMX client",
         )))
@@ -371,22 +384,25 @@ pub trait Nmxc: Send + Sync + 'static {
         config_file_name: &str,
         key: &str,
         gateway_id: &str,
-    ) -> Result<nmxc_model::NmxGetStaticConfigResponse, NmxcError>;
+    ) -> Result<nmxc_model::StaticConfigResponse, NmxcError>;
 
     /// Read complete NMX-C static configuration files.
     async fn get_static_config_files(
         &mut self,
         config_file_names: &[&str],
         gateway_id: &str,
-    ) -> Result<nmxc_model::NmxGetStaticConfigResponse, NmxcError>;
+    ) -> Result<nmxc_model::StaticConfigResponse, NmxcError>;
 
+    /// Writes one validated static-configuration entry.
+    ///
+    /// Taking `managed_config::StaticConfigEntry` rather than loose strings
+    /// keeps RMS's name and literal-syntax rules on every path that reaches a
+    /// controller, including paths added later.
     async fn set_static_config(
         &mut self,
-        config_file_name: &str,
-        key: &str,
-        value: &str,
+        entry: &managed_config::StaticConfigEntry,
         gateway_id: &str,
-    ) -> Result<nmxc_model::NmxReturnCode, NmxcError>;
+    ) -> Result<nmxc_model::ReturnCode, NmxcError>;
 
     /// Writes the supplied complete static configuration file without altering its content.
     ///
@@ -408,7 +424,7 @@ pub trait Nmxc: Send + Sync + 'static {
         _config_file_name: &str,
         _content: &str,
         _gateway_id: &str,
-    ) -> Result<nmxc_model::NmxReturnCode, NmxcError> {
+    ) -> Result<nmxc_model::ReturnCode, NmxcError> {
         Err(NmxcError::Status(tonic::Status::unimplemented(
             "SetStaticConfig file-content writes are not supported by this NMX client",
         )))
@@ -423,10 +439,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Nmxc for LegacyNmxc {
-        async fn hello(
-            &mut self,
-            gateway_id: &str,
-        ) -> Result<nmxc_model::NmxHelloResponse, NmxcError> {
+        async fn hello(&mut self, gateway_id: &str) -> Result<nmxc_model::ServerHello, NmxcError> {
             self.0.hello(gateway_id).await
         }
 
@@ -435,7 +448,7 @@ mod tests {
             config_file_name: &str,
             key: &str,
             gateway_id: &str,
-        ) -> Result<nmxc_model::NmxGetStaticConfigResponse, NmxcError> {
+        ) -> Result<nmxc_model::StaticConfigResponse, NmxcError> {
             self.0
                 .get_static_config(config_file_name, key, gateway_id)
                 .await
@@ -445,7 +458,7 @@ mod tests {
             &mut self,
             config_file_names: &[&str],
             gateway_id: &str,
-        ) -> Result<nmxc_model::NmxGetStaticConfigResponse, NmxcError> {
+        ) -> Result<nmxc_model::StaticConfigResponse, NmxcError> {
             self.0
                 .get_static_config_files(config_file_names, gateway_id)
                 .await
@@ -453,14 +466,10 @@ mod tests {
 
         async fn set_static_config(
             &mut self,
-            config_file_name: &str,
-            key: &str,
-            value: &str,
+            entry: &managed_config::StaticConfigEntry,
             gateway_id: &str,
-        ) -> Result<nmxc_model::NmxReturnCode, NmxcError> {
-            self.0
-                .set_static_config(config_file_name, key, value, gateway_id)
-                .await
+        ) -> Result<nmxc_model::ReturnCode, NmxcError> {
+            self.0.set_static_config(entry, gateway_id).await
         }
     }
 
@@ -473,10 +482,10 @@ mod tests {
             ..Default::default()
         });
 
-        let response = client
-            .set_static_config("fm_config", "SETTING", "value", "gateway")
-            .await
-            .unwrap();
+        let entry = managed_config::StaticConfigEntry::new("fm_config", "SETTING", "value")
+            .expect("valid static config entry");
+
+        let response = client.set_static_config(&entry, "gateway").await.unwrap();
 
         assert_eq!(response, success);
 

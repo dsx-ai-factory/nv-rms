@@ -1,0 +1,60 @@
+{
+  "ProductName": "LPX30",
+  "Milestones": [
+    {
+      "Name": "0.3-build1",
+      "BoardSKUs": [
+        {
+          "Name": "P4229-LPX30",
+          "Type": "Compute Tray",
+          "Components": {
+            "Firmware": [
+              {
+                "Component": "HMC",
+                "Version": "example-hmc-version",
+                "Locations": [
+                  {
+                    "Location": "https://example.invalid/lp30/hmc-signing.crt",
+                    "LocationType": "HTTPS",
+                    "Type": ""
+                  },
+                  {
+                    "Location": "https://example.invalid/lp30/nvfw_LPX30-P4229-HMC_example_prod-signed.fwpkg",
+                    "LocationType": "HTTPS",
+                    "Type": ""
+                  },
+                  {
+                    "Location": "https://example.invalid/lp30/hmc-signing.pem",
+                    "LocationType": "HTTPS",
+                    "Type": ""
+                  }
+                ]
+              },
+              {
+                "Component": "BMC",
+                "Version": "example-bmc-version",
+                "Locations": [
+                  {
+                    "Location": "https://example.invalid/lp30/bmc-signing.crt",
+                    "LocationType": "HTTPS",
+                    "Type": ""
+                  },
+                  {
+                    "Location": "https://example.invalid/lp30/nvfw_LPX30-P4229-BMC_example_prod-signed.fwpkg",
+                    "LocationType": "HTTPS",
+                    "Type": ""
+                  },
+                  {
+                    "Location": "https://example.invalid/lp30/bmc-image.bin",
+                    "LocationType": "HTTPS",
+                    "Type": ""
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -38,6 +38,7 @@ structs. This table maps each Helm value to the `config.toml` key it produces:
 | `firmwareTaskTimeoutSeconds` | `[workflows] firmware_task_timeout_seconds` | `10800` |
 | `onieRecoveryTimeoutSeconds` | `[workflows] onie_recovery_timeout_seconds` | `900` |
 | `recoveredCredentialSaveTimeoutSeconds` | `[workflows] recovered_credential_save_timeout_seconds` | `300` |
+| `passwordRecoveryTimeoutSeconds` | `[workflows] password_recovery_timeout_seconds` | `600` |
 | `firmwareTaskPollIntervalSeconds` | `[workflows] firmware_task_poll_interval_seconds` | `30` |
 | `firmwareTaskTransientErrorTimeoutSeconds` | `[workflows] firmware_task_transient_error_timeout_seconds` | `900` |
 | `computePowerOnTimeoutSeconds` | `[workflows] compute_power_on_timeout_seconds` | `60` |
@@ -48,6 +49,10 @@ structs. This table maps each Helm value to the `config.toml` key it produces:
 | `artifactRequireSha256` | `[workflows] artifact_require_sha256` | `false` |
 | `artifactHttpsHosts` | `[workflows] artifact_https_hosts` | empty |
 | `artifactAllowPrivateTargets` | `[workflows] artifact_allow_private_targets` | `true` |
+| `logCollection.enabled` | `[log_collection] enabled` | `false`; off, the chart renders no `[log_collection]` |
+| `logCollection.nvdebugPath` | `[log_collection] nvdebug_path` | unset |
+| `logCollection.outputRoot` / `logCollection.persistentVolumeClaim` | `[log_collection] output_root` | `/var/lib/rms/log-bundles`, no volume |
+| `logCollection.timeoutSeconds` | `[log_collection] timeout_seconds` | `600` |
 | `logLevel` | `[logging] log_level` | `info` + caps |
 | `tracing.endpoint` | `[tracing] endpoint` | unset; no remote export |
 | `tracing.protocol` | `[tracing] protocol` | `grpc` |

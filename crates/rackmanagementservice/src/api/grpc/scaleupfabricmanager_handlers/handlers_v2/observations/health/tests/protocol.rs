@@ -12,6 +12,14 @@ fn protocol_health_and_control_plane_values_preserve_wire_meanings() {
     use rm::ScaleUpFabricControlPlaneState as ControlPlane;
     use rm::ScaleUpFabricReportedStatus as Health;
 
+    let controller_fault = [
+        Health::Abnormal,
+        Health::Unknown,
+        Health::Unknown,
+        Health::Unknown,
+        Health::Unknown,
+    ];
+
     let cases = [
         (-1, ControlPlane::Unknown, [Health::Unknown; 5]),
         (0, ControlPlane::Unknown, [Health::Unknown; 5]),
@@ -29,16 +37,19 @@ fn protocol_health_and_control_plane_values_preserve_wire_meanings() {
                 Health::Abnormal,
             ],
         ),
-        (5, ControlPlane::Failed, [Health::Unknown; 5]),
-        (6, ControlPlane::Unknown, [Health::Unknown; 5]),
-        (7, ControlPlane::Unknown, [Health::Unknown; 5]),
+        (5, ControlPlane::Failed, controller_fault),
+        (6, ControlPlane::Unknown, controller_fault),
+        (7, ControlPlane::Unknown, controller_fault),
+        (8, ControlPlane::Unknown, controller_fault),
+        (9, ControlPlane::Unknown, controller_fault),
+        (10, ControlPlane::Unknown, [Health::Unknown; 5]),
         (i32::MIN, ControlPlane::Unknown, [Health::Unknown; 5]),
         (i32::MAX, ControlPlane::Unknown, [Health::Unknown; 5]),
     ];
 
     for (raw, expected_control_plane, expected_health) in cases {
         let samples = FabricSamples {
-            domain: Ok(nmx::NmxDomainStateInfo {
+            domain: Ok(nmx::DomainStateInfo {
                 control_plane_state: raw,
                 nmx_controller_health: raw,
                 ..Default::default()
@@ -121,7 +132,7 @@ fn protocol_port_states_preserve_health_and_exclusions() {
     ];
 
     for (port_type, port_admin_state, physical_state, logical_state, expected) in cases {
-        let port = nmx::NmxPortTopoInfo {
+        let port = nmx::PortTopoInfo {
             port_type,
             port_admin_state,
             physical_state,
@@ -135,7 +146,7 @@ fn protocol_port_states_preserve_health_and_exclusions() {
 
 #[test]
 fn operational_links_exclude_intentional_down_and_preserve_unknown_states() {
-    let mut port = nmx::NmxPortTopoInfo {
+    let mut port = nmx::PortTopoInfo {
         port_type: 2,
         port_admin_state: 2,
         physical_state: 1,

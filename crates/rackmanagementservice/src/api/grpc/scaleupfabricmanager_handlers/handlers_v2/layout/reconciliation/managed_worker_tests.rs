@@ -14,20 +14,20 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use super::super::super::reconciliation_tests::TEST_NMX_CONTROLLER_PORT_LOCK;
 use super::*;
 use crate::api::grpc::scaleupfabricmanager_handlers::EphemeralSwitch;
 use crate::api::grpc::server::SwitchTlsRoots;
 use crate::config::fabric_layout::FabricPosition;
 use crate::domain::node::{Node, NodeType};
-use crate::libnmxc::test_support::{FakeNmxc, fabric_responses};
+use crate::libnmxc::nmxc_model::nmx_controller_server::{NmxController, NmxControllerServer};
+use crate::libnmxc::test_support::{FabricResponses, FakeNmxc, fabric_responses};
 use crate::libnmxc::{NMX_C_FM_CONFIG_FILE, NMX_C_TOPOLOGY_KEY, nmxc_model};
 use crate::nodes::switch_gb200_nvidia::ScaleUpLinkChange;
 use crate::nodes::switch_gb200_nvidia::SwitchGb200Nvidia;
 use crate::nodes::{ScaleUpLinkSnapshot, SwitchScaleUpManagement};
 use crate::orchestrator::fabric_operation::FabricOperationIntent;
-use crate::orchestrator::job_tracker::{JobTracker, JobType};
-use crate::orchestrator::rack_manager::RackManager;
-use crate::persistence::Backends;
+use crate::orchestrator::job_tracker::JobType;
 use crate::utilities::error::{ErrorCode, Result as RmsResult, RmsError};
 
 use nvue_client::interface::InterfaceCollection;
@@ -35,11 +35,9 @@ use nvue_client::interface::InterfaceLinkState;
 
 use serde_json::Value;
 use tokio_stream::wrappers::TcpListenerStream;
+use tonic::{Request, Response, Status};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
-
-// The production controller port is fixed. These local fixture owners serialize.
-static CONTROLLER_PORT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Event {
@@ -335,131 +333,77 @@ impl Drop for LocalHttpsProxy {
     }
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
-struct WireRequest {}
-
-struct WireReply<T>(T);
-
-impl<T: prost::Message + Clone + Send + Sync + 'static> tonic::server::UnaryService<WireRequest>
-    for WireReply<T>
-{
-    type Response = T;
-    type Future = tonic::codegen::BoxFuture<tonic::Response<T>, tonic::Status>;
-
-    fn call(&mut self, _request: tonic::Request<WireRequest>) -> Self::Future {
-        let response = self.0.clone();
-        Box::pin(async move { Ok(tonic::Response::new(response)) })
-    }
-}
-
-#[derive(Clone)]
 struct LocalController {
     events: Arc<Mutex<Vec<Event>>>,
     config_content: Arc<Mutex<String>>,
     hello_failures: Arc<Mutex<usize>>,
+    hardware: FabricResponses,
 }
 
-impl<B> tonic::codegen::Service<http::Request<B>> for LocalController
-where
-    B: tonic::codegen::Body + Send + 'static,
-    B::Error: Into<tonic::codegen::StdError> + Send + 'static,
-{
-    type Response = http::Response<tonic::body::Body>;
-    type Error = std::convert::Infallible;
-    type Future = tonic::codegen::BoxFuture<Self::Response, Self::Error>;
+#[tonic::async_trait]
+impl NmxController for LocalController {
+    async fn hello(
+        &self,
+        _request: Request<nmxc_model::ClientHello>,
+    ) -> Result<Response<nmxc_model::ServerHello>, Status> {
+        let mut failures = self.hello_failures.lock().unwrap();
 
-    fn poll_ready(
-        &mut self,
-        _context: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
-        std::task::Poll::Ready(Ok(()))
-    }
+        if *failures > 0 {
+            *failures -= 1;
 
-    fn call(&mut self, request: http::Request<B>) -> Self::Future {
-        macro_rules! reply {
-            ($response:expr) => {{
-                let response = $response;
-                Box::pin(async move {
-                    let codec = tonic_prost::ProstCodec::default();
-                    let mut grpc = tonic::server::Grpc::new(codec);
-
-                    Ok(grpc.unary(WireReply(response), request).await)
-                })
-            }};
+            return Err(Status::unavailable("controller starting"));
         }
 
-        let header = nmxc_model::NmxServerHeader {
-            return_code: 1,
-            ..Default::default()
-        };
-
-        let location = nmxc_model::NmxLocationInfo {
-            chassis_serial_number: "rack-test-A01".to_owned(),
-            tray_index: 5,
-            location: None,
-        };
-
-        let hardware = fabric_responses(location, &[0], 1, Vec::new(), Some(header.clone()));
-
-        match request.uri().path() {
-            "/nmx_c.NMX_Controller/Hello" => {
-                let mut failures = self.hello_failures.lock().unwrap();
-
-                if *failures > 0 {
-                    *failures -= 1;
-
-                    return Box::pin(async {
-                        Ok(tonic::Status::unavailable("controller starting").into_http())
-                    });
-                }
-
-                reply!(nmxc_model::NmxHelloResponse {
-                    server_header: Some(header)
-                })
-            }
-            "/nmx_c.NMX_Controller/GetStaticConfig" => {
-                reply!(FakeNmxc::static_config_files_response(&[(
-                    NMX_C_FM_CONFIG_FILE,
-                    &self.config_content.lock().unwrap()
-                )]))
-            }
-            "/nmx_c.NMX_Controller/SetStaticConfig" => {
-                self.events.lock().unwrap().push(Event::WriteConfig);
-                reply!(nmxc_model::NmxReturnCode {
-                    server_header: Some(header)
-                })
-            }
-            "/nmx_c.NMX_Controller/GetDomainStateInfo" => {
-                reply!(hardware.domain)
-            }
-            "/nmx_c.NMX_Controller/GetTopologyInfo" => reply!(hardware.topology),
-            "/nmx_c.NMX_Controller/GetSwitchNodeInfoList" => {
-                reply!(hardware.switches)
-            }
-            "/nmx_c.NMX_Controller/GetComputeNodeInfoList" => {
-                reply!(hardware.computes)
-            }
-            _ => Box::pin(async move {
-                let mut response = http::Response::new(tonic::body::Body::default());
-
-                response.headers_mut().insert(
-                    tonic::Status::GRPC_STATUS,
-                    (tonic::Code::Unimplemented as i32).into(),
-                );
-
-                response.headers_mut().insert(
-                    http::header::CONTENT_TYPE,
-                    tonic::metadata::GRPC_CONTENT_TYPE,
-                );
-
-                Ok(response)
-            }),
-        }
+        Ok(Response::new(FakeNmxc::hello_response()))
     }
-}
 
-impl tonic::server::NamedService for LocalController {
-    const NAME: &'static str = "nmx_c.NMX_Controller";
+    async fn get_static_config(
+        &self,
+        _request: Request<nmxc_model::GetStaticConfigRequest>,
+    ) -> Result<Response<nmxc_model::StaticConfigResponse>, Status> {
+        let content = self.config_content.lock().unwrap();
+
+        Ok(Response::new(FakeNmxc::static_config_files_response(&[(
+            NMX_C_FM_CONFIG_FILE,
+            &content,
+        )])))
+    }
+
+    async fn set_static_config(
+        &self,
+        _request: Request<nmxc_model::SetStaticConfigRequest>,
+    ) -> Result<Response<nmxc_model::ReturnCode>, Status> {
+        self.events.lock().unwrap().push(Event::WriteConfig);
+        Ok(Response::new(FakeNmxc::success_return_code()))
+    }
+
+    async fn get_domain_state_info(
+        &self,
+        _request: Request<nmxc_model::GetDomainStateInfoRequest>,
+    ) -> Result<Response<nmxc_model::DomainStateInfo>, Status> {
+        Ok(Response::new(self.hardware.domain.clone()))
+    }
+
+    async fn get_topology_info(
+        &self,
+        _request: Request<nmxc_model::GetTopologyInfoRequest>,
+    ) -> Result<Response<nmxc_model::FmTopologyInfo>, Status> {
+        Ok(Response::new(self.hardware.topology.clone()))
+    }
+
+    async fn get_switch_node_info_list(
+        &self,
+        _request: Request<nmxc_model::GetSwitchNodeInfoListRequest>,
+    ) -> Result<Response<nmxc_model::GetSwitchNodeInfoListResponse>, Status> {
+        Ok(Response::new(self.hardware.switches.clone()))
+    }
+
+    async fn get_compute_node_info_list(
+        &self,
+        _request: Request<nmxc_model::GetComputeNodeInfoListRequest>,
+    ) -> Result<Response<nmxc_model::GetComputeNodeInfoListResponse>, Status> {
+        Ok(Response::new(self.hardware.computes.clone()))
+    }
 }
 
 struct WorkerFixture {
@@ -478,7 +422,7 @@ struct WorkerFixture {
 
 impl WorkerFixture {
     async fn new() -> Self {
-        let port_guard = CONTROLLER_PORT.lock().await;
+        let port_guard = TEST_NMX_CONTROLLER_PORT_LOCK.lock().await;
         let events = Arc::new(Mutex::new(Vec::new()));
         let config_content = Arc::new(Mutex::new(format!("{NMX_C_TOPOLOGY_KEY}=layout-a\n")));
         let hello_failures = Arc::new(Mutex::new(0));
@@ -498,43 +442,37 @@ impl WorkerFixture {
             }
         };
 
+        let location = nmxc_model::LocationInfo {
+            chassis_serial_number: "rack-test-A01".to_owned(),
+            tray_index: 5,
+            location: None,
+        };
+
+        let header = FakeNmxc::success_return_code().server_header;
+        let hardware = fabric_responses(location, &[0], 1, Vec::new(), header);
+
         let controller_service = LocalController {
             events: Arc::clone(&events),
             config_content: Arc::clone(&config_content),
             hello_failures: Arc::clone(&hello_failures),
+            hardware,
         };
 
         let controller = tokio::spawn(async move {
             tonic::transport::Server::builder()
-                .add_service(controller_service)
+                .add_service(NmxControllerServer::new(controller_service))
                 .serve_with_incoming(TcpListenerStream::new(listener))
                 .await
                 .unwrap();
         });
 
         let service = RackManagerServiceImpl {
-            rack_manager: Arc::new(RackManager::new()),
-            job_tracker: Arc::new(JobTracker::new()),
-            firmware_download_cancellations: Arc::new(Mutex::new(HashMap::new())),
-            backends: Backends::memory(),
-            firmware_dir: "firmware".into(),
-            artifact_require_sha256: false,
-            insecure_bmc: true,
-            artifact_download_policy: Default::default(),
             switch_tls_roots: SwitchTlsRoots {
                 insecure_switch: true,
-                ..Default::default()
+                ..SwitchTlsRoots::default()
             },
-            sftp_upload_options: Default::default(),
             nmx_gateway_id: "gateway-test".to_owned(),
-            expected_inventory_catalog: Default::default(),
-            workflow_timings: Default::default(),
-            recovery_profiles: Default::default(),
-            hardware_profiles: Arc::new(
-                crate::config::hardware_profiles::HardwareProfileCatalog::built_in().unwrap(),
-            ),
-            fabric_operations: Arc::new(Default::default()),
-            fabric_layout_catalog: Arc::new(Default::default()),
+            ..RackManagerServiceImpl::new_for_test()
         };
 
         let plan = FabricPlan {
@@ -547,6 +485,7 @@ impl WorkerFixture {
                 config: rm_v2::ScaleUpFabricConfig {
                     topology_type: "layout-a".to_owned(),
                     extra_static_configs: Vec::new(),
+                    ha_config: None,
                 },
                 absent_static_configs: BTreeSet::new(),
             }],
@@ -725,6 +664,7 @@ impl WorkerFixture {
                 config: rm_v2::ScaleUpFabricConfig {
                     topology_type: (*topology).to_owned(),
                     extra_static_configs: Vec::new(),
+                    ha_config: None,
                 },
                 absent_static_configs: BTreeSet::new(),
             });

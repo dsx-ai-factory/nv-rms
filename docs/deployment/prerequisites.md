@@ -20,7 +20,7 @@ apply history (never rack topology). Choose one of three modes via `databaseMode
 | Mode | `databaseMode` | When to use |
 | --- | --- | --- |
 | **External Postgres** (default) | `external` | **Recommended for production.** A Postgres cluster provisioned outside the chart (e.g. Zalando Postgres Operator / Patroni, or CloudNativePG) with an RMS database, user, and a Secret synced into the RMS namespace. HA and resilient. |
-| **Standalone Postgres** | `standalone` | A Postgres `StatefulSet` deployed from the RMS chart, backed by a PVC. Works out of the box but lacks HA/roles. |
+| **Standalone Postgres** | `standalone` | A Postgres `StatefulSet` deployed from the RMS chart, backed by a PVC. Lacks HA/roles, and requires a credential: set `postgres.auth.existingSecret` or `postgres.auth.password`, or rendering fails. |
 | **In-memory** | `memory` | No database wiring at all; the binary falls back to its in-memory store. **Data is lost on restart** - dev/test only. |
 
 For external and standalone modes, RMS applies its embedded sqlx migrations
@@ -43,9 +43,11 @@ certificates from a CA - for example [cert-manager](https://cert-manager.io/).
 There are **two distinct categories** of certificate:
 
 1. **Inbound (RMS API server mTLS)** - secures traffic between RMS clients and the
-   RMS gRPC API. Clients must present certificates issued by the same CA. The CA
-   must issue the **server** certificate with Subject Alternative Names (SANs)
-   matching the RMS service URL, bottom-up:
+   RMS gRPC API. Clients must present certificates issued by the same CA, and
+   that CA must be dedicated to RMS - see
+   [The inbound CA is the authorization boundary](#the-inbound-ca-is-the-authorization-boundary)
+   below. The CA must issue the **server** certificate with Subject Alternative
+   Names (SANs) matching the RMS service URL, bottom-up:
    - `rms-api-server`
    - `rms-api-server.<namespace>`
    - `rms-api-server.<namespace>.svc`
@@ -55,6 +57,28 @@ There are **two distinct categories** of certificate:
    must hold client certs signed by an authority the switch trusts. See
    [Configuring RMS: `[switches]`](../configuration/configuring-rms.md#switches) for the on-disk
    layout RMS expects.
+
+### The inbound CA is the authorization boundary
+
+RMS authorizes every RPC on certificate chain validation alone. It does not
+inspect the subject, SAN, or any other certificate field, and it implements no
+application-level users, roles, or per-RPC authorization. Any certificate that
+chains to `[tls] ca` can therefore power-cycle hardware, flash firmware,
+factory-reset switches, and rotate switch credentials.
+
+**The CA named in `[tls] ca` must be dedicated to RMS and its clients**, as the
+`rms-ca` in the example below is. Treat issuance from it as equivalent to
+granting rack operator access, and keep it under the same approval controls.
+
+Do **not** point `[tls] ca` at an organization-wide or cluster-wide issuer. A
+general-purpose issuer silently extends full rack control to every workload
+holding a certificate from it, and RMS cannot detect that the trust root is
+broader than intended. This applies equally to `certificates.issuerRef.name`
+when the chart issues certificates, since a site supplies that issuer itself.
+
+RMS is additionally expected to run on a controlled management network reachable
+only by trusted services and operators; the dedicated CA is the second half of
+that assumption, not a substitute for it.
 
 ### Chart-managed certificates
 
@@ -70,10 +94,22 @@ algorithm, and SANs are all values, so they can vary per site. See
 full override surface. The rest of this section covers issuing them outside the
 chart.
 
-Chart-managed certificates are issued and renewed automatically, but only the
-switch client material is picked up automatically. The API server reads its
-certificate once at startup and needs a pod restart; switches keep the
-certificate last installed on them and need `ConfigureSwitchCertificate` re-run.
+Chart-managed certificates are issued and renewed automatically. The switch
+client material and the gRPC listener's certificate are both picked up without
+a restart: the gRPC listener re-reads `cert` and `key` every
+`[tls] cert_reload_interval_seconds` (default 300) and presents a matching
+renewed pair on new handshakes, while connections already open keep the
+certificate from their handshake.
+
+Two things still require a pod restart. The client CA is **not** re-read, so a
+change to `[tls] ca` does not take effect until the pod restarts. And the
+reload covers the gRPC listener only: with `[metrics] tls = true` the metrics
+listener builds its TLS configuration once at startup from the same `cert` and
+`key`, so it keeps serving the certificate it started with even after the gRPC
+listener has picked up the renewed pair.
+
+Switches keep the certificate last installed on them and need
+`ConfigureSwitchCertificate` re-run.
 Plan a redistribution cadence at least as short as `certificates.duration`
 before enabling this - see
 [Rotation and renewal](../../helm/README.md#rotation-and-renewal).

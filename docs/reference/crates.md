@@ -146,6 +146,9 @@ staged updates, factory reset, and CPLD/flint flows.
   `perform_factory_reset`, `show_pkg_content`, `unpack`, `make_upd_targets`,
   `flint_update`, plus `help` / `version`. Global options select the target
   (`-t`), OS target (`-o`), config (`-c`), and verbosity.
+- **Redfish PATCH:** HTTP 400 succeeds only when `/error/code` is a string
+  containing `PatchValueAlreadyExists`. Other HTTP 400 responses fail the request.
+  HTTP 412 permits 1 retry without `If-Match`; a second HTTP 412 fails the request.
 - **Core abstraction:** the async `RFTarget` trait, with a concrete target per
   platform (GB200, GB300/VRNVL72 via wrappers, DGX, GH200, HGX, power shelf, switch).
 
@@ -175,29 +178,34 @@ functions directly.
 ## `nvdebug_cli`
 
 Runs the nvdebug log collector as an executable RMS finds by configuration
-(crate directory `crates/nvdebug_cli`). The CLI is the integration surface
-until nvdebug's Rust port ships as a library crate; RMS then compiles it in
-and this wrapper is removed. It renders the one invocation RFD 0001
-commits to, `collect` with a DUT file, a collector-id list, an output
-directory, and the non-interactive flags, plus the same arguments under
-`--dry-run` and `--version` as the availability probe. It interprets nothing
-nvdebug writes.
+(crate directory `crates/nvdebug_cli`). It renders one invocation, `collect` with a
+DUT file, a collector-id list, an output directory, and the non-interactive
+flags, plus the same arguments under `--dry-run` and `--version` as the
+availability probe. It interprets nothing nvdebug writes.
 
 - **Artifact:** a library (`nvdebug_cli`). The binary `nvdebug-probe` lives
   in its own package, `crates/nvdebug_probe`, so the library carries none of
   its dependencies. It exercises the API against a real nvdebug and a real
   BMC and is not part of the release image.
 - **Types:** `Executable` (an absolute path to a regular file), `Target` (a
-  name, a `Bmc`, a baseboard),
-  `Bmc` (a `BmcHost` and a Redfish login), `BmcHost` (an IP address or a DNS
+  name, a `Bmc`, a baseboard, and an optional host `Login` for host
+  collectors such as H14, refused when its IP's family differs from the
+  BMC's), `Bmc` (a Redfish `Login` and a `BmcTls`), `Login`
+  (a `Host`, a port, a user and a password), `Host` (an IP address or a DNS
   name, without brackets, a port or an IPv6 zone id; nvdebug resolves a name
-  itself),
+  itself), `BmcTls` (`SystemCa` verifies the
+  BMC's certificate against the host's trust store, `Insecure` accepts any),
   `CollectorId`, `CollectRequest` (targets, collectors, an absolute output
-  directory, a timeout with no default), `Collection` (nvdebug's exit status,
-  the output directory, and the start time), `Error` (`Invalid`,
-  `Unavailable`, `Timeout`, `Cancelled`, `Failed`: what a caller decides
-  on), `Detail` (the action and its object as text, and the error behind it
+  directory, a timeout with no default), `Collection` (the output directory
+  and the start time of a run nvdebug ended with 0), `Error` (`Invalid`,
+  `Exited`, `Timeout`, `Cancelled`, `Unavailable`, `Failed`: what a caller
+  decides on), `Detail` (the action and its object as text, and the error behind it
   as `source()`).
+- **BMC port and certificate:** `Login::new` takes the port and `Bmc::new`
+  the certificate check, both with no default, so neither is left to
+  nvdebug's defaults. The DUT file states the check in both keys nvdebug 2.2.0
+  reads, `bmc_rf_tls_mode` and `bmc_rf_verify_ssl`.
+- **Supported nvdebug:** 2.2.0.
 - **Guards:** the BMC password travels in a 0600 file inside a 0700 temporary
   directory, removed when the run ends, never on argv. The directory is
   made and removed on the blocking pool, so a stalled temp mount never holds
@@ -221,19 +229,18 @@ nvdebug writes.
   its content belongs where the configuration is read, and is a later
   change. nvdebug's stdout and stderr are discarded: it writes its own log
   into the run directory, and `--version`, which reads its output, shows a
-  broken install. A run claims its output directory before the spawn, with an
-  exclusive `flock` on the directory held until the run returns, and is
-  refused if another run holds the claim or the directory already holds an
-  nvdebug run. The one `nvdebug_logs_*` directory in it after a run is that
-  run's. A dry run leaves a run directory too, so a collect after it needs
-  a directory of its own. The lock binds every caller of the crate, in any process, and
-  nothing else. It lives as long as the caller: a caller killed outright,
-  with SIGKILL or a crash, drops it, and nothing stops an nvdebug it leaves
-  running. A later run can then share the directory with that nvdebug. A
-  separate directory per run is a later change.
-- **Exit status:** returned as nvdebug reported it. Exit 0 is not treated as
-  success. nvdebug's own status files under the output directory say what
-  each collector did, and reading them is a later change.
+  broken install. nvdebug makes its run directory, `nvdebug_logs_<local
+  time>`, inside the output directory. A caller that gives each run an
+  output directory of its own knows which run directory is whose: a dry
+  run makes one too.
+- **Exit status:** nvdebug's verdict on the run, as a shell sees it when
+  nvdebug runs by hand. Exit 0 is a `Collection`. Anything else is
+  `Error::Exited` with an `Exit`: `CollectionFailed` (exit 3, a partial or failed
+  collection), `Internal` (exit 1, nvdebug's own run failed), `Killed` (a
+  signal the crate did not send), or `Other` (any other code, none of which
+  changes what a caller does). The output directory may still hold logs.
+  The crate reads none of the files nvdebug writes: what each collector did
+  is in its run directory.
 - **Built on:** `tokio` (process, fs), `tokio-util` (`CancellationToken`),
   `secrecy`, `serde_json`, `tempfile`, `thiserror`, `nix` (signals),
   `rustls-pki-types` (`DnsName`). The probe adds `clap`, `eyre` and

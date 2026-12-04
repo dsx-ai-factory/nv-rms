@@ -1690,6 +1690,147 @@ async fn post_action_posts_bmc_advertised_target() {
         .unwrap();
 }
 
+/// Advertise chassis members with optional auxiliary-reset targets for discovery tests.
+async fn mount_aux_chassis(server: &MockServer, targets: &[Option<&str>]) {
+    let members: Vec<_> = (0..targets.len())
+        .map(|i| json!({"@odata.id": format!("/redfish/v1/Chassis/{i}")}))
+        .collect();
+    Mock::given(method("GET"))
+        .and(path("/redfish/v1/Chassis"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"Members": members})))
+        .mount(server)
+        .await;
+    for (i, target) in targets.iter().enumerate() {
+        Mock::given(method("GET"))
+            .and(path(format!("/redfish/v1/Chassis/{i}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "Actions": {"Oem": {"#NvidiaChassis.AuxPowerReset": {"target": target}}}
+            })))
+            .mount(server)
+            .await;
+    }
+}
+
+/// Accept synchronous or asynchronous POST success after resolving one distinct action target.
+#[tokio::test]
+async fn aux_power_cycle_discovers_action_and_accepts_success_responses() {
+    const TARGET: &str = "/redfish/v1/Chassis/BMC_0/Actions/Oem/NvidiaChassis.AuxPowerReset";
+    for status in [200, 202, 204] {
+        let server = MockServer::start().await;
+        // Not every chassis has the action; repeated links to the same target are safe.
+        mount_aux_chassis(&server, &[None, Some(TARGET), Some(TARGET)]).await;
+        Mock::given(method("POST"))
+            .and(path(TARGET))
+            .and(body_json(json!({"ResetType": "AuxPowerCycle"})))
+            .respond_with(if status == 204 {
+                ResponseTemplate::new(status)
+            } else if status == 202 {
+                ResponseTemplate::new(status)
+                    .insert_header("Location", "/redfish/v1/TaskService/Tasks/1")
+                    .set_body_json(json!({}))
+            } else {
+                ResponseTemplate::new(status).set_body_json(json!({}))
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        client_for(&server).aux_power_cycle(None).await.unwrap();
+        assert_eq!(server.received_requests().await.unwrap().len(), 5);
+    }
+}
+
+/// Missing, ambiguous, or foreign action targets must never cause a reset POST.
+#[tokio::test]
+async fn aux_power_cycle_rejects_missing_ambiguous_and_cross_origin_actions() {
+    for targets in [
+        vec![None],
+        vec![Some("/redfish/v1/reset1"), Some("/redfish/v1/reset2")],
+        vec![Some("https://evil.example/reset")],
+        vec![Some("//evil.example/reset")],
+        vec![Some("")],
+    ] {
+        let server = MockServer::start().await;
+        mount_aux_chassis(&server, &targets).await;
+        assert!(client_for(&server).aux_power_cycle(None).await.is_err());
+        assert!(
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .all(|r| r.method == wiremock::http::Method::Get)
+        );
+    }
+}
+
+/// Discovery authentication failures stop the operation before any reset is sent.
+#[tokio::test]
+async fn aux_power_cycle_read_failure_does_not_send_reset() {
+    for failed_path in ["/redfish/v1/Chassis", "/redfish/v1/Chassis/0"] {
+        let server = MockServer::start().await;
+        mount_aux_chassis(&server, &[Some("/redfish/v1/reset")]).await;
+        Mock::given(method("GET"))
+            .and(path(failed_path))
+            .respond_with(ResponseTemplate::new(401))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let error = client_for(&server).aux_power_cycle(None).await.unwrap_err();
+        assert!(
+            matches!(error, RedfishError::Unauthenticated(_)),
+            "{error:?}"
+        );
+        assert!(
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .all(|r| r.method == wiremock::http::Method::Get)
+        );
+    }
+}
+
+/// An explicit path skips discovery and failures never replay a potentially completed reset.
+#[tokio::test]
+async fn aux_power_cycle_override_is_authoritative_and_post_is_not_retried() {
+    for status in [204, 400, 500, 503] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/redfish/v1/custom-aux-reset"))
+            .and(body_json(json!({"ResetType": "AuxPowerCycle"})))
+            .respond_with(ResponseTemplate::new(status))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let result = client_for(&server)
+            .aux_power_cycle(Some("/redfish/v1/custom-aux-reset"))
+            .await;
+        assert_eq!(result.is_ok(), status == 204, "{result:?}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+}
+
+/// Invalid configured paths fail before discovery or any other BMC request.
+#[tokio::test]
+async fn aux_power_cycle_rejects_invalid_override_without_discovery() {
+    let server = MockServer::start().await;
+    for target in [
+        "",
+        "https://evil.example/reset",
+        "//evil.example/reset",
+        "/not-redfish",
+    ] {
+        assert!(
+            client_for(&server)
+                .aux_power_cycle(Some(target))
+                .await
+                .is_err()
+        );
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn post_action_rejects_cross_origin_target() {
     let server = MockServer::start().await;

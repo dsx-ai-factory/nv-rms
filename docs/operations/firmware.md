@@ -10,13 +10,13 @@ Synchronous reads of installed firmware.
 
 | RPC | Behavior | Key inputs | Key outputs |
 | --- | --- | --- | --- |
-| `GetNodeFirmwareInventory` | Firmware inventory for one node. | `rack_id`, `node_id` | `firmware_list[]` (name, version, updateable, target, health, type) |
 | `BatchGetFirmwareInventory` | Firmware inventory for caller-supplied nodes that do not need to be registered. | `nodes` (`NodeSet` with endpoints and credentials) | Common per-node batch result plus successful `nodes[].firmware_list` entries |
-| `CompareFirmwareObject` | Compare a proposed firmware object with installed firmware on caller-supplied nodes without downloading or updating firmware. | `config_json`, `firmware_type`, `nodes`, `component_filters` | Common per-node batch result, object ID, aggregate match flag, and per-component comparisons |
-| `GetRackFirmwareInventory` | Firmware inventory for every node in a rack. | `rack_id` | `nodes[]` (each with `firmware_list`) |
+| `CompareFirmwareObject` | Compare a proposed firmware object with installed firmware on caller-supplied nodes without updating firmware; GPU applicability may require package downloads. | `config_json` or `object_id`, `firmware_type`, `nodes`, optional package and instance filters | Common per-node batch result, object ID, aggregate match flag, and per-instance comparisons |
+| `CompareFirmwareObjectByPLDM` | Compare live inventory using versions parsed from selected PLDM packages. | `config_json` or `object_id`, `nodes`, optional channel and package filters | Common batch result and structured native package comparisons |
 
 `BatchGetFirmwareInventory` is read-only and does not add the supplied nodes to
-RMS inventory. The test client accepts the standard direct-operation node CSV:
+RMS inventory. Supply a one-element set for one device, or supply all selected
+nodes to query a rack. The test client accepts the standard direct-operation node CSV:
 
 ```console
 ./rack_manager_client localhost 8801 --insecure \
@@ -34,23 +34,199 @@ The VR NVL72 LiteOn PF-1114-1RD exposes PSU inventory at a fixed OEM URI that
 Redfish discovery omits. Refer to [Powershelves](#powershelves) for that
 inventory and for power-shelf update behavior.
 
-`CompareFirmwareObject` parses and selects components with the same node
-type mappings and component filters as firmware-object apply, then compares the
-manifest versions with live inventory. It does not persist the manifest,
-download artifacts, start jobs, or activate firmware. Version drift is returned
+### Compare using PLDM package versions
+
+`CompareFirmwareObjectByPLDM` is separate from the SOT-version comparison below.
+Provide exactly one of `config_json` or `object_id`, caller-supplied `nodes`, and
+optionally `firmware_type`, `component_filters`, and
+`node_descriptor_component_filters`. Node and filter resolution follows
+`CompareFirmwareObject`; enum-keyed filters take precedence over descriptor
+filters for the same node type.
+
+The manifest selects eligible `.fwpkg`/`.pldm` payloads. Expected versions come
+entirely from those packages, not manifest `Version` or `SubComponents` fields.
+Recovery images, attestation files, raw binaries, NVOS images, and documentation
+are not compared. Selecting no eligible packages produces a per-node error;
+an explicitly selected component without a PLDM payload also fails that node
+rather than silently omitting it. Packages retain manifest order for native
+overlap resolution.
+This is not a host-side Flint comparison and does not require host SSH for compute
+nodes. It never flashes firmware, activates devices, or starts update jobs.
+
+RMS reuses artifacts from an available, prepared stored object when its catalog
+matches the manifest revision and records the exact artifact as ready. A supplied
+SHA256 is always verified; a missing hash is allowed only when the deployment's
+download policy permits it. A matching SHA256 also permits reuse without a ready
+catalog. Missing or unusable cached artifacts are downloaded into request-owned
+scratch storage using the normal artifact-download and hash policies. Scratch is
+removed when the request finishes or is dropped. This RPC has no access-token
+field, so authenticated sources require usable, previously cached packages.
+Allow sufficient RPC timeout and disk space for package downloads/parsing.
+
+For comparison only, component filters also accept exact AP names from the output
+(for example, `FW_BMC_0` or `HGX_FW_GPU_0`) and full inventory paths, ignoring case.
+AP selectors consider all eligible packages, then restrict the returned rows.
+Existing group selectors still choose their packages and now restrict the rows
+to their platform targets: `BMC` on NVIDIA compute selects `FW_BMC_0`, while `HMC`
+selects the HGX inventory. On switches, `CPLD` selects the group while `CPLD1`
+selects only that reported AP. Multiple selectors are a union. An invalid selector
+fails that node and lists the available AP names; partial selections are not
+silently returned. Components excluded by selection are omitted, not reported as
+`unverified`. In-scope rows lacking usable evidence remain `unverified`.
+Summaries describe the selected rows, and package parse errors remain visible.
+Omitting filters preserves the native full-inventory comparison.
+
+These AP selectors do **not** add support for flashing individual HGX components.
+Firmware apply and update RPC selectors and bundle activation remain unchanged.
+
+Version matching uses NVFWUPD's existing inventory-driven comparison:
+
+- Live inventory entries drive comparison rows. Package-only components absent
+  from inventory are not necessarily reported; this is not a completeness audit.
+- `nodes[].details.components` and `mismatches` are structured objects containing
+  `name`, `inventory_path`, `system_version`, `package_version`, `status`, and `reason`.
+- Row status is `matched`, `mismatched`, or `unverified`. Native package lookup
+  and hardware-identity rules determine applicability; RMS adds no SOT fallback.
+- `matched` means no detected mismatches. It can be true with some or all rows
+  unverified. Inspect `details.all_targets_matched`, `details.status`, and the rows
+  to distinguish positive verification from missing evidence.
+- Batch/node execution success is distinct from version agreement. Download,
+  unsupported-node, and inventory-query failures are per-node failures. Package
+  parse failures follow the native platform policy: an error, or unverified
+  details with `package_parse_errors` on platforms permitting unparsed packages.
+
+### Compare using SOT versions
+
+`CompareFirmwareObject` uses node-type and package filters, then compares the
+manifest versions with live inventory using the selected platform's NVFWUPD
+component-identity rules. The expected versions come from the SOT JSON, not
+from unpacking firmware payloads. Provide exactly one of `config_json` (an inline
+sanitized SOT) or `object_id` (an existing RMS firmware object). Stored artifacts
+need not be downloaded for comparisons whose identities are already present in the SOT.
+Unscoped GPU entries require package metadata as described below. Comparison does not
+persist the manifest, start jobs, or activate firmware. Version drift is returned
 as `FIRMWARE_COMPARISON_STATUS_MISMATCHED` while the RPC and node result remain
 successful; connection, credential, node-definition, and inventory-query errors
 remain per-node failures. Missing inventory entries and entries without a live
-version are reported as `MISSING` and `UNVERIFIED`, respectively. Host-side
-Flint components are also `UNVERIFIED` because this read-only RPC currently uses
-the node's Redfish/NVUE firmware inventory. A component not exposed by a VR NVL72
+version are reported as `MISSING` and `UNVERIFIED`, respectively. CX7/CX8/CX9
+entries are eligible for comparison even where the update planner has no corresponding
+flash target. Redfish inventory is preferred. On LP30, both comparison RPCs read
+inventory only from the BMC; neither uses host SSH. Compute nodes with in-band
+comparison support can use the supplied `host_endpoint` for read-only SSH/Flint
+queries when CX7, CX8, or BF3 NIC entries are absent from Redfish.
+The OS, MST devices, Flint, and sudo access must already work;
+comparison never starts MST, installs tools, stages images, boots, flashes, or resets
+the host. Missing credentials, tools, or readable host versions produce explicit
+`UNVERIFIED` reasons. If one requested NIC family is absent, RMS still compares the
+families present on the host and retains unresolved rows for the absent family.
+LinkX and other unsupported host-only comparisons remain
+`UNVERIFIED`. A component not exposed by a VR NVL72
 switch BMC (for example, NVOS on BMCs that do not report its version) is not
 supplemented from NVUE or silently treated as matched.
+
+A manifest `SKUID` is not a blanket requirement for every installed component.
+For GB200, GB300, and VR NVL72 compute, fixed components such as BMC, HMC,
+ERoT, and SBIOS use NVFWUPD's component and bundle-context matching. GPU and
+SMA variants use hardware SKU matching; some other components use their model
+identifier. The comparison uses reported hardware SKUs when available and follows
+the existing platform's related-chassis lookups and model normalization otherwise,
+caching each identifier lookup for the duration of the request. Switches and
+powershelves retain their own platform rules rather than inheriting compute SKU
+requirements. If multiple fixed-component SKU variants are advertised, the comparison
+resolves the installed SKU before selecting a version. Known non-applicable variants
+are excluded; unknown or ambiguous identity never becomes a match. Individual switch CPLD entries in SOT are compared with the
+corresponding portion of a combined BMC version using NVFWUPD's platform splitter.
+
+Sanitized SOTs can list versions under the plain `GPU` component without variant
+names or SKU IDs. RMS reads the selected bundle's eligible PLDM packages to recover
+raw GPU SKU-to-version mappings, then selects the expected version using each
+installed GPU's Redfish/chassis SKU. Package versions must agree with, and cover,
+the SOT candidates; they never replace the SOT with unrelated expected versions.
+A resolved instance is `MATCHED` or `MISMATCHED`. Missing identities, unreadable
+packages, inconsistent metadata, or missing installed versions remain `UNVERIFIED`.
+Matching any candidate version alone is never sufficient. Other components continue
+comparing normally, and explicit GPU variants/SKUs retain hardware-identity matching.
+
+For `object_id`, RMS can reuse stored package bytes after checking their manifest
+SHA-256. Otherwise it downloads only the needed packages into temporary storage,
+using the existing artifact access policy and digest validation. Each artifact is
+parsed once per request, with temporary files removed afterwards. Inline requests
+support local and unauthenticated HTTP(S) sources; for authenticated repositories,
+first download a stored firmware object using the existing authenticated download
+flow, include artifact SHA-256 values, then compare by `object_id`. No new token or
+SOT fields are required. The native parser reads package metadata without extracting
+payloads; nested packages without directly readable GPU records stay `UNVERIFIED`.
+This does not change firmware update selection, flashing, or activation verification.
+
+BMC and HMC subcomponents retain their parent bundle scope. On Supermicro GB300,
+the top-level BIOS is compared in the HMC scope because its inventory is
+reported as `HGX_FW_CPU_<n>`, but each result retains its original SOT bundle label.
+Typed SBIOS entries
+(`SBIOS_FMC` and `SBIOS_FWS`) match only their corresponding inventory variants;
+one variant cannot satisfy a missing instance of the other. Unknown versions
+or required identifiers produce `UNVERIFIED`, and an absent matching component
+produces `MISSING`; neither counts as a match. `matches_manifest` is true only
+when every selected comparison is `MATCHED`. Selected components and subcomponents
+with blank proposed versions remain in the response as `UNVERIFIED`; they are not
+silently omitted or replaced with a parent package version. An absent optional
+component-level version is also `UNVERIFIED`.
+
+Each reported instance has its own row, version, and status. `inventory_path`
+identifies the actual Redfish resource or host device, while `bundle` identifies
+the parent SOT package. `target` remains the package's configured update selector;
+an inventory path is **not** an instruction to flash that resource. Raw installed
+versions are retained. Comparison recognizes equivalent CPLD hexadecimal-byte
+and dotted-decimal representations, plus CPLD/ERoT separator differences, without
+changing upload targets or activation behavior.
+
+This RPC checks versions of reported inventory instances, not expected device
+counts. For example, a single reported CX9 at the proposed version can satisfy
+a CX9 manifest entry; that result does not prove that all expected CX9 devices
+are present. The SOT does not specify instance counts, and this RPC does not
+enforce expected-inventory profiles. Use a separate inventory completeness check
+when validating the full tray population.
+
+Package filters and exact channel selection are unchanged: `prod` does not
+select `Prod_TS3` or other
+hardware-specific channel names automatically. This RPC still collects live
+inventory and does not consume a NICo inventory snapshot.
 
 For nodes, a concrete `NodeInfo.type` takes precedence and the node descriptor
 is used as its fallback. Descriptor component filters are similarly resolved to
 node types and supplement `component_filters`; an explicit `component_filters`
 entry wins when both selectors resolve to the same node type.
+
+For human-readable selectors, use `node_descriptor_component_filters` rather
+than numeric map keys. For example, the following request fragment selects the
+GB300 BMC package and one live instance (supply `nodes` with BMC credentials):
+
+```json
+{
+  "object_id": "DGX-GB300-NVL72_<version>",
+  "firmware_type": "prod",
+  "node_descriptor_component_filters": [{
+    "node_descriptor": {
+      "attributes": {"role": "compute", "vendor": "nvidia", "product_family": "gb300"}
+    },
+    "component_filter": {"components": ["BMC"]}
+  }],
+  "inventory_components": ["FW_BMC_0"]
+}
+```
+
+`inventory_components` optionally selects exact SOT component names, live inventory
+IDs, or full inventory paths, case-insensitively, within the package selection.
+No substring or wildcard matching is used. A selector that matches nothing fails
+that node's comparison and lists available AP names rather than returning a misleading empty match. Omit package
+filters to consider all eligible packages and then select the desired instances.
+An empty `firmware_type` is inferred only when the manifest has a single channel.
+Nodes need not be registered, and neither an empty node list nor an empty comparison
+is considered a match.
+
+`CompareFirmwareObject` also accepts exact AP names in its per-node-type component
+filters. In that case RMS considers all eligible manifest components before
+selecting those APs. Existing manifest group selectors retain their bundle scope.
+This selection is comparison-only and does not change the update API contract.
 
 ```console
 ./rack_manager_client localhost 8801 --insecure \
@@ -64,23 +240,76 @@ queried successfully and every selected component was verified and matched.
 ## Firmware - asynchronous updates
 
 These start firmware updates and return job IDs. Poll them with
-**`GetFirmwareJobStatus`**. A new update is admitted only if the target node is
-idle; a second job for the same `(rack_id, node_id)` is rejected as "update in
-progress."
+**`GetJobStatus`**. Read the requested job from the `job_states` list. Set
+`include_child_job_states` to `true` to include per-node jobs that RMS still tracks
+when polling a parent.
+Child jobs that are no longer tracked are omitted without failing the request.
+To check whether the child list is complete, compare the returned child job IDs
+with the parent's `child_job_ids`.
+
+A job ID that RMS does not track returns gRPC `NOT_FOUND`. A new update is admitted
+only if the target node is idle; a second job for the same `(rack_id, node_id)` is
+rejected as "update in progress."
 
 | RPC | Behavior | Key inputs | Key outputs |
 | --- | --- | --- | --- |
-| `UpdateFirmware` | Start an async update on one **registered** node: upload each target, poll to completion, optionally activate. | `rack_id`, `node_id`, `firmware_targets[]`, `activate`, `force_update` | `job_id`, `status` |
-| `BatchUpdateFirmwareByNodeType` | Apply the same target(s) to all nodes selected by `node_type` or `node_descriptor` in a registered rack. A concrete `node_type` takes precedence. Each node gets a child job under a **parent** job. | `rack_id`, `node_type` or `node_descriptor`, targets, `activate`, `force_update` | `NodeBatchResponse` (`job_id` = parent), `jobs[]` (node → child job) |
 | `BatchUpdateFirmware` | Apply firmware to a caller-supplied **ephemeral** node list using a per-node-type target map. | `nodes`, `firmware_targets` (map), `activate`, `force_update` | `NodeBatchResponse` (parent `job_id`), `jobs[]` |
-| `GetFirmwareJobStatus` | **Poller** for all firmware-update and firmware-object-apply jobs (leaf or parent). Parent jobs report aggregated child state. | `job_id` | `job_state`, `state_description`, `error_code`, `result_json`, timestamps |
+| `GetJobStatus` | **Poller** for all firmware-update and firmware-object-apply jobs (leaf or parent). Parent jobs report aggregated child state. | `job_id`, `include_child_job_states` | `job_states[]` with `execution_state`, `state_description`, `error_code`, `result_json`, timestamps |
 
-For `BatchUpdateFirmwareByNodeType`, platforms without a `NodeType` enum value
-use `node_descriptor` with `node_type` set to `NODE_TYPE_UNSPECIFIED`. These
-platforms include Wiwynn and Dell GB200, Supermicro GB300, and VR NVL72 LiteOn
-and Delta power shelves. Both selectors support a single `filename` and `target`
-or a `firmware_targets` list. A nonempty `firmware_targets` list takes precedence
-over `filename` and `target`.
+A completed firmware job reports execution completion separately from installed
+version verification. If post-activation verification reports `unverified` or
+cannot extract package version metadata from a selected firmware image, the job
+remains `Completed` and its `state_description` says
+`Completed; installed firmware versions remain unverified after activation`.
+The comparison status, reason, and available diagnostics remain in
+`result_json.post_activation_version_check`; multiple checks appear under
+`post_activation_version_check.stages`. The result's
+`post_activation_versions_unverified` flag records whether an activation stage
+could not verify versions for the selected firmware images. Inventory components
+not covered by those images do not by themselves trigger the unverified completion
+message. Fully completed batch parent descriptions include the number of nodes
+with unverified post-activation versions and up to five affected node IDs, followed by `and N more` when the list is longer. The parent's
+`result_json.unverified_nodes` contains every affected node's `rack_id`, `node_id`,
+and child `job_id`; query the child job for verification reasons and diagnostics.
+`GetJobStatus` returns these descriptions in each `job_states` entry. When no
+post-activation version check runs, the completion description does not mention
+unverified versions.
+
+Dell GB200 treats unverifiable post-activation versions as a verification failure
+and fails the job instead of reporting completion with unverified versions. Components
+whose [external AC cycle is pending](#external-ac-handoff) are reported as unverified
+rather than failing the job.
+A batch with any failed child job remains `Failed`; its result lists the failed
+jobs.
+
+`BatchUpdateFirmware` uses each supplied `NodeInfo.type` to select a target list
+from the `firmware_targets` map. For platforms without a `NodeType` enum value,
+set `NodeInfo.node_descriptor` and leave `NodeInfo.type` unset or set it to
+`NODE_TYPE_UNSPECIFIED`; provide matching target lists in
+`node_descriptor_firmware_targets`. These platforms include Wiwynn and Dell
+GB200, Supermicro GB300, and VR NVL72 LiteOn and Delta power shelves. Both target
+forms use `FirmwareTargetList.targets` entries with `filename` and `target`.
+
+Each `BatchUpdateFirmware` request creates at most one child job per
+`(rack_id, node_id)`. If the child's endpoint is busy, RMS still rejects a
+repeat of that node with a different endpoint. A new request can retry the node.
+
+For profile-backed updates, a selected target can declare
+[`require_host_power_on: true`](../../hardware-profiles/README.md#firmware-targets).
+RMS then confirms host power `On` before recovery or any firmware write, and
+rechecks before each stage with that requirement. An off, unknown, or unreadable
+host fails the asynchronous job in phase `preflight` with a failed-precondition
+error. This applies even with activation disabled or force update enabled. RMS
+does not power on the host automatically. Unselected targets and targets that
+omit the field do not add a host-power prerequisite.
+Cancellation during a power read is reported in phase `cancelled`.
+
+Cancelling a job while RMS polls a device task stops polling, not the device task.
+The cancellation error states that the write outcome remains unverified, unless adapter
+cleanup, such as the Dell ForceUpdate restore, then reads a successful terminal task that
+installed firmware; the error then states that the firmware was written. A task that
+completes as a version-match skip leaves the write outcome unverified. Check the target's
+task and firmware state before retrying.
 
 When NVFWUPD reports a failed task with `Critical` status solely because the
 component image is identical, RMS marks that target `skipped` if neither the
@@ -88,7 +317,7 @@ request nor the target profile enables `ForceUpdate`. RMS confirms the rejection
 with a second task status read; if that read fails, the target remains failed.
 If the second read is nonterminal or no longer confirms an identical-image-only
 rejection, RMS does not skip.
-The target's `reason` in `GetFirmwareJobStatus.result_json` contains the device message. If
+The target's `reason` in `JobStatus.result_json` contains the device message. If
 every target is skipped, the job completes with `status: "already_up_to_date"`
 and no activation. When either setting enables force update, the same task
 rejection remains a failed job. Other task failures remain failures regardless
@@ -98,6 +327,28 @@ RMS also keeps the job failed when the same task reports another component was
 updated or awaits activation, even if its failure message describes an identical image.
 Task start and abort events and the generic task completion error do not count
 as component failures; an unclassified non-OK message still prevents the skip.
+
+Successful `Completed/OK` tasks are also skipped when their structured messages
+explicitly report version-match skips covering every reported component target
+or success. Component outcomes are correlated by component identity; unused
+message arguments do not affect this classification. Recognized transfer and
+progress messages do not establish installation. Generic success messages for
+those same skipped components also do not establish a write. Installation,
+application, pending activation, missing component identities, component
+outcomes without a corresponding skip, unrecognized combinations of message
+registry and name, and non-OK messages prevent this classification. The native
+task state, status, and message remain unchanged.
+RMS reports the target as skipped with the explanation that installed firmware
+versions already match. This applies even when force was requested; the failed
+identical-image rejection policy above is unchanged. Skipped targets do not
+trigger activation.
+
+Package-version verification reports `unverified` when an expected version is
+unavailable. For components whose package version depends on device identity,
+the reason distinguishes unreadable or blank chassis identity metadata from a
+known identity with no comparable package record. Leading and trailing identity
+whitespace is ignored for lookup and diagnostics. A comparison of known,
+different installed and package versions remains `mismatched`.
 
 For NVFWUPD-backed updates, a node may select a configured expected hardware
 inventory with `NodeDescriptor.attributes["inventory_profile"]`. RMS validates
@@ -124,8 +375,8 @@ deadline, while normal kernel TCP failure detection still applies.
 #### GB200 in-band ConnectX updates
 
 NVIDIA and Wiwynn GB200 compute nodes can update CX7, CX8, and BF3 NIC firmware
-through the host OS with Flint. The node registration must provide host SSH
-credentials and BMC credentials.
+through the host OS with Flint. The caller-supplied node definition must provide
+host SSH credentials and BMC credentials.
 
 Before device discovery or flashing, RMS makes the host boot requirement
 explicit. It powers on a host that is not already on and waits up to six minutes
@@ -195,8 +446,11 @@ connector subsets.
 All device paths have the `/dev/mst/` prefix. The `.3` paths are intentional
 module query functions; they must not be removed by NIC VF filtering.
 
-Provide a host endpoint with password-based SSH credentials. SSH uses TOFU with
-RMS's persistent `$HOME/.ssh/known_hosts` file; changed host keys fail validation.
+Provide a host endpoint with password-based SSH credentials. SSH uses TOFU
+against `$HOME/.ssh/known_hosts` in the API server container; changed host keys
+fail validation. The chart mounts no volume there, so learned keys are lost on
+container restart; mount persistent storage to keep TOFU detecting
+substitution across restarts.
 The host must have `mst`, `flint`, `mlxlink`, `sha256sum`, and sufficient root/sudo
 access installed. Before starting MST, LinkX waits up to six minutes for SSH and
 OS readiness, including when an earlier OOB stage has just powered the tray on.
@@ -241,8 +495,8 @@ protects the RMS download, while `LinkxRollout.sha256` protects SSH staging.
 Select `LINKX` in the VR compute descriptor component filter. It is excluded
 from unfiltered default compute updates. Exactly one eligible `.bin` image is
 required; metadata/documentation files are ignored and ambiguous images are
-rejected. Direct `UpdateFirmware`/batch filename-only requests cannot supply
-the rollout policy and are rejected for this component. Set `force_update=false`;
+rejected. Filename-only `BatchUpdateFirmware` requests cannot supply the
+rollout policy and are rejected for this component. Set `force_update=false`;
 forced reflashes and emergency health-check bypasses are not supported.
 
 NVFWUPD checks the image hash locally and after SSH staging, then uses
@@ -319,6 +573,9 @@ still passes through unchanged.
 
 RMS retains this setting while the device task runs and restores its original
 value after a terminal success or failure, or when preparation/upload fails.
+A failed task is restored when RMS first observes the failure. After a successful
+task, RMS records the completed task before task cleanup restores the setting,
+and cleanup retries that restore once for each successful status read.
 The original value is retained when restoration fails, and RMS retries the
 restore before the next upload on that node. After a successful task, a
 restoration failure is logged as a warning and does not fail the update, so
@@ -668,16 +925,18 @@ downloaded all required artifacts. See the
 | `ListFirmwareObjects` | Sync | List entries, optionally filtered. | `only_available?`, `hardware_type?` | `objects[]` |
 | `DeleteFirmwareObject` | Sync | Remove an entry, its on-disk cache, and any in-flight download. | `id` | `OperationResponse` |
 | `SetDefaultFirmwareObject` | Sync | Mark one object default for its hardware type. | `object_id` | `object` |
-| `ApplyStoredFirmwareObject` | Async → `GetFirmwareJobStatus` | Resolve targets from an already-stored, **available** object and start update jobs. Records apply history on success. | `rack_id`, `object_id?`, `hardware_type`, `firmware_type?`, `nodes`, `component_filters`, `force_update` | `NodeBatchResponse` (parent `job_id`), `jobs[]` |
-| `ApplyFirmwareObject` | Async → `GetFirmwareJobStatus` | Ingest an **ephemeral** object from inline `config_json`, download, resolve, and start updates - nothing persisted. | `rack_id`, `config_json`, `access_token?`, `hardware_type`, `firmware_type?`, `nodes`, `component_filters`, `force_update` | `NodeBatchResponse` (parent `job_id`), `jobs[]` |
+| `ApplyStoredFirmwareObject` | Async → `GetJobStatus` | Resolve targets from an already-stored, **available** object and start update jobs. Records apply history on success. | `rack_id`, `object_id?`, `hardware_type`, `firmware_type?`, `nodes`, `component_filters`, `force_update` | `NodeBatchResponse` (parent `job_id`), `jobs[]` |
+| `ApplyFirmwareObject` | Async → `GetJobStatus` | Ingest an **ephemeral** object from inline `config_json`, download, resolve, and start updates - nothing persisted. | `rack_id`, `config_json`, `access_token?`, `hardware_type`, `firmware_type?`, `nodes`, `component_filters`, `force_update` | `NodeBatchResponse` (parent `job_id`), `jobs[]` |
 | `ApplyStoredSwitchSystemImage` | Async → `GetSwitchSystemImageJobStatus` | Resolve a switch **system image** (NVOS) from a stored, available object and start switch image-update jobs. Records history. | `rack_id`, `object_id?`, `hardware_type`, `software_type?`, `nodes`, `allow_onie_recovery`; one `nodes.additional_host_endpoints` entry per node when recovery is enabled | `NodeBatchResponse` (parent `job_id`), `image_filename`, `jobs[]` |
 | `ApplySwitchSystemImage` | Async → `GetSwitchSystemImageJobStatus` | Ephemeral inline-`config_json` variant of the above. | `rack_id`, `config_json`, `access_token?`, `software_type?`, `hardware_type`, `nodes`, `allow_onie_recovery`; one `nodes.additional_host_endpoints` entry per node when recovery is enabled | `NodeBatchResponse` (parent `job_id`), `jobs[]` |
 | `GetFirmwareObjectHistory` | Sync | List prior apply events recorded by the `ApplyStored*` RPCs. | `object_id?`, `rack_ids?` | `records[]` |
 
 For switch system-image apply RPCs, `host_endpoint` remains the NVOS endpoint.
 If omitted, `allow_onie_recovery` is `false`. When it is `true`, each node must
-provide exactly one `additional_host_endpoints` entry with the ONIE SSH address
-and username/password credentials. Both apply paths carry this endpoint into
+provide exactly one `additional_host_endpoints` entry with the ONIE SSH address.
+ONIE credentials may be omitted when it accepts SSH `none` authentication as
+`root`; otherwise supply a username and password for Secure Boot ONIE. Both
+apply paths carry this endpoint into
 the shared switch-image workflow. RMS first probes the normal host endpoint for
 NVOS. If NVOS is absent, RMS requires a valid host endpoint MAC and checks it
 against ONIE's management MAC, plus the additional endpoint MAC when supplied.
@@ -738,6 +997,44 @@ table. RMS does not read objects prepared before versioned artifact catalogs:
 applying one fails with instructions to delete and recreate it, and listing it
 returns no metadata. They are not automatically migrated.
 
+`FirmwareObject.artifact_status.state` reports aggregate artifact preparation:
+
+- `PREPARING`: Artifact preparation is in progress.
+- `READY`: Preparation completed and all required artifacts are ready.
+- `FAILED`: Preparation ended unsuccessfully.
+- `UNSPECIFIED`: The object has no readable, supported artifact catalog.
+
+The state reflects the stored preparation result, including after a restart.
+
+RMS populates this state in Add, Get, List, and SetDefault firmware-object
+responses. `total_artifacts` counts eligible downloadable references, including
+required and optional artifacts, and excludes metadata-only locations. Separate
+references to the same URL count separately, matching the download plan.
+
+`downloaded_artifacts` counts references successfully downloaded, validated, and
+cached. RMS derives this count from the ready-artifact IDs in the stored catalog.
+Published completion updates advance the count while the state remains
+`PREPARING` and retain partial successes if preparation fails. Optional failures can leave
+`downloaded_artifacts` below `total_artifacts` even when the state is `READY`.
+Progress publication runs concurrently with downloads. Each successful unique
+artifact queues one completion ID in a bounded channel sized to the download plan.
+This leaves room for every completion while storage is busy, so downloads do not
+wait for store updates. The publisher accumulates ready IDs and batches pending
+completions before each store update. Final state publication waits for the queue
+to drain and progress publication to finish so progress cannot overwrite the final state.
+Objects without a readable, supported catalog or download plan report zero counts.
+Counts reflect recorded results; older failed preparations did not retain partial successes.
+
+After preparation finishes in `FAILED`, `error_summary` reports the stored
+preparation failure. Multiple required-artifact failures include their manifest
+contexts and are joined with a semicolon and a space. The summary is limited to
+4,096 UTF-8 bytes, including an `... [truncated]` marker when shortened.
+Truncation preserves UTF-8 character boundaries, and the stored preparation
+diagnostic retains its full text.
+The summary is empty while `PREPARING` and for `READY` or `UNSPECIFIED` objects.
+Optional-artifact failures remain log-only and do not prevent readiness.
+Continue to use `available` to check download readiness.
+
 To recreate an object without an artifact catalog:
 
 1. Use `GetFirmwareObject` to save its `config_json`, `hardware_type`, and
@@ -783,8 +1080,8 @@ Unauthenticated HTTP downloads remain supported. Temporary local copies and
 remote downloads are cleaned up on cancellation or failure. Preparation keeps
 typed errors: invalid selections, checksum/cache failures, authentication
 failures, missing files, and transient transport failures have distinct job
-classifications. The legacy firmware-status enum groups some client failures;
-`GetJobStatus` exposes the generic error codes.
+classifications. `GetJobStatus` exposes these classifications through the generic
+`JobError` codes in each `job_states` entry.
 Redirect-policy refusals are failed preconditions, not invalid client arguments.
 Metadata projection rejects ambiguous board selections rather than returning
 partial platform metadata. The catalog remains retrievable with absent metadata,
@@ -809,3 +1106,59 @@ them as stages in one child job: it flashes and activates all in-band targets
 first, then processes and activates the out-of-band targets. A failed or
 cancelled in-band stage prevents the out-of-band stage from starting. Direct
 firmware-update RPCs continue to reject mixed in-band and out-of-band targets.
+
+## Component activation requirements
+
+Compute profiles can declare [per-target activation requirements](../../hardware-profiles/README.md#target-activation-requirements).
+At each enabled stage boundary, RMS runs the requirements of only the targets actually
+written, in the order BMC reset, full compute cycle, then host cycle. Skipped targets do
+not cause resets. `activate=false` suppresses automatic profile-stage resets; mandatory NIC
+activation keeps its existing behavior. A raw Flint or LINKX request matching a target
+that declares requirements fails in phase `planning`.
+
+Host and BMC resets send `PowerCycle` to the ComputerSystem and `ForceRestart` to the
+Manager. Each is submitted once and requires a returned Task or Task monitor to complete
+before fresh recovery reads. A host reset also requires host power `On` when it is
+submitted; set `require_host_power_on` on those targets to check it before any write. A
+lost response, a missing Task or monitor reference, or a Task that stays pending leaves
+activation unverified. RMS never resubmits a reset; verify the target state before
+retrying. A reset that fails reports phase `activation`, and cancellation during a reset
+reports phase `cancelled`. When a stage requires several resets and stops before the
+last, the job error lists each reset as completed, failed or cancelled, or not run. Reset
+recovery does not establish that an OS has booted or that every running firmware version
+is correct; the stage's configured verification still runs.
+
+## External AC handoff
+
+A profile target that requires `external_ac_cycle` produces operator instructions, not an
+RMS power operation. When RMS confirms the write, from a successful task, a successful
+refetch after an initial task failure, or completion observed during task cleanup, the job
+result lists the target under `pending_activation` with its component, label, resolved
+`request_targets`, firmware file, requirement, and statuses. The result also sets
+`activated: false`, `activation_status: pending_external_ac_cycle`, and
+`operator_instructions`. A write that RMS never observed completing is not listed; if
+polling is cancelled, the message says its outcome remains unverified.
+
+RMS attaches this information when the write is confirmed. A later write, reset, or
+verification failure, a cancellation, or a service shutdown keeps the job failed and still
+reports the pending targets and instructions. An otherwise successful job completes with
+result status `pending_activation`, and its description states that external AC activation
+and running firmware verification remain pending. Clients must inspect the result before
+treating those targets as active and verified.
+
+Pending targets are excluded from post-activation running-version verification, including
+when another target selects the whole package. If RMS cannot isolate a pending target in a
+package-wide comparison, or removes a pending inventory member from another target's
+multipart destination, it reports that comparison as `unverified` with a `coverage_note`.
+On Dell GB200, a pending host BMC upload excludes the BMC firmware inventory member even
+though its upload names no destination. Configured settle and readiness checks still run after automatic activation even when no
+running versions can be checked. RMS does not track the operator's later AC cycle or block
+another update until it is performed. Firmware object apply history records completed jobs,
+including jobs with pending activation; it is not a record of completed operator AC cycles.
+
+A batch parent reports pending external AC work in `result_json.pending_activation_nodes`.
+Each entry includes the `rack_id`, `node_id`, child `job_id`, pending targets, and operator
+instructions. A completed batch with pending targets sets `result_json.status` to
+`pending_activation`. A failed batch keeps its error and `failed_jobs` details and reports
+pending targets from both completed and failed children. The parent description includes
+the number of nodes with pending targets.

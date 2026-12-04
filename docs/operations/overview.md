@@ -23,8 +23,9 @@ Two conventions run through the whole API:
   `UNIMPLEMENTED` for an unimplemented method. Each RPC page in the
   [API reference](../api-reference/index.md) lists the gRPC errors verified for
   that RPC.
-- **Registered vs. ephemeral targets.** Some RPCs act on nodes previously
-  registered with `CreateNodes` (looked up by `rack_id` / `node_id`). "Batch" RPCs
+- **Registered vs. ephemeral targets.** Legacy RPCs look up nodes in RMS's
+  in-memory registry by `rack_id` / `node_id`. The public API no longer provides
+  node-registration RPCs. "Batch" RPCs
   act on caller-supplied **ephemeral** nodes whose endpoints and credentials
   arrive in the request and are never persisted - matching RMS's
   [stateless model](../overview.md#stateless-with-respect-to-inventory).
@@ -80,17 +81,17 @@ entry.
 
 ### Parent / child batches
 
-Every batch RPC creates the **parent** job first, then dynamically attaches one
-**child** job per admitted node before starting any child work. The batch
-response's `job_id` is the parent's. Any non-terminal top-level job can accept
-children; `Completed` and `Failed` jobs are sealed against further attachment.
-Each child's `parent_job_id` is fixed when that child is created; only the
-parent's `child_job_ids` grows as children are added. A job is reported as a
-parent once its `child_job_ids` is non-empty.
+For an asynchronous batch that returns per-node jobs, RMS creates the **parent**
+first and attaches one **child** per admitted node before starting the workers.
+The batch response's `job_id` identifies the parent. Only a non-terminal
+top-level job can accept children. Each child's `parent_job_id` is fixed at
+creation. A job is reported as a parent once its `child_job_ids` contains at
+least one entry. That list follows admission order.
 
-Parent state is **aggregated on read**, whenever a child's worker task exits
-(including when that worker panics), and on every reaper pass - so a batch whose
-children all finish still reaches a terminal state even if it is never polled:
+RMS updates the parent's counts as it admits children and as they change state.
+RMS keeps the parent running while it is accepting children. After admission
+closes, these counts determine when RMS can assemble the final result, even if
+no caller polls the parent.
 
 - All children terminal with no failures → parent `Completed`.
 - All children terminal with any failure → parent `Failed`, with a description
@@ -98,12 +99,15 @@ children all finish still reaches a terminal state even if it is never polled:
   `result_json` listing the failed children.
 - Otherwise → parent `Running` with a progress description.
 
-A parent's terminal state is final. Once aggregation seals a parent, later reads
-and reaper passes report the recorded state instead of re-deriving it, so a
-sealed parent's state and `result_json` cannot change while it is retained.
+A parent finalizes once. Subsequent reads return the recorded terminal state
+and `result_json` for as long as the parent is retained.
+During shutdown, RMS preserves the child results of a finished batch even if
+a status request or the reaper is still assembling its report. RMS can cancel
+a batch that is still accepting or updating nodes when the shutdown wait ends.
 
-`GetJobStatus` returns the parent plus each child; the firmware and switch-image
-status RPCs return the single, parent-aggregated job.
+`GetJobStatus` returns the requested job. For a parent, set
+`include_child_job_states` to also return the children RMS still tracks.
+`GetSwitchSystemImageJobStatus` returns the single requested switch-image job.
 
 ### Retention and cleanup
 

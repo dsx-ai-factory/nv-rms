@@ -16,9 +16,13 @@
  */
 
 use crate::api::grpc::bmc_tls::apply_bmc_redfish_tls_policy;
+use crate::domain::log_collection::{
+    LogCollection, LogCollectionEntry, LogCollectionFailure, LogCollectionNotRunReason,
+    LogCollectionStatus, LogCollectionTrigger,
+};
 use crate::domain::node::{NodeType as DomainNodeType, PowerOp, PowerState};
 use crate::domain::rack::{Endpoint, EndpointConfig, EndpointCredentials};
-use crate::orchestrator::job_lifecycle::{JobError, JobState};
+use crate::orchestrator::job_lifecycle::{JobError, JobState, JobType};
 use crate::orchestrator::job_tracker::{JobInfo, RejectedBatchTarget};
 use crate::utilities::error::{Result as RmsResult, RmsError};
 use chrono::{DateTime, Utc};
@@ -67,6 +71,7 @@ pub enum PowerOperationConversionError {
 impl TryFrom<pb::PowerOperation> for PowerOp {
     type Error = PowerOperationConversionError;
 
+    /// Translate a specified wire operation without treating an omitted operation as a reset.
     fn try_from(op: pb::PowerOperation) -> Result<Self, Self::Error> {
         match op {
             // UNSPECIFIED is a valid protobuf value, but not a domain power
@@ -75,6 +80,7 @@ impl TryFrom<pb::PowerOperation> for PowerOp {
             pb::PowerOperation::On => Ok(Self::On),
             pb::PowerOperation::Off => Ok(Self::Off),
             pb::PowerOperation::Reset => Ok(Self::PowerCycle),
+            pb::PowerOperation::AuxPowerCycle => Ok(Self::AuxPowerCycle),
             pb::PowerOperation::ForceOn => Ok(Self::ForceOn),
             pb::PowerOperation::ForceOff => Ok(Self::ForceOff),
             pb::PowerOperation::GracefulShutdown => Ok(Self::GracefulShutdown),
@@ -140,6 +146,9 @@ pub fn domain_node_type_to_proto(node_type: DomainNodeType) -> pb::NodeType {
         // reason: the descriptor stays authoritative without a protobuf enum
         // value.
         DomainNodeType::PowershelfVrnvl72Delta => pb::NodeType::Unspecified,
+        // LP30 is descriptor-only on the wire so older clients and protobuf
+        // consumers do not need a new enum value.
+        DomainNodeType::ComputeLp30Nvidia => pb::NodeType::Unspecified,
     }
 }
 
@@ -526,10 +535,10 @@ fn flat_endpoint_config(
 /// Convert one supplemental host endpoint into request-scoped SSH settings.
 ///
 /// Supplemental host endpoints use port 22 when the protobuf port is omitted
-/// and reject other ports because the current SSH transport connects only to
-/// port 22. They require username/password credentials because the switch image
-/// recovery skeleton does not support Redfish session tokens or unauthenticated
-/// access.
+/// and reject other ports because switch recovery accepts only port 22.
+/// Credentials are optional for ONIE's passwordless SSH; when supplied,
+/// they are available if ONIE requires a password under Secure Boot. Redfish
+/// session tokens are not accepted.
 pub(crate) fn additional_host_ssh_endpoint(endpoint: &pb::Endpoint) -> RmsResult<EndpointConfig> {
     if endpoint.port != 0 && endpoint.port != SUPPLEMENTAL_HOST_SSH_PORT {
         return Err(RmsError::invalid_argument(format!(
@@ -546,17 +555,6 @@ pub(crate) fn additional_host_ssh_endpoint(endpoint: &pb::Endpoint) -> RmsResult
 
     let endpoint =
         FlatEndpoint::endpoint_from_config(EndpointKind::SupplementalHost, &flattened, false)?;
-
-    if endpoint
-        .credentials
-        .as_ref()
-        .and_then(EndpointCredentials::user_pass_secret)
-        .is_none()
-    {
-        return Err(RmsError::invalid_argument(
-            "additional host endpoint requires non-empty username/password credentials",
-        ));
-    }
 
     Ok(endpoint)
 }
@@ -582,15 +580,39 @@ pub fn flatten_node_info(ni: &pb::NodeInfo) -> RmsResult<FlatEndpoint> {
     })
 }
 
-impl From<JobState> for pb::FirmwareJobState {
-    fn from(state: JobState) -> Self {
-        match state {
-            JobState::Queued => Self::Queued,
-            JobState::Running => Self::Running,
-            JobState::Completed => Self::Completed,
-            JobState::Failed => Self::Failed,
+impl From<JobType> for pb::WorkflowType {
+    fn from(workflow: JobType) -> Self {
+        match workflow {
+            JobType::FirmwareUpdate => Self::FirmwareUpdate,
+            JobType::SwitchCertificate => Self::SwitchCertificate,
+            JobType::SwitchMtlsDisable => Self::SwitchMtlsDisable,
+            JobType::SwitchSdnFactoryDefaultReset => Self::SwitchSdnFactoryDefaultReset,
+            JobType::SwitchFactoryDefaultReset => Self::SwitchFactoryDefaultReset,
+            JobType::SwitchSystemPasswordUpdate => Self::SwitchSystemPasswordUpdate,
+            JobType::SwitchSystemImageUpdate => Self::SwitchSystemImageUpdate,
+            JobType::ConfigureScaleUpFabricManagerV2 => Self::ConfigureScaleUpFabricManagerV2,
+            JobType::ColdRebootSequence => Self::ColdRebootSequence,
+            JobType::SystemValidation => Self::SystemValidation,
         }
     }
+}
+
+/// Convert a validated wire filter into an optional domain classification.
+pub(super) fn workflow_type_filter(workflow: pb::WorkflowType) -> Option<JobType> {
+    use pb::WorkflowType;
+    Some(match workflow {
+        WorkflowType::Unspecified => return None,
+        WorkflowType::FirmwareUpdate => JobType::FirmwareUpdate,
+        WorkflowType::SwitchCertificate => JobType::SwitchCertificate,
+        WorkflowType::SwitchMtlsDisable => JobType::SwitchMtlsDisable,
+        WorkflowType::SwitchSdnFactoryDefaultReset => JobType::SwitchSdnFactoryDefaultReset,
+        WorkflowType::SwitchFactoryDefaultReset => JobType::SwitchFactoryDefaultReset,
+        WorkflowType::SwitchSystemPasswordUpdate => JobType::SwitchSystemPasswordUpdate,
+        WorkflowType::SwitchSystemImageUpdate => JobType::SwitchSystemImageUpdate,
+        WorkflowType::ConfigureScaleUpFabricManagerV2 => JobType::ConfigureScaleUpFabricManagerV2,
+        WorkflowType::ColdRebootSequence => JobType::ColdRebootSequence,
+        WorkflowType::SystemValidation => JobType::SystemValidation,
+    })
 }
 
 impl From<JobState> for pb::JobExecutionState {
@@ -600,30 +622,6 @@ impl From<JobState> for pb::JobExecutionState {
             JobState::Running => Self::Running,
             JobState::Completed => Self::Completed,
             JobState::Failed => Self::Failed,
-        }
-    }
-}
-
-// Firmware-specific async status still uses its legacy error enum. Keep this
-// mapping lossy for now; eventually firmware and similar async task APIs should
-// be able to report the generic `JobError` directly.
-impl From<JobError> for pb::FirmwareUpdateError {
-    fn from(err: JobError) -> Self {
-        match err {
-            JobError::Unspecified => Self::Success,
-            JobError::Internal => Self::Exception,
-            JobError::Other => Self::TaskFailed,
-            JobError::InvalidArgument => Self::ClientFailure,
-            // The legacy firmware enum has no failed-precondition value.
-            JobError::FailedPrecondition => Self::ClientFailure,
-            JobError::ClientError => Self::ClientFailure,
-            JobError::ServerError => Self::ServerError,
-            JobError::Timeout => Self::MonitoringTimeout,
-            JobError::InvalidResponse => Self::InvalidResponse,
-            JobError::Unauthenticated => Self::ClientFailure,
-            JobError::TargetNotFound => Self::TargetNotFound,
-            JobError::FileNotFound => Self::FileNotFound,
-            JobError::UpdateInProgress => Self::UpdateInProgress,
         }
     }
 }
@@ -658,12 +656,164 @@ impl From<JobInfo> for pb::JobStatus {
             execution_state: pb::JobExecutionState::from(info.state).into(),
             error_message: info.error_message,
             error_code: pb::JobError::from(info.error_code).into(),
-            result_json: info.result_json,
+            result_json: status_result_json(info.state, info.result_json, &info.log_collection),
             state_description: info.state_description,
             rack_id: Some(info.rack_id),
             node_id: Some(info.node_id),
             created_at: Some(timestamp_from_datetime(info.created_at)),
             updated_at: Some(timestamp_from_datetime(info.updated_at)),
+        }
+    }
+}
+
+/// A job's `result_json` as the status RPCs return it. Once the job ended,
+/// its log collections go under `log_collection`, in the shape
+/// `docs/api-reference/async-jobs.md` describes. A result that is not a JSON
+/// object stays as it is, without them.
+pub fn status_result_json(
+    state: JobState,
+    result_json: String,
+    log_collection: &LogCollection,
+) -> String {
+    let Some(log_collection) = state
+        .is_terminal()
+        .then(|| LogCollectionJson::new(log_collection))
+        .flatten()
+    else {
+        return result_json;
+    };
+
+    let mut result = if result_json.is_empty() {
+        serde_json::Map::new()
+    } else {
+        match serde_json::from_str(&result_json) {
+            Ok(serde_json::Value::Object(result)) => result,
+            _ => {
+                tracing::warn!(
+                    log_collection = ?log_collection,
+                    "result_json is not a JSON object; its log collections are left out"
+                );
+                return result_json;
+            }
+        }
+    };
+    result.insert(
+        "log_collection".to_owned(),
+        // SAFETY: the type holds a bool, unit enums and strings, which always
+        // serialize.
+        serde_json::to_value(log_collection).expect("plain enums and strings serialize"),
+    );
+    serde_json::Value::Object(result).to_string()
+}
+
+/// The `log_collection` object. `runs` exists exactly when `enabled` is
+/// true.
+#[derive(Debug, serde::Serialize)]
+struct LogCollectionJson<'a> {
+    enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runs: Option<Vec<RunJson<'a>>>,
+}
+
+impl<'a> LogCollectionJson<'a> {
+    /// None when no collection point was reached: the key stays out.
+    fn new(log_collection: &'a LogCollection) -> Option<Self> {
+        match log_collection {
+            LogCollection::NotCollected => None,
+            LogCollection::Disabled => Some(Self {
+                enabled: false,
+                runs: None,
+            }),
+            LogCollection::Enabled(entries) => Some(Self {
+                enabled: true,
+                runs: Some(entries.iter().map(RunJson::new).collect()),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, serde::Serialize)]
+struct RunJson<'a> {
+    trigger: TriggerJson,
+    status: StatusJson,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure: Option<FailureJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<&'a str>,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum TriggerJson {
+    JobStepFailed,
+    ComponentInRecovery,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum StatusJson {
+    Complete,
+    Incomplete,
+    Failed,
+    NotRun,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum FailureJson {
+    TimedOut,
+    Cancelled,
+    Unavailable,
+    Interrupted,
+    Internal,
+}
+
+impl<'a> RunJson<'a> {
+    /// Listed, not `_`, so a new variant fails to compile until it is
+    /// placed.
+    fn new(entry: &'a LogCollectionEntry) -> Self {
+        let (trigger, status, failure, id) = match entry {
+            LogCollectionEntry::Ran(run) => {
+                let (status, failure) = match run.status() {
+                    LogCollectionStatus::Complete(_) => (StatusJson::Complete, None),
+                    LogCollectionStatus::Incomplete(_) => (StatusJson::Incomplete, None),
+                    LogCollectionStatus::Failed { failure, .. } => {
+                        let failure = match failure {
+                            LogCollectionFailure::TimedOut => FailureJson::TimedOut,
+                            LogCollectionFailure::Cancelled => FailureJson::Cancelled,
+                            LogCollectionFailure::Unavailable => FailureJson::Unavailable,
+                            LogCollectionFailure::Interrupted => FailureJson::Interrupted,
+                            LogCollectionFailure::Internal => FailureJson::Internal,
+                        };
+                        (StatusJson::Failed, Some(failure))
+                    }
+                };
+                (
+                    run.trigger(),
+                    status,
+                    failure,
+                    Some(run.bundle_id().as_str()),
+                )
+            }
+            LogCollectionEntry::NotRun(not_run) => {
+                let failure = match not_run.reason() {
+                    LogCollectionNotRunReason::Cancelled => FailureJson::Cancelled,
+                    LogCollectionNotRunReason::Unavailable => FailureJson::Unavailable,
+                    LogCollectionNotRunReason::Internal => FailureJson::Internal,
+                };
+                (not_run.trigger(), StatusJson::NotRun, Some(failure), None)
+            }
+        };
+        let trigger = match trigger {
+            LogCollectionTrigger::StepFailed => TriggerJson::JobStepFailed,
+            LogCollectionTrigger::ComponentInRecovery => TriggerJson::ComponentInRecovery,
+        };
+
+        Self {
+            trigger,
+            status,
+            failure,
+            id,
         }
     }
 }
@@ -679,6 +829,113 @@ pub fn timestamp_from_datetime(datetime: DateTime<Utc>) -> prost_types::Timestam
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::log_collection::{LogCollectionNotRun, LogCollectionRun};
+
+    fn bundle(id: &str) -> crate::domain::log_collection::BundleId {
+        // SAFETY: the tests pass non-empty literals.
+        crate::domain::log_collection::BundleId::new(id).expect("not empty")
+    }
+
+    fn ran(trigger: LogCollectionTrigger, status: LogCollectionStatus) -> LogCollectionEntry {
+        LogCollectionEntry::Ran(LogCollectionRun::new(trigger, status))
+    }
+
+    fn failed(
+        trigger: LogCollectionTrigger,
+        failure: LogCollectionFailure,
+        id: &str,
+    ) -> LogCollectionEntry {
+        ran(
+            trigger,
+            LogCollectionStatus::Failed {
+                failure,
+                bundle: bundle(id),
+            },
+        )
+    }
+
+    fn json(result_json: &str) -> serde_json::Value {
+        serde_json::from_str(result_json).expect("result_json parses")
+    }
+
+    #[test]
+    fn an_ended_job_lists_its_collections_beside_its_result() {
+        let log_collection = LogCollection::Enabled(vec![
+            ran(
+                LogCollectionTrigger::ComponentInRecovery,
+                LogCollectionStatus::Complete(bundle("job-1-before-recovery")),
+            ),
+            failed(
+                LogCollectionTrigger::StepFailed,
+                LogCollectionFailure::TimedOut,
+                "job-1",
+            ),
+            LogCollectionEntry::NotRun(LogCollectionNotRun::new(
+                LogCollectionTrigger::StepFailed,
+                LogCollectionNotRunReason::Unavailable,
+            )),
+        ]);
+
+        let result_json = status_result_json(
+            JobState::Failed,
+            r#"{"status":"failed"}"#.to_owned(),
+            &log_collection,
+        );
+
+        assert_eq!(
+            json(&result_json),
+            serde_json::json!({
+                "status": "failed",
+                "log_collection": {
+                    "enabled": true,
+                    "runs": [
+                        { "trigger": "component_in_recovery", "status": "complete", "id": "job-1-before-recovery" },
+                        { "trigger": "job_step_failed", "status": "failed", "failure": "timed_out", "id": "job-1" },
+                        { "trigger": "job_step_failed", "status": "not_run", "failure": "unavailable" },
+                    ],
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn collection_switched_off_says_only_that() {
+        let result_json =
+            status_result_json(JobState::Failed, String::new(), &LogCollection::Disabled);
+
+        assert_eq!(
+            json(&result_json),
+            serde_json::json!({ "log_collection": { "enabled": false } })
+        );
+    }
+
+    #[test]
+    fn no_key_without_a_run_while_running_or_in_a_result_that_is_no_object() {
+        let incomplete = LogCollection::Enabled(vec![ran(
+            LogCollectionTrigger::StepFailed,
+            LogCollectionStatus::Incomplete(bundle("job-1")),
+        )]);
+
+        for (state, result_json, log_collection) in [
+            (
+                JobState::Failed,
+                r#"{"status":"failed"}"#,
+                &LogCollection::NotCollected,
+            ),
+            (JobState::Running, "", &incomplete),
+            (
+                JobState::Completed,
+                r#"["not", "an", "object"]"#,
+                &incomplete,
+            ),
+        ] {
+            assert_eq!(
+                status_result_json(state, result_json.to_owned(), log_collection),
+                result_json,
+                "{state:?} {result_json}"
+            );
+        }
+    }
 
     use crate::utilities::error::ErrorCode;
 
@@ -700,6 +957,11 @@ mod tests {
             updated_at,
             child_job_ids: Vec::new(),
             parent_job_id: Some("parent-job".to_owned()),
+            log_collection: LogCollection::Enabled(vec![failed(
+                LogCollectionTrigger::StepFailed,
+                LogCollectionFailure::TimedOut,
+                "child-job",
+            )]),
         });
 
         assert_eq!(status.job_id, "child-job");
@@ -710,6 +972,10 @@ mod tests {
         assert_eq!(status.node_id.as_deref(), Some("node-1"));
         assert_eq!(status.created_at.unwrap().seconds, 1_000);
         assert_eq!(status.updated_at.unwrap().seconds, 2_000);
+        assert_eq!(
+            json(&status.result_json)["log_collection"]["runs"][0]["failure"],
+            "timed_out"
+        );
     }
 
     // flatten_node_info credential source
@@ -751,7 +1017,7 @@ mod tests {
     }
 
     #[test]
-    fn additional_host_ssh_endpoint_requires_username_password_credentials() {
+    fn additional_host_ssh_endpoint_allows_passwordless_onie() -> RmsResult<()> {
         let endpoint = pb::Endpoint {
             interface: Some(pb::NetworkInterface {
                 ip_address: "192.0.2.50".to_owned(),
@@ -761,15 +1027,13 @@ mod tests {
             credentials: None,
         };
 
-        let result = additional_host_ssh_endpoint(&endpoint);
+        let converted = additional_host_ssh_endpoint(&endpoint)?;
 
-        let Err(error) = result else {
-            panic!("missing ONIE credentials should be rejected");
-        };
+        assert_eq!(converted.endpoint.ip_address, "192.0.2.50");
+        assert_eq!(converted.endpoint.port, 22);
+        assert!(converted.credentials.is_none());
 
-        assert_eq!(error.code, ErrorCode::InvalidArgument);
-        assert!(error.message.contains("additional host endpoint"));
-        assert!(error.message.contains("username/password"));
+        Ok(())
     }
 
     #[test]
@@ -1575,12 +1839,14 @@ mod tests {
         Ok(())
     }
 
+    /// Cover every supported wire operation and reject the protobuf default.
     #[test]
     fn power_op_conversions() {
         let cases = [
             (pb::PowerOperation::On, PowerOp::On),
             (pb::PowerOperation::Off, PowerOp::Off),
             (pb::PowerOperation::Reset, PowerOp::PowerCycle),
+            (pb::PowerOperation::AuxPowerCycle, PowerOp::AuxPowerCycle),
             (pb::PowerOperation::ForceOn, PowerOp::ForceOn),
             (pb::PowerOperation::ForceOff, PowerOp::ForceOff),
             (
@@ -1709,6 +1975,10 @@ mod tests {
         assert_eq!(
             domain_node_type_to_proto(DomainNodeType::SwitchVrnvl72Nvidia),
             pb::NodeType::SwitchVrnvl72Nvidia
+        );
+        assert_eq!(
+            domain_node_type_to_proto(DomainNodeType::ComputeLp30Nvidia),
+            pb::NodeType::Unspecified
         );
     }
 

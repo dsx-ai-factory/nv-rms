@@ -360,7 +360,7 @@ impl PowerShelfRFTarget {
     async fn get_chassis_json(&self, uri: &str) -> Option<Value> {
         let response = self
             .bmc_access
-            .dispatch_get_response(uri, Duration::from_secs(60))
+            .dispatch_response(reqwest::Method::GET, uri, None, Duration::from_secs(60))
             .await
             .ok()?;
         if !response.status().is_success() {
@@ -2888,21 +2888,33 @@ impl RFTarget for PowerShelfRFTarget {
         ap_name: &str,
         pkg_parser: Option<&dyn PkgParser>,
     ) -> Option<String> {
-        let component_model = self.get_liteon_model_from_inventory(ap_name).await;
-        let is_liteon = component_model.is_some();
-
-        let component_type = if is_liteon {
-            "psu"
-        } else {
-            self.get_component_type_from_inventory(ap_name).await
-        };
-
         let outer = pldm_version_dict.as_object()?;
 
-        for (pkg, pkg_dict_val) in outer {
+        let mut tar_packages = Vec::with_capacity(outer.len());
+        for pkg in outer.keys() {
+            tar_packages.push(Self::is_tar_package(pkg).await);
+        }
+
+        // The model and type probes are Redfish GETs. Only the tar and Delta PMC
+        // UUID paths read them, so skip them for plain PLDM name matching.
+        let (component_model, component_type) =
+            if pkg_parser.is_some() || tar_packages.contains(&true) {
+                let component_model = self.get_liteon_model_from_inventory(ap_name).await;
+                let component_type = if component_model.is_some() {
+                    "psu"
+                } else {
+                    self.get_component_type_from_inventory(ap_name).await
+                };
+                (component_model, component_type)
+            } else {
+                (None, "unknown")
+            };
+        let is_liteon = component_model.is_some();
+
+        for ((pkg, pkg_dict_val), is_tar) in outer.iter().zip(tar_packages) {
             // Tar package path: TarPkg::parse_pkg stores MANIFEST data as
             // { comp_name: [version, model, type] }.
-            if Self::is_tar_package(pkg).await {
+            if is_tar {
                 if let Some(pkg_obj) = pkg_dict_val.as_object() {
                     for (_comp_key, comp_data) in pkg_obj {
                         let vals = if let Some(arr) = comp_data.as_array() {
@@ -3284,7 +3296,7 @@ mod tests {
                     "@odata.id": "/redfish/v1/UpdateService/FirmwareInventory/FW_PMC_0"
                 }]
             })))
-            .expect(1)
+            .expect(0)
             .mount(&server)
             .await;
         Mock::given(method("GET"))
@@ -3294,7 +3306,7 @@ mod tests {
                 "Description": "BMC firmware",
                 "Version": "v3.0.12"
             })))
-            .expect(1)
+            .expect(0)
             .mount(&server)
             .await;
         Mock::given(method("GET"))
@@ -3332,7 +3344,7 @@ mod tests {
                     "@odata.id": "/redfish/v1/UpdateService/FirmwareInventory/FW_PMC_0"
                 }]
             })))
-            .expect(1)
+            .expect(0)
             .mount(&server)
             .await;
         Mock::given(method("GET"))
@@ -3342,7 +3354,7 @@ mod tests {
                 "Description": "PMC firmware",
                 "Version": "v3.0.12"
             })))
-            .expect(1)
+            .expect(0)
             .mount(&server)
             .await;
         Mock::given(method("GET"))
@@ -3380,7 +3392,7 @@ mod tests {
                     "@odata.id": "/redfish/v1/UpdateService/FirmwareInventory/FW_PMC_0"
                 }]
             })))
-            .expect(1)
+            .expect(0)
             .mount(&server)
             .await;
         Mock::given(method("GET"))
@@ -3390,7 +3402,7 @@ mod tests {
                 "Description": "PMC firmware",
                 "Version": "v3.0.12"
             })))
-            .expect(1)
+            .expect(0)
             .mount(&server)
             .await;
         Mock::given(method("GET"))
@@ -3429,7 +3441,7 @@ mod tests {
                     "@odata.id": "/redfish/v1/UpdateService/FirmwareInventory/FW_PSU_1"
                 }]
             })))
-            .expect(1)
+            .expect(0)
             .mount(&server)
             .await;
         Mock::given(method("GET"))
@@ -3439,7 +3451,7 @@ mod tests {
                 "Description": "PSU firmware",
                 "Version": "004C0A0B"
             })))
-            .expect(1)
+            .expect(0)
             .mount(&server)
             .await;
         Mock::given(method("GET"))
@@ -3518,7 +3530,7 @@ mod tests {
                     "@odata.id": "/redfish/v1/UpdateService/FirmwareInventory/mcu_active"
                 }]
             })))
-            .expect(1)
+            .expect(0)
             .mount(&server)
             .await;
         Mock::given(method("GET"))
@@ -3528,7 +3540,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "Description": "unknown component"
             })))
-            .expect(1)
+            .expect(0)
             .mount(&server)
             .await;
 
@@ -5454,72 +5466,82 @@ mod tests {
 
     #[tokio::test]
     async fn powershelf_apply_time_failure_records_json_error() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/redfish/v1/UpdateService"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "HttpPushUri": "/redfish/v1/UpdateService/update"
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("PATCH"))
-            .and(path("/redfish/v1/UpdateService"))
-            .and(body_string_contains("Immediate"))
-            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+        for response in [
+            ResponseTemplate::new(400).set_body_json(json!({
                 "error": {
                     "code": "Base.1.11.0.PropertyNotWritable",
                     "message": "ApplyTime is not writable"
                 }
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/redfish/v1/UpdateService/update"))
-            .respond_with(ResponseTemplate::new(202).set_body_json(json!({
-                "@odata.id": "/redfish/v1/TaskService/Tasks/FlexTask-1"
-            })))
-            .expect(0)
-            .mount(&server)
-            .await;
+            })),
+            ResponseTemplate::new(400).set_body_string("<html>Bad Request</html>"),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/redfish/v1/UpdateService"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "HttpPushUri": "/redfish/v1/UpdateService/update"
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
 
-        let tmp = tempfile::tempdir().unwrap();
-        let update_file = tmp.path().join("generic-flex-pmc-v1.0.0.fwpkg");
-        tokio::fs::write(&update_file, b"flex pmc firmware")
-            .await
-            .unwrap();
+            Mock::given(method("PATCH"))
+                .and(path("/redfish/v1/UpdateService"))
+                .and(body_string_contains("Immediate"))
+                .respond_with(response)
+                .expect(1)
+                .mount(&server)
+                .await;
 
-        let mut target = PowerShelfRFTarget::new(
-            BmcAccess::mock_with_base_url(server.uri(), "mock-flex-powershelf"),
-            None,
-        );
-        let mut output = json!({
-            "Output": [],
-            "Error": [],
-            "Error Code": 0
-        });
-        let task_id = target
-            .update_component(
-                &cmd_args(None),
-                "/redfish/v1/UpdateService/update",
-                update_file.to_str().unwrap(),
-                30,
-                Some(&mut output),
-                true,
-            )
-            .await;
+            Mock::given(method("POST"))
+                .and(path("/redfish/v1/UpdateService/update"))
+                .respond_with(ResponseTemplate::new(202).set_body_json(json!({
+                    "@odata.id": "/redfish/v1/TaskService/Tasks/FlexTask-1"
+                })))
+                .expect(0)
+                .mount(&server)
+                .await;
 
-        assert!(task_id.is_none());
-        assert_eq!(output["Error Code"], 1);
-        assert_eq!(
-            output["Error"][0],
-            "Error: Could not set Redfish Powershelf ApplyTime to 'Immediate'"
-        );
+            let tmp = tempfile::tempdir().unwrap();
+            let update_file = tmp.path().join("generic-flex-pmc-v1.0.0.fwpkg");
+            tokio::fs::write(&update_file, b"flex pmc firmware")
+                .await
+                .unwrap();
+
+            let mut target = PowerShelfRFTarget::new(
+                BmcAccess::mock_with_base_url(server.uri(), "mock-flex-powershelf"),
+                None,
+            );
+
+            let mut output = json!({
+                "Output": [],
+                "Error": [],
+                "Error Code": 0
+            });
+
+            let task_id = target
+                .update_component(
+                    &cmd_args(None),
+                    "/redfish/v1/UpdateService/update",
+                    update_file.to_str().unwrap(),
+                    30,
+                    Some(&mut output),
+                    true,
+                )
+                .await;
+
+            assert!(task_id.is_none());
+            assert_eq!(output["Error Code"], 1);
+
+            assert_eq!(
+                output["Error"][0],
+                "Error: Could not set Redfish Powershelf ApplyTime to 'Immediate'"
+            );
+        }
     }
 
     #[tokio::test]
-    async fn on_reset_upload_preserves_caller_deadline_beyond_sixty_seconds() {
+    async fn on_reset_upload_forwards_caller_deadline_to_http_request() {
         let server = MockServer::start().await;
         Mock::given(method("PATCH"))
             .and(path("/redfish/v1/UpdateService"))
@@ -5527,35 +5549,45 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
+
         Mock::given(method("GET"))
             .and(path("/redfish/v1/TaskService/Tasks"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"Members": []})))
             .expect(1)
             .mount(&server)
             .await;
-        // Exercise the real HTTP timeout path. The former 60-second cap aborted
-        // this single POST even though the caller allowed 90 seconds.
+
         Mock::given(method("POST"))
             .and(path("/redfish/v1/UpdateService/update"))
             .and(body_string_contains("pmc firmware"))
             .respond_with(
                 ResponseTemplate::new(202)
-                    .set_delay(Duration::from_secs(61))
                     .set_body_json(json!({"@odata.id": "/redfish/v1/TaskService/Tasks/PMC"})),
             )
             .expect(1)
             .mount(&server)
             .await;
+
         let tmp = tempfile::tempdir().unwrap();
         let update_file = tmp.path().join("cm14mp1r-r1.3.7_to_r1.3.8.tar");
         tokio::fs::write(&update_file, b"pmc firmware")
             .await
             .unwrap();
+
         let mut target = PowerShelfRFTarget::new(
             BmcAccess::mock_with_base_url(server.uri(), "mock-powershelf"),
             None,
         );
+
+        let request_url = format!("{}/redfish/v1/UpdateService/update", server.uri());
+
+        crate::bmc_access::TEST_UPLOAD_REQUEST_TIMEOUTS
+            .lock()
+            .unwrap()
+            .insert(request_url.clone(), None);
+
         let mut output = json!({"Output": [], "Error": [], "Error Code": 0});
+
         let task_id = target
             .update_component(
                 &cmd_args(Some(vec![json!({"ApplyTime": "OnReset"}).to_string()])),
@@ -5566,6 +5598,14 @@ mod tests {
                 true,
             )
             .await;
+
+        let request_timeout = crate::bmc_access::TEST_UPLOAD_REQUEST_TIMEOUTS
+            .lock()
+            .unwrap()
+            .remove(&request_url)
+            .expect("registered upload request");
+
+        assert_eq!(request_timeout, Some(Duration::from_secs(90)));
         assert_eq!(task_id.as_deref(), Some("PMC"));
         assert_eq!(output["Error"], json!([]));
     }

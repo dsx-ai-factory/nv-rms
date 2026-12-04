@@ -17,44 +17,43 @@
 
 use std::collections::VecDeque;
 
-use crate::libnmxc::{Nmxc, NmxcError, nmxc_model};
+use crate::libnmxc::{Nmxc, NmxcError, managed_config, nmxc_model};
 
 /// Test responses for one switch tray and the supplied GPU devices.
 pub(crate) struct FabricResponses {
     /// Configured control plane with healthy controller status.
-    pub(crate) domain: nmxc_model::NmxDomainStateInfo,
+    pub(crate) domain: nmxc_model::DomainStateInfo,
 
     /// ASIC and GPU topology, preserving caller-supplied device identifiers and ports.
-    pub(crate) topology: nmxc_model::NmxFmTopologyInfo,
+    pub(crate) topology: nmxc_model::FmTopologyInfo,
 
     /// Switch tray health and ASIC count.
-    pub(crate) switches: nmxc_model::NmxGetSwitchNodeInfoListResponse,
+    pub(crate) switches: nmxc_model::GetSwitchNodeInfoListResponse,
 
     /// One compute row per supplied GPU device.
-    pub(crate) computes: nmxc_model::NmxGetComputeNodeInfoListResponse,
+    pub(crate) computes: nmxc_model::GetComputeNodeInfoListResponse,
 }
 
 #[derive(Default)]
 pub(crate) struct FakeNmxc {
     /// Scripted Hello results consumed in order.
-    pub(crate) hello_results:
-        VecDeque<std::result::Result<nmxc_model::NmxHelloResponse, NmxcError>>,
+    pub(crate) hello_results: VecDeque<std::result::Result<nmxc_model::ServerHello, NmxcError>>,
 
     /// gateway_id argument recorded for each Hello call made through this fake.
     pub(crate) hello_calls: Vec<String>,
 
     pub(crate) get_static_config_results:
-        VecDeque<std::result::Result<nmxc_model::NmxGetStaticConfigResponse, NmxcError>>,
+        VecDeque<std::result::Result<nmxc_model::StaticConfigResponse, NmxcError>>,
     pub(crate) get_static_config_file_calls: Vec<Vec<String>>,
-    pub(crate) set_results: VecDeque<std::result::Result<nmxc_model::NmxReturnCode, NmxcError>>,
+    pub(crate) set_results: VecDeque<std::result::Result<nmxc_model::ReturnCode, NmxcError>>,
     pub(crate) set_calls: Vec<(String, String, String, String)>,
     pub(crate) set_file_calls: Vec<(String, String, String)>,
-    pub(crate) domain_state_results: VecDeque<Result<nmxc_model::NmxDomainStateInfo, NmxcError>>,
-    pub(crate) topology_results: VecDeque<Result<nmxc_model::NmxFmTopologyInfo, NmxcError>>,
+    pub(crate) domain_state_results: VecDeque<Result<nmxc_model::DomainStateInfo, NmxcError>>,
+    pub(crate) topology_results: VecDeque<Result<nmxc_model::FmTopologyInfo, NmxcError>>,
     pub(crate) switch_node_results:
-        VecDeque<Result<nmxc_model::NmxGetSwitchNodeInfoListResponse, NmxcError>>,
+        VecDeque<Result<nmxc_model::GetSwitchNodeInfoListResponse, NmxcError>>,
     pub(crate) compute_node_results:
-        VecDeque<Result<nmxc_model::NmxGetComputeNodeInfoListResponse, NmxcError>>,
+        VecDeque<Result<nmxc_model::GetComputeNodeInfoListResponse, NmxcError>>,
     pub(crate) domain_state_calls: Vec<String>,
     pub(crate) topology_calls: Vec<String>,
     pub(crate) switch_node_calls: Vec<String>,
@@ -62,25 +61,27 @@ pub(crate) struct FakeNmxc {
 }
 
 impl FakeNmxc {
-    fn success_header() -> nmxc_model::NmxServerHeader {
-        nmxc_model::NmxServerHeader {
+    fn success_header() -> nmxc_model::ServerHeader {
+        nmxc_model::ServerHeader {
             domain_uuid: String::new(),
             app_uuid: String::new(),
             app_ver: String::new(),
             return_code: nmxc_model::StReturnCode::NmxStSuccess as i32,
+            ..Default::default()
         }
     }
 
-    pub(crate) fn success_return_code() -> nmxc_model::NmxReturnCode {
-        nmxc_model::NmxReturnCode {
+    pub(crate) fn success_return_code() -> nmxc_model::ReturnCode {
+        nmxc_model::ReturnCode {
             server_header: Some(Self::success_header()),
         }
     }
 
     /// Returns the default successful Hello response.
-    pub(crate) fn hello_response() -> nmxc_model::NmxHelloResponse {
-        nmxc_model::NmxHelloResponse {
+    pub(crate) fn hello_response() -> nmxc_model::ServerHello {
+        nmxc_model::ServerHello {
             server_header: Some(Self::success_header()),
+            ..Default::default()
         }
     }
 
@@ -88,51 +89,50 @@ impl FakeNmxc {
         config_file_name: &str,
         key: &str,
         value: &str,
-    ) -> nmxc_model::NmxGetStaticConfigResponse {
-        nmxc_model::NmxGetStaticConfigResponse {
+    ) -> nmxc_model::StaticConfigResponse {
+        nmxc_model::StaticConfigResponse {
             server_header: Some(Self::success_header()),
-            static_config: Some(nmxc_model::NmxStaticConfig {
+            static_config: Some(nmxc_model::StaticConfig {
                 context: None,
-                config_key_vals: Some(nmxc_model::NmxConfigKeyVals {
-                    config_key_val: vec![nmxc_model::NmxConfigKeyVal {
-                        config_file_name: config_file_name.to_owned(),
-                        key: key.to_owned(),
-                        value: value.to_owned(),
-                    }],
-                }),
-                config_file_contents: None,
+                config: Some(nmxc_model::static_config::Config::ConfigKeyVals(
+                    nmxc_model::ConfigKeyVals {
+                        config_key_val: vec![nmxc_model::ConfigKeyVal {
+                            config_file_name: config_file_name.to_owned(),
+                            key: key.to_owned(),
+                            value: value.to_owned(),
+                        }],
+                    },
+                )),
             }),
-            config_key_vals: None,
         }
     }
 
     pub(crate) fn static_config_files_response(
         files: &[(&str, &str)],
-    ) -> nmxc_model::NmxGetStaticConfigResponse {
-        nmxc_model::NmxGetStaticConfigResponse {
+    ) -> nmxc_model::StaticConfigResponse {
+        nmxc_model::StaticConfigResponse {
             server_header: Some(Self::success_header()),
-            static_config: Some(nmxc_model::NmxStaticConfig {
+            static_config: Some(nmxc_model::StaticConfig {
                 context: None,
-                config_key_vals: None,
-                config_file_contents: Some(nmxc_model::NmxConfigFileContents {
-                    config_file_content: files
-                        .iter()
-                        .map(|(name, content)| nmxc_model::NmxConfigFileContent {
-                            config_file_name: (*name).to_owned(),
-                            config_file_content: (*content).to_owned(),
-                        })
-                        .collect(),
-                }),
+                config: Some(nmxc_model::static_config::Config::ConfigFileContents(
+                    nmxc_model::ConfigFileContents {
+                        config_file_content: files
+                            .iter()
+                            .map(|(name, content)| nmxc_model::ConfigFileContent {
+                                config_file_name: (*name).to_owned(),
+                                config_file_content: (*content).to_owned(),
+                            })
+                            .collect(),
+                    },
+                )),
             }),
-            config_key_vals: None,
         }
     }
 
-    pub(crate) fn empty_static_config_response() -> nmxc_model::NmxGetStaticConfigResponse {
-        nmxc_model::NmxGetStaticConfigResponse {
+    pub(crate) fn empty_static_config_response() -> nmxc_model::StaticConfigResponse {
+        nmxc_model::StaticConfigResponse {
             server_header: Some(Self::success_header()),
             static_config: None,
-            config_key_vals: None,
         }
     }
 }
@@ -142,7 +142,7 @@ impl Nmxc for FakeNmxc {
     async fn get_domain_state_info(
         &mut self,
         gateway_id: &str,
-    ) -> Result<nmxc_model::NmxDomainStateInfo, NmxcError> {
+    ) -> Result<nmxc_model::DomainStateInfo, NmxcError> {
         self.domain_state_calls.push(gateway_id.to_owned());
 
         self.domain_state_results.pop_front().unwrap_or_else(|| {
@@ -155,7 +155,7 @@ impl Nmxc for FakeNmxc {
     async fn get_topology_info(
         &mut self,
         gateway_id: &str,
-    ) -> Result<nmxc_model::NmxFmTopologyInfo, NmxcError> {
+    ) -> Result<nmxc_model::FmTopologyInfo, NmxcError> {
         self.topology_calls.push(gateway_id.to_owned());
 
         self.topology_results.pop_front().unwrap_or_else(|| {
@@ -168,7 +168,7 @@ impl Nmxc for FakeNmxc {
     async fn get_switch_node_info_list(
         &mut self,
         gateway_id: &str,
-    ) -> Result<nmxc_model::NmxGetSwitchNodeInfoListResponse, NmxcError> {
+    ) -> Result<nmxc_model::GetSwitchNodeInfoListResponse, NmxcError> {
         self.switch_node_calls.push(gateway_id.to_owned());
 
         self.switch_node_results.pop_front().unwrap_or_else(|| {
@@ -181,7 +181,7 @@ impl Nmxc for FakeNmxc {
     async fn get_compute_node_info_list(
         &mut self,
         gateway_id: &str,
-    ) -> Result<nmxc_model::NmxGetComputeNodeInfoListResponse, NmxcError> {
+    ) -> Result<nmxc_model::GetComputeNodeInfoListResponse, NmxcError> {
         self.compute_node_calls.push(gateway_id.to_owned());
 
         self.compute_node_results.pop_front().unwrap_or_else(|| {
@@ -194,7 +194,7 @@ impl Nmxc for FakeNmxc {
     async fn hello(
         &mut self,
         gateway_id: &str,
-    ) -> std::result::Result<nmxc_model::NmxHelloResponse, NmxcError> {
+    ) -> std::result::Result<nmxc_model::ServerHello, NmxcError> {
         self.hello_calls.push(gateway_id.to_owned());
 
         self.hello_results
@@ -207,7 +207,7 @@ impl Nmxc for FakeNmxc {
         _config_file_name: &str,
         _key: &str,
         _gateway_id: &str,
-    ) -> std::result::Result<nmxc_model::NmxGetStaticConfigResponse, NmxcError> {
+    ) -> std::result::Result<nmxc_model::StaticConfigResponse, NmxcError> {
         self.get_static_config_results
             .pop_front()
             .unwrap_or_else(|| {
@@ -221,7 +221,7 @@ impl Nmxc for FakeNmxc {
         &mut self,
         config_file_names: &[&str],
         _gateway_id: &str,
-    ) -> std::result::Result<nmxc_model::NmxGetStaticConfigResponse, NmxcError> {
+    ) -> std::result::Result<nmxc_model::StaticConfigResponse, NmxcError> {
         self.get_static_config_file_calls.push(
             config_file_names
                 .iter()
@@ -240,15 +240,13 @@ impl Nmxc for FakeNmxc {
 
     async fn set_static_config(
         &mut self,
-        config_file_name: &str,
-        key: &str,
-        value: &str,
+        entry: &managed_config::StaticConfigEntry,
         gateway_id: &str,
-    ) -> std::result::Result<nmxc_model::NmxReturnCode, NmxcError> {
+    ) -> std::result::Result<nmxc_model::ReturnCode, NmxcError> {
         self.set_calls.push((
-            config_file_name.to_owned(),
-            key.to_owned(),
-            value.to_owned(),
+            entry.config_file_name().to_owned(),
+            entry.key().to_owned(),
+            entry.value().to_owned(),
             gateway_id.to_owned(),
         ));
         self.set_results.pop_front().unwrap_or_else(|| {
@@ -263,7 +261,7 @@ impl Nmxc for FakeNmxc {
         config_file_name: &str,
         content: &str,
         gateway_id: &str,
-    ) -> Result<nmxc_model::NmxReturnCode, NmxcError> {
+    ) -> Result<nmxc_model::ReturnCode, NmxcError> {
         self.set_file_calls.push((
             config_file_name.to_owned(),
             content.to_owned(),
@@ -281,21 +279,21 @@ impl Nmxc for FakeNmxc {
 /// Builds test responses with one enabled, active port per switch ASIC.
 /// Uses the supplied GPU ports and response header unchanged.
 pub(crate) fn fabric_responses(
-    location: nmxc_model::NmxLocationInfo,
+    location: nmxc_model::LocationInfo,
     switch_ids: &[u64],
     switch_health: i32,
-    gpus: Vec<nmxc_model::NmxGpuTopoInfo>,
-    header: Option<nmxc_model::NmxServerHeader>,
+    gpus: Vec<nmxc_model::GpuTopoInfo>,
+    header: Option<nmxc_model::ServerHeader>,
 ) -> FabricResponses {
     let switches = switch_ids
         .iter()
-        .map(|device_uid| nmxc_model::NmxDeviceTopoInfo {
-            device: Some(nmxc_model::nmx_device_topo_info::Device::SwitchTopoInfo(
-                nmxc_model::NmxSwitchTopoInfo {
+        .map(|device_uid| nmxc_model::DeviceTopoInfo {
+            device: Some(nmxc_model::device_topo_info::Device::SwitchTopoInfo(
+                nmxc_model::SwitchTopoInfo {
                     loc: Some(location.clone()),
-                    device_uid: *device_uid,
+                    device_uid: Some(*device_uid),
                     device_health: switch_health,
-                    port_topo_info: vec![nmxc_model::NmxPortTopoInfo {
+                    port_topo_info: vec![nmxc_model::PortTopoInfo {
                         port_type: 2,
                         physical_state: 5,
                         logical_state: 4,
@@ -309,41 +307,43 @@ pub(crate) fn fabric_responses(
 
     let compute_rows = gpus
         .iter()
-        .map(|gpu| nmxc_model::NmxComputeNodeInfo {
+        .map(|gpu| nmxc_model::ComputeNodeInfo {
             loc: gpu.loc.clone(),
             node_health: gpu.device_health,
             num_gpus: 1,
+            ..Default::default()
         })
         .collect();
 
     let devices = switches
-        .chain(gpus.into_iter().map(|gpu| nmxc_model::NmxDeviceTopoInfo {
-            device: Some(nmxc_model::nmx_device_topo_info::Device::GpuTopoInfo(gpu)),
+        .chain(gpus.into_iter().map(|gpu| nmxc_model::DeviceTopoInfo {
+            device: Some(nmxc_model::device_topo_info::Device::GpuTopoInfo(gpu)),
         }))
         .collect();
 
     FabricResponses {
-        domain: nmxc_model::NmxDomainStateInfo {
+        domain: nmxc_model::DomainStateInfo {
             server_header: header.clone(),
             control_plane_state: 3,
             nmx_controller_health: 1,
             ..Default::default()
         },
-        topology: nmxc_model::NmxFmTopologyInfo {
+        topology: nmxc_model::FmTopologyInfo {
             server_header: header.clone(),
             device_topo_info: devices,
             ..Default::default()
         },
-        switches: nmxc_model::NmxGetSwitchNodeInfoListResponse {
+        switches: nmxc_model::GetSwitchNodeInfoListResponse {
             server_header: header.clone(),
-            node_info_list: vec![nmxc_model::NmxSwitchNodeInfo {
+            node_info_list: vec![nmxc_model::SwitchNodeInfo {
                 loc: Some(location),
                 num_switches: switch_ids.len() as u32,
                 node_health: switch_health,
+                ..Default::default()
             }],
             ..Default::default()
         },
-        computes: nmxc_model::NmxGetComputeNodeInfoListResponse {
+        computes: nmxc_model::GetComputeNodeInfoListResponse {
             server_header: header,
             node_info_list: compute_rows,
             ..Default::default()
@@ -406,10 +406,10 @@ mod tests {
             ..Default::default()
         };
 
-        let legacy_result = client
-            .set_static_config("fm_config", "SETTING", "old", "gateway")
-            .await
-            .unwrap();
+        let entry = managed_config::StaticConfigEntry::new("fm_config", "SETTING", "old")
+            .expect("valid static config entry");
+
+        let legacy_result = client.set_static_config(&entry, "gateway").await.unwrap();
 
         assert_eq!(legacy_result, success);
 
@@ -491,33 +491,34 @@ mod tests {
 
     #[tokio::test]
     async fn scripted_observations_preserve_independent_health_and_membership() {
-        let domain = nmxc_model::NmxDomainStateInfo {
+        let domain = nmxc_model::DomainStateInfo {
             server_header: Some(FakeNmxc::success_header()),
             control_plane_state: 3,
             nmx_controller_health: 3,
             ..Default::default()
         };
 
-        let switch_nodes = nmxc_model::NmxGetSwitchNodeInfoListResponse {
+        let switch_nodes = nmxc_model::GetSwitchNodeInfoListResponse {
             server_header: Some(FakeNmxc::success_header()),
-            node_info_list: vec![nmxc_model::NmxSwitchNodeInfo {
-                loc: Some(nmxc_model::NmxLocationInfo {
+            node_info_list: vec![nmxc_model::SwitchNodeInfo {
+                loc: Some(nmxc_model::LocationInfo {
                     chassis_serial_number: "rack-A01".to_owned(),
                     tray_index: 0,
                     location: None,
                 }),
                 num_switches: 2,
                 node_health: 0,
+                ..Default::default()
             }],
             ..Default::default()
         };
 
-        let topology = nmxc_model::NmxFmTopologyInfo {
+        let topology = nmxc_model::FmTopologyInfo {
             server_header: Some(FakeNmxc::success_header()),
             ..Default::default()
         };
 
-        let compute_nodes = nmxc_model::NmxGetComputeNodeInfoListResponse {
+        let compute_nodes = nmxc_model::GetComputeNodeInfoListResponse {
             server_header: Some(FakeNmxc::success_header()),
             ..Default::default()
         };

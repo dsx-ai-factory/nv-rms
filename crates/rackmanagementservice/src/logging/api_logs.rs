@@ -43,27 +43,15 @@ const MAX_TRACEPARENT_BYTES: usize = 512;
 const RACK_MANAGER_SERVICE: &str = "rack_manager.RackManager";
 const RACK_MANAGER_V2_SERVICE: &str = "rack_manager_v2.RackManagerV2";
 const RACK_MANAGER_METHODS: &[&str] = &[
-    "SetPowerState",
     "BatchSetPowerState",
-    "GetPowerState",
     "BatchGetPowerState",
     "ExecuteColdReboot",
-    "ListNodeInventory",
-    "CreateNodes",
-    "UpdateNode",
-    "DeleteNode",
-    "ListRacks",
-    "GetNodeDeviceInfo",
-    "ListNodeDeviceInfoByNodeType",
     "BatchGetNodeDeviceInfo",
-    "GetNodeFirmwareInventory",
     "BatchGetFirmwareInventory",
     "CompareFirmwareObject",
-    "UpdateFirmware",
-    "BatchUpdateFirmwareByNodeType",
+    "CompareFirmwareObjectByPLDM",
     "BatchUpdateFirmware",
     "UpdateSwitchSystemImage",
-    "GetRackFirmwareInventory",
     "AddFirmwareObject",
     "GetFirmwareObject",
     "ListFirmwareObjects",
@@ -80,6 +68,8 @@ const RACK_MANAGER_METHODS: &[&str] = &[
     "ConfigureScaleUpFabricManager",
     "GetScaleUpFabricStatus",
     "InspectScaleUpFabrics",
+    "BatchSetScaleUpFabricLinkConfig",
+    "BatchGetScaleUpFabricLinkConfig",
     "BatchResetSwitchSdnFactoryDefault",
     "BatchSetScaleUpFabricState",
     "BatchGetScaleUpFabricServiceStatus",
@@ -93,8 +83,9 @@ const RACK_MANAGER_METHODS: &[&str] = &[
     "UpdateSwitchSystemPassword",
     "BatchCollectSwitchSpdmAttestationEvidence",
     "GetVersion",
-    "GetFirmwareJobStatus",
     "GetJobStatus",
+    "ListActiveJobs",
+    "ListJobHistory",
 ];
 const RACK_MANAGER_V2_METHODS: &[&str] =
     &["ConfigureScaleUpFabricManager", "StartSystemValidation"];
@@ -1228,7 +1219,7 @@ mod tests {
                 opentelemetry::trace::Status::Ok,
             ),
             (
-                "/rack_manager.RackManager/UpdateFirmware",
+                "/rack_manager.RackManager/BatchUpdateFirmware",
                 opentelemetry::trace::Status::Unset,
             ),
             (
@@ -1556,7 +1547,8 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn entry_event_is_emitted_for_grpc_request() {
-        let lines = call_log_service(grpc_post("/rack_manager.RackManager/UpdateFirmware")).await;
+        let lines =
+            call_log_service(grpc_post("/rack_manager.RackManager/BatchUpdateFirmware")).await;
 
         let entry = lines
             .iter()
@@ -1569,7 +1561,7 @@ mod tests {
         );
         // LogFmtLayer renders dots in field names as underscores.
         assert!(
-            entry.contains("rpc_method=UpdateFirmware"),
+            entry.contains("rpc_method=BatchUpdateFirmware"),
             "expected rpc_method in entry event: {entry}"
         );
         assert!(
@@ -1580,7 +1572,8 @@ mod tests {
             .iter()
             .find(|line| line.contains("span_name=request"))
             .unwrap();
-        assert!(closing_span.contains("rpc_method=rack_manager.RackManager/UpdateFirmware"));
+
+        assert!(closing_span.contains("rpc_method=rack_manager.RackManager/BatchUpdateFirmware"));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1795,7 +1788,7 @@ mod tests {
     async fn non_post_request_emits_bounded_caller_attribution() {
         let request = http::Request::builder()
             .method("GET")
-            .uri("/rack_manager.RackManager/UpdateFirmware")
+            .uri("/rack_manager.RackManager/BatchUpdateFirmware")
             .body(tonic::body::Body::default())
             .unwrap();
 
@@ -1806,13 +1799,15 @@ mod tests {
             .unwrap();
         assert!(entry.contains("rpc_method=_OTHER"));
         assert!(entry.contains("rpc_service=_OTHER"));
-        assert!(!entry.contains("UpdateFirmware"));
+        assert!(!entry.contains("BatchUpdateFirmware"));
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn query_path_emits_bounded_caller_attribution() {
-        let lines =
-            call_log_service(grpc_post("/rack_manager.RackManager/UpdateFirmware?foo=1")).await;
+        let lines = call_log_service(grpc_post(
+            "/rack_manager.RackManager/BatchUpdateFirmware?foo=1",
+        ))
+        .await;
 
         let entry = lines
             .iter()

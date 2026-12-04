@@ -16,22 +16,23 @@
  */
 //! Runs the nvdebug log collector as an executable RMS finds by configuration.
 //!
-//! One invocation is rendered here, the one RFD 0001 commits to:
+//! One invocation is rendered here:
 //! `nvdebug collect --dut-config <file> --collector-id "<ids>" --output <dir>
 //! --skip-html-reports --skip-zip --non-interactive`, plus `--dry-run` on the
 //! same arguments and `--version` as the availability probe. The targets go
-//! through a file and never through argv, because they carry the BMC
-//! password and argv is readable by every process on the host.
+//! through a file and never through argv, because they carry the BMC and
+//! host passwords and argv is readable by every process on the host.
 //!
-//! The crate interprets nothing nvdebug writes. A [`Collection`] is the exit
-//! status, the output directory, and when the run started. nvdebug's own
-//! stdout and stderr are discarded. Exit 0 is not "success": nvdebug's own
-//! status files under the output directory say what each collector did, and
-//! reading them is a later change.
+//! Supported nvdebug: 2.2.0. The command line, the DUT keys and the exit
+//! codes are this crate's contract with nvdebug. Another version may differ
+//! in any of them, and nothing checks the version yet: see the TODO in
+//! [`Executable::version`].
 //!
-//! The CLI is the integration surface for now. nvdebug is being ported to
-//! Rust as a library and a binary crate, with open-sourcing planned; when
-//! that crate is usable, RMS compiles it in and this wrapper goes away.
+//! The crate reads nothing nvdebug writes. nvdebug's exit status is its
+//! verdict on the run: 0 is a [`Collection`], the output directory and when
+//! the run started, and anything else is [`Error::Exited`], with how it
+//! ended as an [`Exit`]. nvdebug's own stdout and stderr are discarded. What
+//! each collector did is in the files nvdebug writes into its run directory.
 
 mod bmc;
 mod dut_dir;
@@ -45,15 +46,14 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::ExitStatus;
 use std::time::{Duration, SystemTime};
 
 use secrecy::{ExposeSecret, SecretString};
 use serde::Serialize;
 
-pub use bmc::{Bmc, BmcHost};
+pub use bmc::{Bmc, BmcTls, Host, Login};
 pub use dut_dir::sweep_stale_dut_dirs;
-pub use error::{Detail, Error};
+pub use error::{Detail, Error, Exit};
 pub use tokio_util::sync::CancellationToken;
 
 /// The nvdebug executable.
@@ -84,6 +84,7 @@ impl Executable {
 pub struct Target {
     name: String,
     bmc: Bmc,
+    host: Option<Login>,
     baseboard: String,
 }
 
@@ -126,8 +127,39 @@ impl Target {
         Ok(Self {
             name,
             bmc,
+            host: None,
             baseboard,
         })
+    }
+
+    /// Gives nvdebug's host collectors, such as H14, an SSH login on the
+    /// device's host. Without one, the DUT file carries no host keys.
+    ///
+    /// nvdebug takes one address family per target, for its BMC and its
+    /// host both. So a host IP of the other family than the BMC IP is
+    /// refused. A name has no family and goes with either.
+    pub fn with_host(mut self, host: Login) -> Result<Self, Error> {
+        if let (Host::Ip(bmc), Host::Ip(host)) = (self.bmc.login().host(), host.host())
+            && bmc.is_ipv6() != host.is_ipv6()
+        {
+            return Err(Error::new_invalid(
+                "host",
+                "expected the BMC's address family",
+            ));
+        }
+
+        self.host = Some(host);
+        Ok(self)
+    }
+
+    /// The target's address family in the DUT file. An IPv6 address, of
+    /// the BMC or of the host, makes it IPv6. Else nvdebug's default holds,
+    /// IPv4, which a name leaves too.
+    fn ip_network(&self) -> Option<&'static str> {
+        std::iter::once(self.bmc.login())
+            .chain(self.host.as_ref())
+            .any(|login| matches!(login.host(), Host::Ip(ip) if ip.is_ipv6()))
+            .then_some("ipv6")
     }
 }
 
@@ -164,9 +196,8 @@ impl fmt::Display for CollectorId {
 }
 
 /// One `collect` run: targets, collectors, where the files go, and how long
-/// the run may take. The timeout has no default on purpose: the RFD's
-/// 10-minute objective and the 16-to-23-minute measurement are the caller's
-/// trade-off, not this crate's.
+/// the run may take. The timeout has no default on purpose: how long a run
+/// may take is the caller's trade-off, not this crate's.
 #[derive(Debug, Clone)]
 pub struct CollectRequest {
     targets: Vec<Target>,
@@ -232,16 +263,14 @@ impl CollectRequest {
     }
 }
 
-/// What a finished `collect` or `dry_run` left behind. The status is
-/// nvdebug's own exit status, uninterpreted. `output_dir` held no nvdebug
-/// run before this one, and no other run of this crate could use it during
-/// this one, so the one `nvdebug_logs_*` directory in it is this run's. The
-/// exception is an nvdebug left running by a caller killed outright, which
-/// the lock no longer covers. `started` is taken just before the spawn.
+/// What a `collect` or `dry_run` that nvdebug ended with 0 left behind.
+/// `output_dir` is the request's:
+/// nvdebug makes its run directory, `nvdebug_logs_<local time>`, inside it.
+/// A caller that gives each run an output directory of its own knows which
+/// run directory is this run's. `started` is taken just before the spawn.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct Collection {
-    pub status: ExitStatus,
     pub output_dir: PathBuf,
     pub started: SystemTime,
 }
@@ -252,10 +281,30 @@ pub struct Collection {
 struct DutEntry<'a> {
     baseboard: &'a str,
     bmc_ip: String,
+    // nvdebug 2.2.0 refuses keys it does not know, and refuses the two TLS
+    // keys below when they disagree. Here they always agree.
+    // `bmc_rf_verify_ssl` stays because 2.2.0 accepts it beside
+    // `bmc_rf_tls_mode`.
+    // `bmc_use_https` is always true: a BMC is reached over HTTPS only. It
+    // is written although 2.2.0 defaults to it, so a changed default can't
+    // send the login over plain HTTP.
+    bmc_use_https: bool,
+    bmc_rf_port: u16,
+    bmc_rf_tls_mode: &'static str,
+    bmc_rf_verify_ssl: bool,
     bmc_user: &'a str,
     bmc_pass: &'a str,
     #[serde(rename = "IP_NETWORK", skip_serializing_if = "Option::is_none")]
     ip_network: Option<&'static str>,
+    // The host keys, written only for a target with a host.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host_ip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host_ssh_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host_user: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host_pass: Option<&'a str>,
 }
 
 /// Renders the DUT file: a mapping keyed by target name, each value the
@@ -264,7 +313,8 @@ struct DutEntry<'a> {
 /// needed and every value is quoted correctly whatever the password contains.
 ///
 /// nvdebug's address family defaults to IPv4 and refuses an IPv6 address
-/// under it, so an IPv6 address carries its own family. The address is
+/// under it, so a target with an IPv6 address carries its own family
+/// (`Target::with_host` keeps a target to one family). The address is
 /// written without brackets: ipmitool takes `bmc_ip` as its host verbatim.
 /// A name goes as it is: nvdebug resolves it and names no family for it.
 ///
@@ -276,11 +326,18 @@ fn render_dut_config(targets: &[Target]) -> SecretString {
         .map(|t| {
             let entry = DutEntry {
                 baseboard: &t.baseboard,
-                bmc_ip: t.bmc.host().to_string(),
-                bmc_user: t.bmc.user(),
-                bmc_pass: t.bmc.password().expose_secret(),
-                ip_network: matches!(t.bmc.host(), BmcHost::Ip(ip) if ip.is_ipv6())
-                    .then_some("ipv6"),
+                bmc_ip: t.bmc.login().host().to_string(),
+                bmc_use_https: true,
+                bmc_rf_port: t.bmc.login().port().get(),
+                bmc_rf_tls_mode: t.bmc.tls().dut_value(),
+                bmc_rf_verify_ssl: t.bmc.tls().verifies(),
+                bmc_user: t.bmc.login().user(),
+                bmc_pass: t.bmc.login().password().expose_secret(),
+                ip_network: t.ip_network(),
+                host_ip: t.host.as_ref().map(|login| login.host().to_string()),
+                host_ssh_port: t.host.as_ref().map(|host| host.port().get()),
+                host_user: t.host.as_ref().map(Login::user),
+                host_pass: t.host.as_ref().map(|host| host.password().expose_secret()),
             };
             (t.name.as_str(), entry)
         })

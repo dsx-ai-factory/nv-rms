@@ -70,8 +70,6 @@ impl std::ops::DerefMut for Client {
   rack_manager_client localhost 8801 firmware_object add gb200 /tmp/firmware-manifest.json $ARTIFACTORY_TOKEN --set-default
   rack_manager_client localhost 8801 firmware_object apply rack-1 /tmp/nodes.csv prod gb200 --component-filter 2:BMC
   rack_manager_client localhost 8801 firmware_object apply_stored_switch_system_image rack-1 /tmp/switches.csv prod gb200
-  rack_manager_client localhost 8801 switch device_info rack-1 c-01
-  rack_manager_client localhost 8801 switch device_info_by_type rack-1 ComputeGb200Nvidia
   rack_manager_client localhost 8801 switch device_info_batch /tmp/switches.csv"
 )]
 struct Cli {
@@ -118,47 +116,13 @@ enum Command {
     /// Check connectivity with the Rack Manager GetVersion RPC
     Version,
 
-    /// Set power state for a node: 1=off, 2=on, 3=reset
-    Power {
-        rack_id: String,
-        node_id: String,
-        operation: i32,
-    },
-
-    /// Get power state for a node
-    Status { rack_id: String, node_id: String },
-
-    /// Register caller-supplied devices in RMS inventory.
-    /// CSV: node_id,rack_id,ip,port,username,password,mac,type[,endpoint_role][,host_name][,bmc_ip,bmc_port,bmc_username,bmc_password[,bmc_mac]]
-    /// In every node-list CSV, type is a NodeType number, enum name, or stable
-    /// RMS node type name; descriptor-only names such as
-    /// powershelf_vrnvl72_delta are sent as a node descriptor.
-    #[command(name = "add_nodes")]
-    AddNodes {
-        devices_csv: PathBuf,
-        /// Expected-inventory profile name recorded on every node in the
-        /// CSV (node_descriptor attribute `inventory_profile`). It selects
-        /// the expected-inventory table and the recovery watch-set
-        /// server-side.
-        #[arg(long)]
-        inventory_profile: Option<String>,
-    },
-
-    /// List the complete node inventory across all racks
-    #[command(name = "list_node_inventory")]
-    ListNodeInventory,
-
-    /// List all rack identifiers known to the service, including empty racks
-    #[command(name = "list_racks")]
-    ListRacks,
-
     /// Set power state for caller-supplied nodes from a CSV.
     /// CSV: node_id,rack_id,ip,port,username,password,mac,type[,endpoint_role][,host_name][,bmc_ip,bmc_port,bmc_username,bmc_password[,bmc_mac]]
     #[command(name = "batch_set_power_state")]
     BatchSetPowerState {
         nodes_csv: PathBuf,
 
-        /// 1=Off, 2=On, 3=Reset, 4=ForceOff, 5=ForceOn, 6=GracefulShutdown, 7=GracefulRestart, 8=ForceRestart
+        /// 1=Off, 2=On, 3=Reset, 4=ForceOff, 5=ForceOn, 6=GracefulShutdown, 7=GracefulRestart, 8=ForceRestart, 9=AuxPowerCycle
         operation: i32,
     },
 
@@ -166,32 +130,6 @@ enum Command {
     /// CSV: node_id,rack_id,ip,port,username,password,mac,type[,endpoint_role][,host_name][,bmc_ip,bmc_port,bmc_username,bmc_password[,bmc_mac]]
     #[command(name = "batch_get_power_state")]
     BatchGetPowerState { nodes_csv: PathBuf },
-
-    /// Start async firmware update for one inventory node
-    #[command(name = "update_firmware")]
-    UpdateFirmware {
-        rack_id: String,
-        node_id: String,
-        #[arg(required = true, value_name = "target:filename")]
-        targets: Vec<String>,
-        #[arg(long)]
-        activate: bool,
-        #[arg(long)]
-        force: bool,
-    },
-
-    /// Start async firmware update for all inventory nodes of one type
-    #[command(name = "batch_update_firmware_by_node_type")]
-    BatchUpdateFirmwareByNodeType {
-        rack_id: String,
-        node_type: i32,
-        #[arg(required = true, value_name = "target:filename")]
-        targets: Vec<String>,
-        #[arg(long)]
-        activate: bool,
-        #[arg(long)]
-        force: bool,
-    },
 
     /// Start async firmware update for caller-supplied nodes
     /// Node CSV: node_id,rack_id,ip,port,username,password,mac,type[,endpoint_role][,host_name][,bmc_ip,bmc_port,bmc_username,bmc_password[,bmc_mac]].
@@ -207,10 +145,6 @@ enum Command {
         force: bool,
     },
 
-    /// Get async firmware job status
-    #[command(name = "firmware_job_status")]
-    FirmwareJobStatus { job_id: String },
-
     /// Get generic async job status
     #[command(name = "job_status")]
     JobStatus {
@@ -219,9 +153,13 @@ enum Command {
         include_child_job_states: bool,
     },
 
-    /// Get firmware inventory for one inventory node
-    #[command(name = "firmware_inventory_node")]
-    FirmwareInventoryNode { rack_id: String, node_id: String },
+    /// Find queued and running jobs without knowing the job ID
+    #[command(name = "list_active_jobs")]
+    ListActiveJobs(ListJobsArgs),
+
+    /// Find completed and failed jobs retained by this RMS process
+    #[command(name = "list_job_history")]
+    ListJobHistory(ListJobsArgs),
 
     /// Get firmware inventory for caller-supplied, unregistered nodes
     #[command(name = "batch_get_firmware_inventory")]
@@ -239,16 +177,12 @@ enum Command {
         target_filters: Vec<String>,
     },
 
-    /// Get firmware inventory for all nodes in a rack
-    #[command(name = "firmware_inventory_rack")]
-    FirmwareInventoryRack { rack_id: String },
-
     /// Start async switch system image update for caller-supplied switches.
     /// CSV: node_id,rack_id,ip,port,username,password[,mac_address][,host_name][,node_type]
-    /// Also accepts the longer node-list layout used by add_nodes
+    /// Also accepts the longer node-list CSV layout
     /// (type/endpoint_role/host_name/BMC columns); BMC columns are ignored here.
     /// With --allow-onie-recovery, append
-    /// onie_ip,onie_port,onie_username,onie_password after node_type in the
+    /// onie_ip,onie_port[,onie_username,onie_password] after node_type in the
     /// short layout or after bmc_mac in the node-list layout.
     /// The short recovery layout requires an explicit node_type.
     #[command(name = "update_switch_system_image")]
@@ -336,7 +270,7 @@ enum FirmwareObjectCommand {
         target_filters: Vec<String>,
         /// Expected-inventory profile name recorded on every node in the
         /// CSV (node_descriptor attribute `inventory_profile`), as for
-        /// `add_nodes`: it selects the expected-inventory table and the
+        /// direct node requests: it selects the expected-inventory table and the
         /// recovery watch-set server-side.
         #[arg(long)]
         inventory_profile: Option<String>,
@@ -359,7 +293,7 @@ enum FirmwareObjectCommand {
         target_filters: Vec<String>,
         /// Expected-inventory profile name recorded on every node in the
         /// CSV (node_descriptor attribute `inventory_profile`), as for
-        /// `add_nodes`: it selects the expected-inventory table and the
+        /// direct node requests: it selects the expected-inventory table and the
         /// recovery watch-set server-side.
         #[arg(long)]
         inventory_profile: Option<String>,
@@ -367,7 +301,7 @@ enum FirmwareObjectCommand {
 
     /// Apply a firmware-object switch system image to caller-supplied switches
     /// With --allow-onie-recovery, append
-    /// onie_ip,onie_port,onie_username,onie_password after node_type in the
+    /// onie_ip,onie_port[,onie_username,onie_password] after node_type in the
     /// short CSV layout or after bmc_mac in the node-list layout.
     /// The short recovery layout requires an explicit node_type.
     #[command(name = "apply_stored_switch_system_image")]
@@ -386,7 +320,7 @@ enum FirmwareObjectCommand {
 
     /// Parse/download/apply a switch system image from a JSON firmware manifest without persisting it
     /// With --allow-onie-recovery, append
-    /// onie_ip,onie_port,onie_username,onie_password after node_type in the
+    /// onie_ip,onie_port[,onie_username,onie_password] after node_type in the
     /// short CSV layout or after bmc_mac in the node-list layout.
     /// The short recovery layout requires an explicit node_type.
     #[command(name = "apply_switch_system_image")]
@@ -521,18 +455,6 @@ enum SwitchCommand {
         poll_secs: u64,
     },
 
-    /// Get tray/chassis location (chassis SN, slot, tray index) for one inventory node
-    #[command(name = "device_info")]
-    DeviceInfo { rack_id: String, node_id: String },
-
-    /// List tray/chassis locations for all inventory nodes of one type in a rack
-    #[command(name = "device_info_by_type")]
-    DeviceInfoByType {
-        rack_id: String,
-        /// NodeType number or name (e.g. 1 or ComputeGb200Nvidia)
-        node_type: String,
-    },
-
     /// Get tray/chassis locations for caller-supplied switches from a CSV.
     /// CSV: node_id,rack_id,ip,port,username,password[,mac_address][,host_name][,node_type]
     #[command(name = "device_info_batch")]
@@ -588,12 +510,6 @@ struct NodeListEntry {
     /// TLS hostname for switch host_endpoint; defaults to `ip_address` when empty.
     host_name: String,
     bmc_endpoint: Option<NodeListBmcEndpoint>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum NodeListEndpointMode {
-    InventoryRegistration,
-    DirectOperation,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -691,20 +607,9 @@ async fn run(cli: Cli) -> ClientResult<()> {
                 .get_version(Request::new(rm::GetVersionRequest {}))
                 .await?
                 .into_inner();
+
             println!("Rack Manager version: {}", response.version);
         }
-        Command::Power {
-            rack_id,
-            node_id,
-            operation,
-        } => power(&mut client, rack_id, node_id, operation).await?,
-        Command::Status { rack_id, node_id } => status(&mut client, rack_id, node_id).await?,
-        Command::AddNodes {
-            devices_csv,
-            inventory_profile,
-        } => add_nodes(&mut client, &devices_csv, inventory_profile.as_deref()).await?,
-        Command::ListNodeInventory => list_node_inventory(&mut client).await?,
-        Command::ListRacks => list_racks(&mut client).await?,
         Command::BatchSetPowerState {
             nodes_csv,
             operation,
@@ -712,43 +617,27 @@ async fn run(cli: Cli) -> ClientResult<()> {
         Command::BatchGetPowerState { nodes_csv } => {
             batch_get_power_state(&mut client, &nodes_csv).await?
         }
-        Command::UpdateFirmware {
-            rack_id,
-            node_id,
-            targets,
-            activate,
-            force,
-        } => update_firmware(&mut client, rack_id, node_id, targets, activate, force).await?,
-        Command::BatchUpdateFirmwareByNodeType {
-            rack_id,
-            node_type,
-            targets,
-            activate,
-            force,
-        } => {
-            batch_update_firmware_by_node_type(
-                &mut client,
-                rack_id,
-                node_type,
-                targets,
-                activate,
-                force,
-            )
-            .await?
-        }
         Command::BatchUpdateFirmware {
             nodes_csv,
             targets_csv,
             activate,
             force,
         } => batch_update_firmware(&mut client, &nodes_csv, &targets_csv, activate, force).await?,
-        Command::FirmwareJobStatus { job_id } => firmware_job_status(&mut client, job_id).await?,
         Command::JobStatus {
             job_id,
             include_child_job_states,
         } => job_status(&mut client, job_id, include_child_job_states).await?,
-        Command::FirmwareInventoryNode { rack_id, node_id } => {
-            firmware_inventory_node(&mut client, rack_id, node_id).await?
+        Command::ListActiveJobs(args) => {
+            let response = client
+                .list_active_jobs(rm::ListJobsRequest::from(args))
+                .await?;
+            println!("{}", serde_json::to_string_pretty(response.get_ref())?);
+        }
+        Command::ListJobHistory(args) => {
+            let response = client
+                .list_job_history(rm::ListJobsRequest::from(args))
+                .await?;
+            println!("{}", serde_json::to_string_pretty(response.get_ref())?);
         }
         Command::BatchGetFirmwareInventory { nodes_csv } => {
             batch_get_firmware_inventory(&mut client, &nodes_csv).await?
@@ -769,9 +658,6 @@ async fn run(cli: Cli) -> ClientResult<()> {
                 target_filters,
             )
             .await?
-        }
-        Command::FirmwareInventoryRack { rack_id } => {
-            firmware_inventory_rack(&mut client, rack_id).await?
         }
         Command::UpdateSwitchSystemImage {
             targets_csv,
@@ -998,51 +884,10 @@ async fn switch_command(client: &mut Client, command: SwitchCommand) -> ClientRe
             wait_secs,
             poll_secs,
         } => disable_switch_mtls(client, &targets_csv, services, wait_secs, poll_secs).await,
-        SwitchCommand::DeviceInfo { rack_id, node_id } => {
-            get_node_device_info(client, rack_id, node_id).await
-        }
-        SwitchCommand::DeviceInfoByType { rack_id, node_type } => {
-            list_node_device_info_by_node_type(client, rack_id, &node_type).await
-        }
         SwitchCommand::DeviceInfoBatch { targets_csv } => {
             batch_get_node_device_info(client, &targets_csv).await
         }
     }
-}
-
-async fn power(
-    client: &mut Client,
-    rack_id: String,
-    node_id: String,
-    operation: i32,
-) -> ClientResult<()> {
-    validate_power_operation(operation)?;
-    let response = client
-        .set_power_state(rm::SetPowerStateRequest {
-            rack_id,
-            node_id,
-            operation,
-        })
-        .await?
-        .into_inner();
-
-    print_status(response.status);
-    ensure_success(response.status, "power command failed")
-}
-
-async fn status(client: &mut Client, rack_id: String, node_id: String) -> ClientResult<()> {
-    let response = client
-        .get_power_state(rm::GetPowerStateRequest { rack_id, node_id })
-        .await?
-        .into_inner();
-
-    print_status(response.status);
-    println!(
-        "Rack ID: {}, Node ID: {}",
-        response.rack_id, response.node_id
-    );
-    println!("Power State: {}", response.pstate);
-    ensure_success(response.status, "status command failed")
 }
 
 /// Bind `profile` to a node through its descriptor: the expected-inventory
@@ -1055,111 +900,6 @@ fn apply_inventory_profile(info: &mut rm::NodeInfo, profile: Option<&str>) {
             .attributes
             .insert(INVENTORY_PROFILE_ATTRIBUTE.to_owned(), profile.to_owned());
     }
-}
-
-async fn add_nodes(
-    client: &mut Client,
-    devices_csv: &Path,
-    inventory_profile: Option<&str>,
-) -> ClientResult<()> {
-    let nodes = parse_node_list_csv(devices_csv)?
-        .into_iter()
-        .map(|node| {
-            let mut info =
-                node_list_entry_to_proto(node, NodeListEndpointMode::InventoryRegistration);
-            apply_inventory_profile(&mut info, inventory_profile);
-            info
-        })
-        .collect();
-    let response = client
-        .create_nodes(rm::CreateNodesRequest {
-            nodes: Some(rm::NodeSet { nodes }),
-        })
-        .await?
-        .into_inner();
-
-    let common = response
-        .response
-        .ok_or("add_nodes response missing response")?;
-    print_status(common.status);
-    println!("Message: {}", common.message);
-    ensure_success(common.status, "add_nodes failed")
-}
-
-async fn list_node_inventory(client: &mut Client) -> ClientResult<()> {
-    let response = client
-        .list_node_inventory(rm::ListNodeInventoryRequest {})
-        .await?
-        .into_inner();
-
-    if response.nodes.is_empty() {
-        println!("No nodes found in inventory.");
-        return Ok(());
-    }
-
-    println!("Inventory contains {} node(s):", response.nodes.len());
-    for node in &response.nodes {
-        print_node_inventory(node);
-    }
-    Ok(())
-}
-
-async fn list_racks(client: &mut Client) -> ClientResult<()> {
-    let response = client
-        .list_racks(rm::ListRacksRequest {})
-        .await?
-        .into_inner();
-
-    if response.rack_ids.is_empty() {
-        println!("No racks found.");
-        return Ok(());
-    }
-
-    println!("Found {} rack(s):", response.rack_ids.len());
-    for rack_id in &response.rack_ids {
-        println!("  {rack_id}");
-    }
-    Ok(())
-}
-
-async fn get_node_device_info(
-    client: &mut Client,
-    rack_id: String,
-    node_id: String,
-) -> ClientResult<()> {
-    let response = client
-        .get_node_device_info(rm::GetNodeDeviceInfoRequest { rack_id, node_id })
-        .await?
-        .into_inner();
-
-    print_status(response.status);
-    println!("Message: {}", response.message);
-    if let Some(info) = response.device_info.as_ref() {
-        print_node_device_info(info);
-    }
-    ensure_success(response.status, "get_node_device_info failed")
-}
-
-async fn list_node_device_info_by_node_type(
-    client: &mut Client,
-    rack_id: String,
-    node_type: &str,
-) -> ClientResult<()> {
-    let node_type = parse_node_type_field(node_type, "node_type")?;
-    let response = client
-        .list_node_device_info_by_node_type(rm::ListNodeDeviceInfoByNodeTypeRequest {
-            rack_id,
-            node_type,
-            node_descriptor: None,
-        })
-        .await?
-        .into_inner();
-
-    print_status(response.status);
-    println!("Message: {}", response.message);
-    print_node_operation_stats(&response.stats);
-    print_node_device_info_table(&response.node_device_details);
-    ensure_success(response.status, "list_node_device_info_by_node_type failed")
 }
 
 async fn batch_get_node_device_info(client: &mut Client, targets_csv: &Path) -> ClientResult<()> {
@@ -1189,7 +929,7 @@ async fn batch_set_power_state(
     validate_power_operation(operation)?;
     let nodes = parse_node_list_csv(nodes_csv)?
         .into_iter()
-        .map(|node| node_list_entry_to_proto(node, NodeListEndpointMode::DirectOperation))
+        .map(node_list_entry_to_proto)
         .collect();
     let response = client
         .batch_set_power_state(rm::BatchSetPowerStateRequest {
@@ -1212,7 +952,7 @@ async fn batch_set_power_state(
 async fn batch_get_power_state(client: &mut Client, nodes_csv: &Path) -> ClientResult<()> {
     let nodes = parse_node_list_csv(nodes_csv)?
         .into_iter()
-        .map(|node| node_list_entry_to_proto(node, NodeListEndpointMode::DirectOperation))
+        .map(node_list_entry_to_proto)
         .collect();
     let response = client
         .batch_get_power_state(rm::BatchGetPowerStateRequest {
@@ -1234,72 +974,6 @@ async fn batch_get_power_state(client: &mut Client, nodes_csv: &Path) -> ClientR
     ensure_success(common.status, "batch_get_power_state failed")
 }
 
-async fn update_firmware(
-    client: &mut Client,
-    rack_id: String,
-    node_id: String,
-    target_args: Vec<String>,
-    activate: bool,
-    force_update: bool,
-) -> ClientResult<()> {
-    let targets = parse_firmware_targets(&target_args)?;
-    let response = client
-        .update_firmware(rm::UpdateFirmwareRequest {
-            rack_id,
-            node_id,
-            filename: String::new(),
-            target: String::new(),
-            activate,
-            firmware_targets: targets,
-            force_update,
-        })
-        .await?
-        .into_inner();
-
-    print_status(response.status);
-    println!("Message: {}", response.message);
-    println!("Job ID: {}", response.job_id);
-    println!("Error code: {}", firmware_error_name(response.error_code));
-    ensure_success(response.status, "update_firmware failed")
-}
-
-async fn batch_update_firmware_by_node_type(
-    client: &mut Client,
-    rack_id: String,
-    node_type: i32,
-    target_args: Vec<String>,
-    activate: bool,
-    force_update: bool,
-) -> ClientResult<()> {
-    rm::NodeType::try_from(node_type)
-        .map_err(|_| "node_type must be a valid NodeType enum value")?;
-    let targets = parse_firmware_targets(&target_args)?;
-    let response = client
-        .batch_update_firmware_by_node_type(rm::BatchUpdateFirmwareByNodeTypeRequest {
-            rack_id,
-            node_type,
-            filename: String::new(),
-            target: String::new(),
-            firmware_targets: targets,
-            activate,
-            force_update,
-            node_descriptor: None,
-        })
-        .await?
-        .into_inner();
-
-    let rm::BatchUpdateFirmwareByNodeTypeResponse { response, jobs } = response;
-    let common =
-        response.ok_or("batch_update_firmware_by_node_type response missing common response")?;
-    print_status(common.status);
-    println!("Message: {}", common.message);
-    println!("Parent Job ID: {}", common.job_id);
-    print_node_operation_stats(&common.stats);
-    print_firmware_node_jobs(&jobs);
-    print_common_node_results(&common.node_results);
-    ensure_success(common.status, "batch_update_firmware_by_node_type failed")
-}
-
 async fn batch_update_firmware(
     client: &mut Client,
     nodes_csv: &Path,
@@ -1309,7 +983,7 @@ async fn batch_update_firmware(
 ) -> ClientResult<()> {
     let nodes = parse_node_list_csv(nodes_csv)?
         .into_iter()
-        .map(|node| node_list_entry_to_proto(node, NodeListEndpointMode::DirectOperation))
+        .map(node_list_entry_to_proto)
         .collect();
     let (firmware_targets, node_descriptor_firmware_targets) =
         parse_targets_by_type_csv(targets_csv)?;
@@ -1336,38 +1010,35 @@ async fn batch_update_firmware(
     ensure_success(common.status, "batch_update_firmware failed")
 }
 
-async fn firmware_job_status(client: &mut Client, job_id: String) -> ClientResult<()> {
-    let response = client
-        .get_firmware_job_status(rm::GetFirmwareJobStatusRequest { job_id })
-        .await?
-        .into_inner();
+#[derive(Debug, clap::Args)]
+struct ListJobsArgs {
+    #[arg(long, default_value_t)]
+    rack_id: String,
+    #[arg(long, default_value_t)]
+    node_id: String,
+    /// Limit results to a protobuf workflow type, e.g. WORKFLOW_TYPE_FIRMWARE_UPDATE.
+    #[arg(long, value_parser = parse_workflow_type)]
+    workflow_type: Option<rm::WorkflowType>,
+    #[arg(long, default_value_t)]
+    page_size: u32,
+    #[arg(long, default_value_t)]
+    page_token: String,
+}
 
-    print_status(response.status);
-    println!("Job ID: {}", response.job_id);
-    println!("State: {}", firmware_job_state_name(response.job_state));
-    println!("Description: {}", response.state_description);
-    if !response.rack_id.is_empty() {
-        println!("Rack: {}", response.rack_id);
+fn parse_workflow_type(value: &str) -> Result<rm::WorkflowType, String> {
+    rm::WorkflowType::from_str_name(value).ok_or_else(|| format!("unknown workflow type '{value}'"))
+}
+
+impl From<ListJobsArgs> for rm::ListJobsRequest {
+    fn from(args: ListJobsArgs) -> Self {
+        Self {
+            rack_id: args.rack_id,
+            node_id: args.node_id,
+            workflow_type: args.workflow_type.unwrap_or_default().into(),
+            page_size: args.page_size,
+            page_token: args.page_token,
+        }
     }
-    if !response.node_id.is_empty() {
-        println!("Node: {}", response.node_id);
-    }
-    if !response.error_message.is_empty() {
-        println!("Error: {}", response.error_message);
-    }
-    if !response.result_json.is_empty() {
-        println!("Result: {}", response.result_json);
-    }
-    ensure_success(response.status, "firmware_job_status failed")?;
-    if response.job_state == rm::FirmwareJobState::Failed as i32 {
-        let message = if response.error_message.is_empty() {
-            "firmware job failed".to_owned()
-        } else {
-            format!("firmware job failed: {}", response.error_message)
-        };
-        return Err(message.into());
-    }
-    Ok(())
 }
 
 async fn job_status(
@@ -1448,25 +1119,10 @@ fn failed_job_status_message(job_states: &[rm::JobStatus]) -> Option<String> {
     }
 }
 
-async fn firmware_inventory_node(
-    client: &mut Client,
-    rack_id: String,
-    node_id: String,
-) -> ClientResult<()> {
-    let response = client
-        .get_node_firmware_inventory(rm::GetNodeFirmwareInventoryRequest { node_id, rack_id })
-        .await?
-        .into_inner();
-
-    print_status(response.status);
-    print_firmware_inventory(&response.firmware_list);
-    ensure_success(response.status, "firmware_inventory_node failed")
-}
-
 async fn batch_get_firmware_inventory(client: &mut Client, nodes_csv: &Path) -> ClientResult<()> {
     let nodes = parse_node_list_csv(nodes_csv)?
         .into_iter()
-        .map(|node| node_list_entry_to_proto(node, NodeListEndpointMode::DirectOperation))
+        .map(node_list_entry_to_proto)
         .collect();
     let response = client
         .batch_get_firmware_inventory(rm::BatchGetFirmwareInventoryRequest {
@@ -1499,7 +1155,7 @@ async fn compare_firmware_object(
 ) -> ClientResult<()> {
     let nodes = parse_node_list_csv(nodes_csv)?
         .into_iter()
-        .map(|node| node_list_entry_to_proto(node, NodeListEndpointMode::DirectOperation))
+        .map(node_list_entry_to_proto)
         .collect();
     let config_json = std::fs::read_to_string(config_json_path)?;
     let (component_filters, node_descriptor_component_filters) =
@@ -1511,6 +1167,7 @@ async fn compare_firmware_object(
             nodes: Some(rm::NodeSet { nodes }),
             component_filters,
             node_descriptor_component_filters,
+            ..Default::default()
         })
         .await?
         .into_inner();
@@ -1551,23 +1208,6 @@ async fn compare_firmware_object(
         }
     }
     ensure_success(common.status, "compare_firmware_object failed")
-}
-
-async fn firmware_inventory_rack(client: &mut Client, rack_id: String) -> ClientResult<()> {
-    let response = client
-        .get_rack_firmware_inventory(rm::GetRackFirmwareInventoryRequest { rack_id })
-        .await?
-        .into_inner();
-
-    print_status(response.status);
-    if response.nodes.is_empty() {
-        println!("No firmware inventory returned.");
-    }
-    for node in &response.nodes {
-        println!("Node: {}", node.node_id);
-        print_firmware_inventory(&node.firmware_list);
-    }
-    ensure_success(response.status, "firmware_inventory_rack failed")
 }
 
 async fn update_switch_system_image(
@@ -1767,7 +1407,7 @@ async fn apply_stored_firmware_object(
     let nodes = parse_node_list_csv(nodes_csv)?
         .into_iter()
         .map(|node| {
-            let mut info = node_list_entry_to_proto(node, NodeListEndpointMode::DirectOperation);
+            let mut info = node_list_entry_to_proto(node);
             apply_inventory_profile(&mut info, inventory_profile);
             info
         })
@@ -1820,7 +1460,7 @@ async fn apply_firmware_object(
     let nodes = parse_node_list_csv(nodes_csv)?
         .into_iter()
         .map(|node| {
-            let mut info = node_list_entry_to_proto(node, NodeListEndpointMode::DirectOperation);
+            let mut info = node_list_entry_to_proto(node);
             apply_inventory_profile(&mut info, inventory_profile);
             info
         })
@@ -2165,6 +1805,7 @@ async fn nvlink_configure(
             config: Some(rm_v2::ScaleUpFabricConfig {
                 topology_type,
                 extra_static_configs: Vec::new(),
+                ha_config: None,
             }),
             layout: None,
         })
@@ -2476,23 +2117,6 @@ fn parse_switch_service_name(name: &str) -> ClientResult<i32> {
     Ok(service)
 }
 
-fn parse_firmware_targets(args: &[String]) -> ClientResult<Vec<rm::FirmwareTarget>> {
-    let mut targets = Vec::new();
-    for arg in args {
-        let Some((target, filename)) = arg.split_once(':') else {
-            return Err(format!("invalid target format '{arg}', expected target:filename").into());
-        };
-        if target.is_empty() || filename.is_empty() {
-            return Err(format!("invalid target format '{arg}', expected target:filename").into());
-        }
-        targets.push(rm::FirmwareTarget {
-            target: target.to_owned(),
-            filename: filename.to_owned(),
-        });
-    }
-    Ok(targets)
-}
-
 fn parse_switch_targets_csv(path: &Path) -> ClientResult<Vec<SwitchTarget>> {
     let mut targets = Vec::new();
     for (line_number, fields) in csv_records(path)?.into_iter().enumerate() {
@@ -2514,7 +2138,7 @@ fn parse_switch_targets_csv(path: &Path) -> ClientResult<Vec<SwitchTarget>> {
 
         let ip_address = fields[2].clone();
 
-        // Detect the longer add_nodes / node-list layout where field[7] is the
+        // Detect the longer node-list layout where field[7] is the
         // required node type (e.g. `3` or `SwitchGb200Nvidia`), followed by
         // optional endpoint_role, host_name, and BMC columns. Without this,
         // the type value is misread as TLS host_name and NVUE rejects it as
@@ -2666,9 +2290,9 @@ fn parse_optional_switch_onie_endpoint(
 
     let [ip_address, port, username, password] = endpoint_fields;
 
-    if ip_address.is_empty() || username.is_empty() || password.is_empty() {
+    if ip_address.is_empty() || username.is_empty() != password.is_empty() {
         return Err(format!(
-            "incomplete ONIE endpoint on line {line_number}. Expected onie_ip,onie_port,onie_username,onie_password (onie_port may be empty for port 22)"
+            "incomplete ONIE endpoint on line {line_number}. Expected onie_ip,onie_port with optional paired onie_username,onie_password (onie_port may be empty for port 22)"
         )
         .into());
     }
@@ -3157,7 +2781,11 @@ fn switch_target_to_node_with_recovery(
                     host_name: None,
                 }),
                 port: endpoint.port,
-                credentials: Some(user_pass(endpoint.username, endpoint.password)),
+                credentials: if endpoint.username.is_empty() {
+                    None
+                } else {
+                    Some(user_pass(endpoint.username, endpoint.password))
+                },
             })
             .into_iter()
             .collect()
@@ -3184,7 +2812,7 @@ fn switch_target_to_node_with_recovery(
     }
 }
 
-fn node_list_entry_to_proto(node: NodeListEntry, mode: NodeListEndpointMode) -> rm::NodeInfo {
+fn node_list_entry_to_proto(node: NodeListEntry) -> rm::NodeInfo {
     let switch_host_name = if node.host_name.is_empty() {
         node.ip_address.clone()
     } else {
@@ -3236,15 +2864,11 @@ fn node_list_entry_to_proto(node: NodeListEntry, mode: NodeListEndpointMode) -> 
             additional_host_endpoints: Vec::new(),
         };
     }
+
     if is_switch_node_type(node.node_type) {
-        let (bmc_endpoint, host_endpoint) = match (mode, node.endpoint_role) {
-            (_, Some(NodeListEndpointRole::Bmc)) => (Some(endpoint_proto), None),
-            (_, Some(NodeListEndpointRole::Host)) => (None, Some(host_endpoint_proto)),
-            (NodeListEndpointMode::InventoryRegistration, None) => (
-                Some(endpoint_proto.clone()),
-                Some(host_endpoint_proto.clone()),
-            ),
-            (NodeListEndpointMode::DirectOperation, None) => (None, Some(host_endpoint_proto)),
+        let (bmc_endpoint, host_endpoint) = match node.endpoint_role {
+            Some(NodeListEndpointRole::Bmc) => (Some(endpoint_proto), None),
+            Some(NodeListEndpointRole::Host) | None => (None, Some(host_endpoint_proto)),
         };
 
         rm::NodeInfo {
@@ -3291,6 +2915,7 @@ fn parse_enabled_flag(enabled: i32) -> ClientResult<bool> {
     }
 }
 
+/// Accept supported numeric power operations and reject unspecified or unknown wire values.
 fn validate_power_operation(operation: i32) -> ClientResult<()> {
     if matches!(
         rm::PowerOperation::try_from(operation),
@@ -3301,11 +2926,12 @@ fn validate_power_operation(operation: i32) -> ClientResult<()> {
             | rm::PowerOperation::ForceOn
             | rm::PowerOperation::GracefulShutdown
             | rm::PowerOperation::GracefulRestart
-            | rm::PowerOperation::ForceRestart)
+            | rm::PowerOperation::ForceRestart
+            | rm::PowerOperation::AuxPowerCycle)
     ) {
         Ok(())
     } else {
-        Err("operation must be 1 (Off), 2 (On), 3 (Reset), 4 (ForceOff), 5 (ForceOn), 6 (GracefulShutdown), 7 (GracefulRestart), or 8 (ForceRestart)".into())
+        Err("operation must be 1 (Off), 2 (On), 3 (Reset), 4 (ForceOff), 5 (ForceOn), 6 (GracefulShutdown), 7 (GracefulRestart), 8 (ForceRestart), or 9 (AuxPowerCycle)".into())
     }
 }
 
@@ -3496,16 +3122,6 @@ fn optional_i64_display(value: Option<i64>) -> String {
     value.map(|v| v.to_string()).unwrap_or_else(|| "-".into())
 }
 
-fn print_node_device_info(info: &rm::NodeDeviceInfo) {
-    println!("Node: {}", info.node_id);
-    println!("  Chassis SN: {}", optional_i64_display(info.chassis_sn));
-    println!(
-        "  Tray slot number: {}",
-        optional_u32_display(info.slot_number)
-    );
-    println!("  Tray index: {}", optional_u32_display(info.tray_index));
-}
-
 fn print_node_device_info_table(details: &[rm::NodeDeviceInfo]) {
     if details.is_empty() {
         println!("No device info returned.");
@@ -3543,64 +3159,6 @@ fn print_firmware_inventory(firmware_list: &[rm::FirmwareInventoryInfo]) {
             firmware.health,
             firmware.firmware_type
         );
-    }
-}
-
-fn print_node_inventory(node: &rm::NodeInventoryInfo) {
-    println!("\nNode: {}", node.node_id);
-    println!("  Rack: {}", display_value(&node.rack_id));
-    println!("  Type: {}", node_type_name(node.r#type));
-    println!("  Product: {}", display_value(&node.product));
-    println!("  Health: {}", display_value(&node.health));
-    println!("  BMC: {}:{}", display_value(&node.ip_address), node.port);
-    println!("  MAC: {}", display_value(&node.mac_address));
-    if !node.host_ip_addresses.is_empty() {
-        println!("  Host IPs: {}", node.host_ip_addresses.join(", "));
-    }
-    if !node.host_mac_addresses.is_empty() {
-        println!("  Host MACs: {}", node.host_mac_addresses.join(", "));
-    }
-
-    if node.components.is_empty() {
-        println!("  Components: none");
-        return;
-    }
-
-    println!("  Components:");
-    let rows = node
-        .components
-        .iter()
-        .map(|component| {
-            vec![
-                display_string(&component.component_id),
-                component.r#type.to_string(),
-                display_string(&component.hardware_type),
-                display_string(&component.model),
-                display_string(&component.serial_number),
-                display_string(&component.state),
-                display_string(&component.health),
-            ]
-        })
-        .collect::<Vec<_>>();
-    print_indented_table(
-        &[
-            "Component",
-            "Type",
-            "Hardware",
-            "Model",
-            "Serial",
-            "State",
-            "Health",
-        ],
-        &rows,
-        "  ",
-    );
-}
-
-fn node_type_name(node_type: i32) -> String {
-    match rm::NodeType::try_from(node_type) {
-        Ok(node_type) => format!("{node_type:?}"),
-        Err(_) => format!("UNKNOWN ({node_type})"),
     }
 }
 
@@ -3930,45 +3488,12 @@ fn return_code_name(status: i32) -> &'static str {
     }
 }
 
-fn firmware_job_state_name(state: i32) -> &'static str {
-    match rm::FirmwareJobState::try_from(state) {
-        Ok(rm::FirmwareJobState::Unspecified) => "FIRMWARE_JOB_STATE_UNSPECIFIED",
-        Ok(rm::FirmwareJobState::Queued) => "FIRMWARE_JOB_STATE_QUEUED",
-        Ok(rm::FirmwareJobState::Running) => "FIRMWARE_JOB_STATE_RUNNING",
-        Ok(rm::FirmwareJobState::Completed) => "FIRMWARE_JOB_STATE_COMPLETED",
-        Ok(rm::FirmwareJobState::Failed) => "FIRMWARE_JOB_STATE_FAILED",
-        Err(_) => "UNKNOWN",
-    }
-}
-
 fn job_execution_state_name(state: i32) -> &'static str {
     rm::JobExecutionState::try_from(state).map_or("UNKNOWN", |state| state.as_str_name())
 }
 
 fn job_error_name(error: i32) -> &'static str {
     rm::JobError::try_from(error).map_or("UNKNOWN", |error| error.as_str_name())
-}
-
-fn firmware_error_name(error: i32) -> &'static str {
-    match rm::FirmwareUpdateError::try_from(error) {
-        Ok(rm::FirmwareUpdateError::Unspecified) => "FIRMWARE_UPDATE_ERROR_UNSPECIFIED",
-        Ok(rm::FirmwareUpdateError::Success) => "FIRMWARE_UPDATE_ERROR_SUCCESS",
-        Ok(rm::FirmwareUpdateError::FileNotFound) => "FIRMWARE_UPDATE_ERROR_FILE_NOT_FOUND",
-        Ok(rm::FirmwareUpdateError::ClientFailure) => "FIRMWARE_UPDATE_ERROR_CLIENT_FAILURE",
-        Ok(rm::FirmwareUpdateError::TargetNotFound) => "FIRMWARE_UPDATE_ERROR_TARGET_NOT_FOUND",
-        Ok(rm::FirmwareUpdateError::ServerError) => "FIRMWARE_UPDATE_ERROR_SERVER_ERROR",
-        Ok(rm::FirmwareUpdateError::TaskFailed) => "FIRMWARE_UPDATE_ERROR_TASK_FAILED",
-        Ok(rm::FirmwareUpdateError::NoTaskInfo) => "FIRMWARE_UPDATE_ERROR_NO_TASK_INFO",
-        Ok(rm::FirmwareUpdateError::Exception) => "FIRMWARE_UPDATE_ERROR_EXCEPTION",
-        Ok(rm::FirmwareUpdateError::InvalidResponse) => "FIRMWARE_UPDATE_ERROR_INVALID_RESPONSE",
-        Ok(rm::FirmwareUpdateError::MonitoringTimeout) => {
-            "FIRMWARE_UPDATE_ERROR_MONITORING_TIMEOUT"
-        }
-        Ok(rm::FirmwareUpdateError::TaskException) => "FIRMWARE_UPDATE_ERROR_TASK_EXCEPTION",
-        Ok(rm::FirmwareUpdateError::Unknown) => "FIRMWARE_UPDATE_ERROR_UNKNOWN",
-        Ok(rm::FirmwareUpdateError::UpdateInProgress) => "FIRMWARE_UPDATE_ERROR_UPDATE_IN_PROGRESS",
-        Err(_) => "UNKNOWN",
-    }
 }
 
 #[tokio::main]
@@ -3985,6 +3510,62 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inventory_commands_retain_only_stateless_device_info() {
+        for arguments in [
+            &["add_nodes", "nodes.csv"][..],
+            &["list_node_inventory"][..],
+            &["list_racks"][..],
+            &["switch", "device_info", "rack-1", "node-1"][..],
+            &[
+                "switch",
+                "device_info_by_type",
+                "rack-1",
+                "ComputeGb200Nvidia",
+            ][..],
+        ] {
+            let result = Cli::try_parse_from(
+                ["rack_manager_client", "localhost", "8801"]
+                    .into_iter()
+                    .chain(arguments.iter().copied()),
+            );
+
+            assert!(
+                result.is_err(),
+                "removed inventory command must be rejected: {arguments:?}"
+            );
+        }
+
+        let cli = Cli::try_parse_from([
+            "rack_manager_client",
+            "localhost",
+            "8801",
+            "switch",
+            "device_info_batch",
+            "nodes.csv",
+        ])
+        .expect("stateless device-info command must remain available");
+
+        assert!(matches!(
+            cli.command,
+            Command::Switch {
+                command: SwitchCommand::DeviceInfoBatch { .. }
+            }
+        ));
+    }
+
+    /// The CLI must accept operation 9 without accepting unspecified or unknown values.
+    #[test]
+    fn power_operation_validation_includes_aux_power_cycle() {
+        for operation in 1..=9 {
+            assert!(validate_power_operation(operation).is_ok());
+        }
+
+        for operation in [-1, 0, 10] {
+            assert!(validate_power_operation(operation).is_err());
+        }
+    }
 
     fn switch_node_entry() -> NodeListEntry {
         NodeListEntry {
@@ -4004,36 +3585,8 @@ mod tests {
     }
 
     #[test]
-    fn inventory_registration_switch_populates_bmc_and_host_endpoints() {
-        let node = node_list_entry_to_proto(
-            switch_node_entry(),
-            NodeListEndpointMode::InventoryRegistration,
-        );
-
-        let Some(bmc) = node.bmc_endpoint.as_ref() else {
-            panic!("expected BMC endpoint");
-        };
-        let Some(host) = node.host_endpoint.as_ref() else {
-            panic!("expected host endpoint");
-        };
-        let Some(bmc_interface) = bmc.interface.as_ref() else {
-            panic!("expected BMC interface");
-        };
-        let Some(host_interface) = host.interface.as_ref() else {
-            panic!("expected host interface");
-        };
-
-        assert_eq!(bmc_interface.ip_address, "10.0.1.1");
-        assert_eq!(host_interface.ip_address, "10.0.1.1");
-        assert_eq!(bmc.port, 8443);
-        assert_eq!(host.port, 8443);
-        assert_eq!(bmc.credentials.as_ref(), host.credentials.as_ref());
-    }
-
-    #[test]
     fn direct_operation_switch_uses_host_endpoint_only() {
-        let node =
-            node_list_entry_to_proto(switch_node_entry(), NodeListEndpointMode::DirectOperation);
+        let node = node_list_entry_to_proto(switch_node_entry());
 
         assert!(node.bmc_endpoint.is_none());
         assert!(node.host_endpoint.is_some());
@@ -4044,38 +3597,10 @@ mod tests {
         let mut entry = switch_node_entry();
         entry.endpoint_role = Some(NodeListEndpointRole::Bmc);
 
-        let node = node_list_entry_to_proto(entry, NodeListEndpointMode::DirectOperation);
+        let node = node_list_entry_to_proto(entry);
 
         assert!(node.bmc_endpoint.is_some());
         assert!(node.host_endpoint.is_none());
-    }
-
-    #[test]
-    fn inventory_registration_switch_bmc_role_uses_bmc_endpoint_only() {
-        let mut entry = switch_node_entry();
-        entry.endpoint_role = Some(NodeListEndpointRole::Bmc);
-
-        let node = node_list_entry_to_proto(entry, NodeListEndpointMode::InventoryRegistration);
-
-        assert!(node.bmc_endpoint.is_some());
-        assert!(node.host_endpoint.is_none());
-    }
-
-    #[test]
-    fn node_type_name_renders_known_and_unknown_values() {
-        assert_eq!(
-            node_type_name(rm::NodeType::ComputeGb200Nvidia as i32),
-            "ComputeGb200Nvidia"
-        );
-        assert_eq!(
-            node_type_name(rm::NodeType::ComputeVrnvl72Nvidia as i32),
-            "ComputeVrnvl72Nvidia"
-        );
-        assert_eq!(
-            node_type_name(rm::NodeType::SwitchVrnvl72Nvidia as i32),
-            "SwitchVrnvl72Nvidia"
-        );
-        assert_eq!(node_type_name(-1), "UNKNOWN (-1)");
     }
 
     #[test]
@@ -4103,8 +3628,8 @@ mod tests {
     #[test]
     fn device_info_display_helpers_format_compute_tray_fields() {
         assert_eq!(
-            optional_i64_display(Some(1_784_124_020_070)),
-            "1784124020070"
+            optional_i64_display(Some(1_000_000_000_070)),
+            "1000000000070"
         );
         assert_eq!(optional_u32_display(Some(69)), "69");
         assert_eq!(optional_u32_display(Some(103)), "103");
@@ -4170,6 +3695,7 @@ mod tests {
             DomainNodeType::ComputeGb200Dell,
             DomainNodeType::ComputeGb200Wiwynn,
             DomainNodeType::ComputeGb300Supermicro,
+            DomainNodeType::ComputeLp30Nvidia,
         ] {
             let (proto_type, descriptor) = parse_node_list_type_field(node_type.as_str(), "test")?;
 
@@ -4211,6 +3737,12 @@ mod tests {
                 "gb300",
                 DomainNodeType::ComputeGb300Supermicro,
             ),
+            (
+                "compute_lp30_nvidia",
+                "nvidia",
+                "lp30",
+                DomainNodeType::ComputeLp30Nvidia,
+            ),
         ] {
             // Cover BMC-only rows and rows carrying both host and BMC endpoints.
             for tail in [
@@ -4224,41 +3756,41 @@ mod tests {
                         "c-01,rack-01,192.0.2.10,443,user,secret,02:00:00:00:00:10,{stable_name}{tail}\n"
                     ),
                 )?;
+
                 let entries = parse_node_list_csv(csv.path())?;
-                for mode in [
-                    NodeListEndpointMode::InventoryRegistration,
-                    NodeListEndpointMode::DirectOperation,
-                ] {
-                    let node = node_list_entry_to_proto(entries[0].clone(), mode);
-                    assert_eq!(node.r#type, Some(rm::NodeType::Unspecified as i32));
-                    let descriptor = node
-                        .node_descriptor
-                        .as_ref()
-                        .expect("descriptor must survive conversion");
-                    assert_eq!(descriptor.attributes["role"], "compute");
-                    assert_eq!(descriptor.attributes["vendor"], vendor);
-                    assert_eq!(descriptor.attributes["product_family"], family);
-                    assert_eq!(
-                        rackmanagementservice::api::grpc::node_type_resolver::resolve_node_info(
-                            &node
-                        )?,
-                        domain_type,
-                    );
-                    rackmanagementservice::api::grpc::conversions::flatten_node_info(&node)?
-                        .bmc_endpoint(true)?;
-                    let bmc = node.bmc_endpoint.expect("BMC endpoint is required");
-                    assert_eq!(bmc.port, 443);
-                    let dual_endpoint = tail.starts_with(",host");
-                    assert_eq!(node.host_endpoint.is_some(), dual_endpoint);
-                    assert_eq!(
-                        bmc.interface.expect("BMC interface").ip_address,
-                        if dual_endpoint {
-                            "192.0.2.4"
-                        } else {
-                            "192.0.2.10"
-                        },
-                    );
-                }
+                let node = node_list_entry_to_proto(entries[0].clone());
+                assert_eq!(node.r#type, Some(rm::NodeType::Unspecified as i32));
+
+                let descriptor = node
+                    .node_descriptor
+                    .as_ref()
+                    .expect("descriptor must survive conversion");
+
+                assert_eq!(descriptor.attributes["role"], "compute");
+                assert_eq!(descriptor.attributes["vendor"], vendor);
+                assert_eq!(descriptor.attributes["product_family"], family);
+
+                assert_eq!(
+                    rackmanagementservice::api::grpc::node_type_resolver::resolve_node_info(&node)?,
+                    domain_type,
+                );
+
+                rackmanagementservice::api::grpc::conversions::flatten_node_info(&node)?
+                    .bmc_endpoint(true)?;
+
+                let bmc = node.bmc_endpoint.expect("BMC endpoint is required");
+                assert_eq!(bmc.port, 443);
+                let dual_endpoint = tail.starts_with(",host");
+                assert_eq!(node.host_endpoint.is_some(), dual_endpoint);
+
+                assert_eq!(
+                    bmc.interface.expect("BMC interface").ip_address,
+                    if dual_endpoint {
+                        "192.0.2.4"
+                    } else {
+                        "192.0.2.10"
+                    },
+                );
             }
         }
         Ok(())
@@ -4318,9 +3850,9 @@ mod tests {
         )?;
 
         let mut nodes = parse_node_list_csv(csv.path())?;
+
         assert_eq!(nodes.len(), 1);
-        let node =
-            node_list_entry_to_proto(nodes.remove(0), NodeListEndpointMode::InventoryRegistration);
+        let node = node_list_entry_to_proto(nodes.remove(0));
 
         assert_eq!(node.r#type, Some(rm::NodeType::Unspecified as i32));
         assert_eq!(
@@ -4347,8 +3879,10 @@ mod tests {
             csv.path(),
             "sw-01,rack-01,192.0.2.10,443,user,secret,,switch_gb200_nvidia,,switch.example.com\n",
         )?;
+
         let entry = parse_node_list_csv(csv.path())?.remove(0);
-        let node = node_list_entry_to_proto(entry, NodeListEndpointMode::DirectOperation);
+        let node = node_list_entry_to_proto(entry);
+
         assert_eq!(node.r#type, Some(rm::NodeType::SwitchGb200Nvidia as i32));
         assert!(node.node_descriptor.is_none());
         assert!(node.bmc_endpoint.is_none());
@@ -4591,7 +4125,8 @@ mod tests {
     #[test]
     fn parse_switch_targets_accepts_node_list_layout_with_host_name_and_bmc() -> ClientResult<()> {
         let csv = tempfile::NamedTempFile::new()?;
-        // Same layout as add_nodes / the user's switch_list.csv:
+
+        // Same layout as the node-list CSV:
         // type at field[7], empty endpoint_role, host_name, then BMC columns.
         std::fs::write(
             csv.path(),
@@ -4631,6 +4166,38 @@ mod tests {
         assert_eq!(endpoint.port, 22);
         assert_eq!(endpoint.username, "root");
         assert_eq!(endpoint.password, "onie-secret");
+
+        Ok(())
+    }
+
+    #[test]
+    fn parse_switch_targets_accepts_passwordless_onie_endpoint() -> ClientResult<()> {
+        let csv = tempfile::NamedTempFile::new()?;
+
+        std::fs::write(
+            csv.path(),
+            "sw-01,rack-01,10.0.1.1,443,admin,secret,,sw-01.example.com,SwitchGb200Nvidia,10.0.2.1,22\n",
+        )?;
+
+        let target = parse_single_switch_target_csv(csv.path())?;
+
+        let endpoint = target
+            .onie_endpoint
+            .as_ref()
+            .ok_or("expected ONIE endpoint")?;
+
+        assert_eq!(endpoint.ip_address, "10.0.2.1");
+        assert!(endpoint.username.is_empty());
+        assert!(endpoint.password.is_empty());
+
+        let node = switch_target_to_node_with_recovery(target, true);
+
+        let additional = node
+            .additional_host_endpoints
+            .first()
+            .ok_or("expected ONIE endpoint in request")?;
+
+        assert!(additional.credentials.is_none());
 
         Ok(())
     }
@@ -4705,7 +4272,7 @@ mod tests {
     fn parse_switch_targets_rejects_partial_onie_endpoint() {
         for row in [
             "sw-01,rack-01,10.0.1.1,443,admin,secret,,sw-01.example.com,SwitchGb200Nvidia,10.0.2.1,22,,onie-secret\n",
-            "sw-01,rack-01,10.0.1.1,443,admin,secret,02:00:00:00:00:01,3,,switch.example.com,192.168.1.11,443,root,bmc-secret,10.0.2.2\n",
+            "sw-01,rack-01,10.0.1.1,443,admin,secret,02:00:00:00:00:01,3,,switch.example.com,192.168.1.11,443,root,bmc-secret,10.0.2.2,22,,onie-secret\n",
         ] {
             let csv = tempfile::NamedTempFile::new().expect("temp file");
 
@@ -4956,7 +4523,7 @@ mod tests {
             bmc_endpoint: None,
         };
 
-        let node = node_list_entry_to_proto(entry, NodeListEndpointMode::DirectOperation);
+        let node = node_list_entry_to_proto(entry);
 
         let host_name = node
             .host_endpoint
@@ -5060,7 +4627,7 @@ mod tests {
             }),
         };
 
-        let node = node_list_entry_to_proto(entry, NodeListEndpointMode::DirectOperation);
+        let node = node_list_entry_to_proto(entry);
 
         let host = node.host_endpoint.as_ref().expect("expected host endpoint");
         let bmc = node.bmc_endpoint.as_ref().expect("expected BMC endpoint");
@@ -5105,7 +4672,7 @@ mod tests {
             }),
         };
 
-        let node = node_list_entry_to_proto(entry, NodeListEndpointMode::DirectOperation);
+        let node = node_list_entry_to_proto(entry);
 
         assert_eq!(
             node.host_endpoint
@@ -5124,8 +4691,8 @@ mod tests {
     }
 
     #[test]
-    fn switch_with_explicit_bmc_endpoint_ignores_mode_and_role() {
-        // Even in InventoryRegistration mode with a Bmc role, explicit BMC columns win.
+    fn switch_with_explicit_bmc_endpoint_overrides_endpoint_role() {
+        // Explicit BMC columns take precedence over the endpoint role.
         let entry = NodeListEntry {
             node_id: "sw-01".to_owned(),
             rack_id: "rack-01".to_owned(),
@@ -5147,7 +4714,7 @@ mod tests {
             }),
         };
 
-        let node = node_list_entry_to_proto(entry, NodeListEndpointMode::InventoryRegistration);
+        let node = node_list_entry_to_proto(entry);
 
         assert!(
             node.host_endpoint.is_some(),
@@ -5176,6 +4743,65 @@ mod tests {
                 .unwrap()
                 .ip_address,
             "192.168.1.100"
+        );
+    }
+
+    #[test]
+    fn job_discovery_commands_forward_filters_and_cursor() {
+        for name in ["list_active_jobs", "list_job_history"] {
+            let cli = Cli::try_parse_from([
+                "rack_manager_client",
+                "localhost",
+                "8801",
+                name,
+                "--node-id",
+                "tray",
+                "--rack-id",
+                "rack",
+                "--workflow-type",
+                "WORKFLOW_TYPE_FIRMWARE_UPDATE",
+                "--page-size",
+                "12",
+                "--page-token",
+                "cursor",
+            ])
+            .unwrap();
+            let (Command::ListActiveJobs(args) | Command::ListJobHistory(args)) = cli.command
+            else {
+                panic!("expected a job discovery command")
+            };
+            let request = rm::ListJobsRequest::from(args);
+            assert_eq!(
+                request,
+                rm::ListJobsRequest {
+                    node_id: "tray".into(),
+                    rack_id: "rack".into(),
+                    workflow_type: rm::WorkflowType::FirmwareUpdate.into(),
+                    page_size: 12,
+                    page_token: "cursor".into()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn job_discovery_defaults_to_all_workflows_and_rejects_unknown_names() {
+        let base = [
+            "rack_manager_client",
+            "localhost",
+            "8801",
+            "list_active_jobs",
+        ];
+        let cli = Cli::try_parse_from(base).unwrap();
+        let Command::ListActiveJobs(args) = cli.command else {
+            panic!("expected list_active_jobs")
+        };
+        assert_eq!(
+            rm::ListJobsRequest::from(args).workflow_type(),
+            rm::WorkflowType::Unspecified
+        );
+        assert!(
+            Cli::try_parse_from(base.into_iter().chain(["--workflow-type", "unknown"])).is_err()
         );
     }
 

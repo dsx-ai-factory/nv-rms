@@ -42,8 +42,9 @@ ScaleUpFabricConfig captures the desired scale-up fabric configuration in logica
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `topology_type` | `string` | Topology to be configured for the scale-up fabric (applied to the fabric manager). |
-| `extra_static_configs` | repeated [`ScaleUpFabricStaticConfig`](types-rack-manager.md#scaleupfabricstaticconfig) | Additional static configuration entries to apply to the fabric manager. This is a generic pass-through for any configuration not modeled by a dedicated field above; RMS applies each entry via the fabric manager's static-config API. Each (config_file_name, key) must be unique; duplicate keys are rejected. With layout, RMS supplies required static settings for each fabric size. Matching caller values are accepted; conflicts with required settings or removals are rejected. Omitted unmanaged keys remain unchanged. Without layout, all omitted static settings remain unchanged. |
+| `topology_type` | `string` | Topology to be configured for the scale-up fabric (applied to the fabric manager). Required. Surrounding whitespace is trimmed before validation. The reserved value "unknown" is rejected. The trimmed value is written verbatim into a fabric manager configuration file, so it must be a single unquoted literal: no control characters and none of the characters \ ' " # ; . |
+| `extra_static_configs` | repeated [`ScaleUpFabricStaticConfig`](types-rack-manager.md#scaleupfabricstaticconfig) | Additional static configuration entries to apply to the fabric manager. This is a generic pass-through for any configuration not modeled by a dedicated field above; RMS applies each entry via the fabric manager's static-config API. Each (config_file_name, key) must be unique; duplicate keys are rejected. With layout, RMS supplies required static settings for each fabric size. Matching caller values are accepted; conflicts with required settings or removals are rejected. Omitted unmanaged keys remain unchanged. Without layout, all omitted static settings remain unchanged. Every entry is validated before any switch is modified, so a violation fails the request with INVALID_ARGUMENT rather than partway through a multi-entry write. Surrounding whitespace is trimmed from config_file_name, key, and value first. config_file_name must name one file, not a path: ASCII letters, digits, '_', '.', or '-', and it must not begin with '.'. key must be ASCII letters, digits, or '_' and must not begin with a digit. value must be a nonempty single unquoted literal with no control characters and none of the characters \ ' " # ; . The fm_config/MNNVL_TOPOLOGY pair is reserved and matched without regard to case; supply the topology through topology_type instead. RMS also merges attributes from the selected primary switch's NodeDescriptor.attributes whose names carry the "fm_config:" prefix into this list, and holds them to the same rules. That prefix is an unsupported compatibility bridge; prefer this field. |
+| `ha_config` | optional [`HaConfig`](types-rack-manager.md#haconfig) | Optional NMX-C high-availability (HA) configuration. When absent, RMS leaves the fabric as a single-controller cluster, as before. When present, RMS configures an HA cluster. RMS assigns the PRIMARY and STANDBY roles; see rack_manager.HaConfig for the selection strategy. |
 
 ### ScaleUpFabricLayout
 
@@ -80,7 +81,7 @@ StartSystemValidationRequest identifies the nodes to scan. NVSSVT reaches each D
 | Field | Type | Description |
 | --- | --- | --- |
 | `nodes` | [`NodeSet`](types-rack-manager.md#nodeset) | - |
-| `config_override` | `string` | Passed through to NVSSVT as --config-override for every node's scan. Left unset, NVSSVT applies its own configuration defaults. RMS does not interpret or validate this value; NVSSVT rejects it if malformed. |
+| `config_override` | `string` | Unsupported; must be empty. RMS runs system validation at a single fixed qualification profile and does not expose the choice on this RPC. RMS refuses a non-empty value with a failure response and no jobs rather than scanning with settings other than the ones requested. |
 
 ### StartSystemValidationResponse
 

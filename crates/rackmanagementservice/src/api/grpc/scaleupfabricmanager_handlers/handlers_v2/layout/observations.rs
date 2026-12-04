@@ -18,6 +18,7 @@ pub(in crate::api::grpc::scaleupfabricmanager_handlers::handlers_v2) use health:
 use std::collections::BTreeMap;
 use std::future::Future;
 
+use super::super::super::explicit_link_state;
 use super::super::EphemeralSwitch;
 use super::super::observations::{FabricSamples, ObservedIdentity, sample_group};
 use super::planner::ObservedPlacement;
@@ -29,7 +30,7 @@ use crate::utilities::error::RmsError;
 use librms::protos::rack_manager as rm;
 use nvue_client::DEFAULT_TIMEOUT;
 use nvue_client::cluster::ClusterState;
-use nvue_client::interface::{InterfaceCollection, InterfaceLinkState};
+use nvue_client::interface::InterfaceLinkState;
 
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
@@ -238,35 +239,6 @@ where
     Ok(results.into_values().collect())
 }
 
-/// Distinguishes absent overrides from unknown or ambiguous NVUE state.
-pub(in crate::api::grpc::scaleupfabricmanager_handlers::handlers_v2) fn explicit_state(
-    collection: &InterfaceCollection,
-    id: &str,
-) -> Result<Option<InterfaceLinkState>, String> {
-    let Some(state) = collection
-        .get(id)
-        .and_then(|interface| interface.link.state.as_ref())
-    else {
-        return Ok(None);
-    };
-
-    if state.is_empty() {
-        return Ok(None);
-    }
-
-    if state.len() == 1 && state.contains_key("up") {
-        return Ok(Some(InterfaceLinkState::Up));
-    }
-
-    if state.len() == 1 && state.contains_key("down") {
-        return Ok(Some(InterfaceLinkState::Down));
-    }
-
-    Err(format!(
-        "interface '{id}' reports unknown or ambiguous administrative state"
-    ))
-}
-
 /// Requires explicit applied and startup overrides plus matching effective state.
 ///
 /// A missing override does not match an explicit target, even if the device
@@ -279,12 +251,12 @@ pub(super) fn links_match(
     let mut matches = true;
 
     for (id, target) in desired {
-        let effective = explicit_state(&snapshot.effective, id)?.ok_or_else(|| {
+        let effective = explicit_link_state(&snapshot.effective, id)?.ok_or_else(|| {
             format!("interface '{id}' has no observable effective administrative state")
         })?;
 
-        let applied = explicit_state(&snapshot.applied, id)?;
-        let startup = explicit_state(&snapshot.startup, id)?;
+        let applied = explicit_link_state(&snapshot.applied, id)?;
+        let startup = explicit_link_state(&snapshot.startup, id)?;
 
         let expected = match target {
             FabricLinkState::Up => InterfaceLinkState::Up,

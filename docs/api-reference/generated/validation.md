@@ -36,7 +36,7 @@ Each node's scan runs as its own job. A failure to admit or launch one node does
 | Field | Type | Description |
 | --- | --- | --- |
 | `nodes` | [`NodeSet`](types-rack-manager.md#nodeset) | - |
-| `config_override` | `string` | Passed through to NVSSVT as --config-override for every node's scan. Left unset, NVSSVT applies its own configuration defaults. RMS does not interpret or validate this value; NVSSVT rejects it if malformed. |
+| `config_override` | `string` | Unsupported; must be empty. RMS runs system validation at a single fixed qualification profile and does not expose the choice on this RPC. RMS refuses a non-empty value with a failure response and no jobs rather than scanning with settings other than the ones requested. |
 
 **Response:** [`StartSystemValidationResponse`](types-rack-manager-v2.md#startsystemvalidationresponse)
 

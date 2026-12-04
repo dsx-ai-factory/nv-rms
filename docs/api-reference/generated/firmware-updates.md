@@ -6,164 +6,22 @@ Start firmware updates on one node, many nodes, or from a firmware object.
 
 | RPC | Execution | Summary |
 | --- | --- | --- |
-| [`UpdateFirmware`](#updatefirmware) | Asynchronous, one job | UpdateFirmware initiates a firmware update on a specific node asynchronously. |
-| [`BatchUpdateFirmwareByNodeType`](#batchupdatefirmwarebynodetype) | Asynchronous, parent and child jobs | BatchUpdateFirmwareByNodeType initiates firmware updates on all nodes of a specific type in a rack asynchronously. |
 | [`BatchUpdateFirmware`](#batchupdatefirmware) | Asynchronous, parent and child jobs | BatchUpdateFirmware initiates firmware updates on a specified list of nodes asynchronously. |
 | [`ApplyStoredFirmwareObject`](#applystoredfirmwareobject) | Asynchronous, parent and child jobs | ApplyStoredFirmwareObject resolves stored firmware targets and starts firmware updates for supplied nodes. |
 | [`ApplyFirmwareObject`](#applyfirmwareobject) | Asynchronous, parent and child jobs | ApplyFirmwareObject ingests a firmware object from JSON, downloads required artifacts, resolves firmware targets, and starts firmware updates for supplied nodes. |
 
 For definitions of execution modes and job polling, refer to [Async jobs](../async-jobs.md).
 
-## UpdateFirmware
-
-`rack_manager.RackManager/UpdateFirmware`
-
-UpdateFirmware initiates a firmware update on a specific node asynchronously. Returns a job ID immediately. Use GetFirmwareJobStatus to track progress. Works for all node types (compute, powershelf, switch).
-
-| Property | Value |
-| --- | --- |
-| Execution | **Asynchronous, one job.** The response returns a job ID and the work continues after the call returns. |
-| Job tracking | Poll [`GetFirmwareJobStatus`](utility-jobs.md#getfirmwarejobstatus) with the job ID in `job_id`. |
-| Target | **Registered inventory.** Reads or changes nodes and racks stored in RMS inventory. |
-| Behavior details | [Operations guide](../../operations/firmware.md) |
-| Protobuf reference | [`UpdateFirmware`](/rms/api-reference/protobuf-reference/rack-manager/rack-manager/rack-manager-update-firmware) |
-
-**Request:** [`UpdateFirmwareRequest`](types-rack-manager.md#updatefirmwarerequest)
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `node_id` | `string` | Target node identifier |
-| `filename` | `string` | Single firmware filename (used when firmware_targets is empty) |
-| `target` | `string` | Single Redfish target URI (used when firmware_targets is empty) |
-| `activate` | `bool` | Whether to immediately activate the firmware after installation |
-| `rack_id` | `string` | Rack containing the target node |
-| `firmware_targets` | repeated [`FirmwareTarget`](types-rack-manager.md#firmwaretarget) | Multiple (target, filename) pairs for batch component updates |
-| `force_update` | `bool` | Force the BMC to accept the firmware even if it's a downgrade |
-
-**Response:** [`UpdateFirmwareResponse`](types-rack-manager.md#updatefirmwareresponse)
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `status` | [`ReturnCode`](types-rack-manager.md#returncode) | RETURN_CODE_SUCCESS if update completed, RETURN_CODE_FAILURE otherwise |
-| `message` | `string` | Human-readable status or error message |
-| `error_code` | [`FirmwareUpdateError`](types-rack-manager.md#firmwareupdateerror) | Detailed error code for troubleshooting |
-| `job_id` | `string` | Job ID for async operations (use with GetFirmwareJobStatus to track progress) |
-
-**Errors:** Refer to [Conventions](../conventions.md#error-handling) for how RMS reports failures.
-
-<Accordion title="Example request">
-
-Replace each `<placeholder>` with a real value. Define `RMS_GRPCURL_FLAGS` and `RMS_ADDR` as described in [Getting started](../getting-started.md#call-an-rpc-with-grpcurl).
-
-```bash
-grpcurl $RMS_GRPCURL_FLAGS \
-  -d '{
-  "node_id": "<node_id>",
-  "filename": "<filename>",
-  "target": "<target>",
-  "activate": false,
-  "rack_id": "<rack_id>",
-  "firmware_targets": [
-    {
-      "target": "<target>",
-      "filename": "<filename>"
-    }
-  ],
-  "force_update": false
-}' \
-  "$RMS_ADDR" rack_manager.RackManager/UpdateFirmware
-```
-
-The `rack_manager_client` test client offers an equivalent command:
-
-```bash
-rack_manager_client <host> <port> update_firmware <rack_id> <node_id> <target:filename>...
-```
-
-</Accordion>
-
-## BatchUpdateFirmwareByNodeType
-
-`rack_manager.RackManager/BatchUpdateFirmwareByNodeType`
-
-BatchUpdateFirmwareByNodeType initiates firmware updates on all nodes of a specific type in a rack asynchronously. Returns a parent job ID for tracking overall batch status, along with individual node job IDs. Use GetFirmwareJobStatus to track progress.
-
-| Property | Value |
-| --- | --- |
-| Execution | **Asynchronous, parent and child jobs.** The response returns a parent job ID and the work continues after the call returns. |
-| Job tracking | Poll [`GetFirmwareJobStatus`](utility-jobs.md#getfirmwarejobstatus) with the job ID in `response.job_id`. Per-node child job IDs are in `jobs`. |
-| Target | **Registered inventory.** Reads or changes nodes and racks stored in RMS inventory. |
-| Behavior details | [Operations guide](../../operations/firmware.md) |
-| Protobuf reference | [`BatchUpdateFirmwareByNodeType`](/rms/api-reference/protobuf-reference/rack-manager/rack-manager/rack-manager-batch-update-firmware-by-node-type) |
-
-**Request:** [`BatchUpdateFirmwareByNodeTypeRequest`](types-rack-manager.md#batchupdatefirmwarebynodetyperequest)
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `node_type` | [`NodeType`](types-rack-manager.md#nodetype) | Type of nodes to update; non-UNSPECIFIED values override node_descriptor |
-| `filename` | `string` | Single firmware filename (used when firmware_targets is empty) |
-| `target` | `string` | Single Redfish target URI (used when firmware_targets is empty) |
-| `rack_id` | `string` | Target rack identifier |
-| `firmware_targets` | repeated [`FirmwareTarget`](types-rack-manager.md#firmwaretarget) | Multiple (target, filename) pairs for batch component updates |
-| `activate` | `bool` | Whether to activate firmware after all targets are flashed |
-| `force_update` | `bool` | Force the BMC to accept the firmware even if it's a downgrade |
-| `node_descriptor` | optional [`NodeDescriptor`](types-rack-manager.md#nodedescriptor) | Flexible node identity used when node_type is NODE_TYPE_UNSPECIFIED |
-
-**Response:** [`BatchUpdateFirmwareByNodeTypeResponse`](types-rack-manager.md#batchupdatefirmwarebynodetyperesponse)
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `response` | [`NodeBatchResponse`](types-rack-manager.md#nodebatchresponse) | - |
-| `jobs` | repeated [`NodeFirmwareJobInfo`](types-rack-manager.md#nodefirmwarejobinfo) | Individual job ID per node |
-
-**Errors:** Refer to [Conventions](../conventions.md#error-handling) for how RMS reports failures.
-
-<Accordion title="Example request">
-
-Replace each `<placeholder>` with a real value. Define `RMS_GRPCURL_FLAGS` and `RMS_ADDR` as described in [Getting started](../getting-started.md#call-an-rpc-with-grpcurl).
-
-```bash
-grpcurl $RMS_GRPCURL_FLAGS \
-  -d '{
-  "node_type": "COMPUTE_GB200_NVIDIA",
-  "filename": "<filename>",
-  "target": "<target>",
-  "rack_id": "<rack_id>",
-  "firmware_targets": [
-    {
-      "target": "<target>",
-      "filename": "<filename>"
-    }
-  ],
-  "activate": false,
-  "force_update": false,
-  "node_descriptor": {
-    "attributes": {
-      "<key>": "<attributes>"
-    }
-  }
-}' \
-  "$RMS_ADDR" rack_manager.RackManager/BatchUpdateFirmwareByNodeType
-```
-
-The `rack_manager_client` test client offers an equivalent command:
-
-```bash
-rack_manager_client <host> <port> batch_update_firmware_by_node_type <rack_id> <node_type> <target:filename>...
-```
-
-</Accordion>
-
 ## BatchUpdateFirmware
 
 `rack_manager.RackManager/BatchUpdateFirmware`
 
-BatchUpdateFirmware initiates firmware updates on a specified list of nodes asynchronously. Each node is identified by its NodeInfo. Separate firmware targets are provided for compute trays, switch trays, and power shelves, and the appropriate target is applied to each node based on its node type. Returns a parent job ID for tracking overall batch status, along with individual node job IDs. Use GetFirmwareJobStatus to track progress.
+BatchUpdateFirmware initiates firmware updates on a specified list of nodes asynchronously. Each node is identified by its NodeInfo. Separate firmware targets are provided for compute trays, switch trays, and power shelves, and the appropriate target is applied to each node based on its node type. Returns a parent job ID for tracking overall batch status, along with individual node job IDs. Use GetJobStatus to track progress.
 
 | Property | Value |
 | --- | --- |
 | Execution | **Asynchronous, parent and child jobs.** The response returns a parent job ID and the work continues after the call returns. |
-| Job tracking | Poll [`GetFirmwareJobStatus`](utility-jobs.md#getfirmwarejobstatus) with the job ID in `response.job_id`. Per-node child job IDs are in `jobs`. |
+| Job tracking | Poll [`GetJobStatus`](utility-jobs.md#getjobstatus) with the job ID in `response.job_id`. Per-node child job IDs are in `jobs`. |
 | Target | **Caller-supplied nodes.** The request carries each node's endpoints and credentials, and RMS does not store them. |
 | Behavior details | [Operations guide](../../operations/firmware.md) |
 | Protobuf reference | [`BatchUpdateFirmware`](/rms/api-reference/protobuf-reference/rack-manager/rack-manager/rack-manager-batch-update-firmware) |
@@ -302,7 +160,7 @@ ApplyStoredFirmwareObject resolves stored firmware targets and starts firmware u
 | Property | Value |
 | --- | --- |
 | Execution | **Asynchronous, parent and child jobs.** The response returns a parent job ID and the work continues after the call returns. |
-| Job tracking | Poll [`GetFirmwareJobStatus`](utility-jobs.md#getfirmwarejobstatus) with the job ID in `response.job_id`. Per-node child job IDs are in `jobs`. |
+| Job tracking | Poll [`GetJobStatus`](utility-jobs.md#getjobstatus) with the job ID in `response.job_id`. Per-node child job IDs are in `jobs`. |
 | Target | **Caller-supplied nodes.** The request carries each node's endpoints and credentials, and RMS does not store them. |
 | Behavior details | [Operations guide](../../operations/firmware.md) |
 | Protobuf reference | [`ApplyStoredFirmwareObject`](/rms/api-reference/protobuf-reference/rack-manager/rack-manager/rack-manager-apply-stored-firmware-object) |
@@ -439,7 +297,7 @@ RMS treats the ingested firmware object as ephemeral for this request. It uses a
 | Property | Value |
 | --- | --- |
 | Execution | **Asynchronous, parent and child jobs.** The response returns a parent job ID and the work continues after the call returns. |
-| Job tracking | Poll [`GetFirmwareJobStatus`](utility-jobs.md#getfirmwarejobstatus) with the job ID in `response.job_id`. Per-node child job IDs are in `jobs`. |
+| Job tracking | Poll [`GetJobStatus`](utility-jobs.md#getjobstatus) with the job ID in `response.job_id`. Per-node child job IDs are in `jobs`. |
 | Target | **Caller-supplied nodes.** The request carries each node's endpoints and credentials, and RMS does not store them. |
 | Behavior details | [Operations guide](../../operations/firmware.md) |
 | Protobuf reference | [`ApplyFirmwareObject`](/rms/api-reference/protobuf-reference/rack-manager/rack-manager/rack-manager-apply-firmware-object) |

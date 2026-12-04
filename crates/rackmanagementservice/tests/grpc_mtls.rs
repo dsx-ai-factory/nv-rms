@@ -259,14 +259,13 @@ async fn mtls_happy_path_rpc_succeeds() {
         .expect("client should be able to connect with correct certs");
 
     let mut client = RackManagerClient::new(channel);
-    let resp = client
-        .list_racks(tonic::Request::new(rm::ListRacksRequest {}))
-        .await
-        .expect("list_racks RPC should succeed over mTLS");
 
-    // Empty RackManager → empty list, but a clean response at all proves the
-    // encrypted round-trip worked end to end.
-    assert!(resp.into_inner().rack_ids.is_empty());
+    let resp = client
+        .get_version(tonic::Request::new(rm::GetVersionRequest {}))
+        .await
+        .expect("get_version RPC should succeed over mTLS");
+
+    assert!(!resp.into_inner().version.is_empty());
 
     server.stop_without_awaiting_terminal();
 }
@@ -282,8 +281,9 @@ async fn expect_rpc_rejected(endpoint: Endpoint, scenario: &str) {
     };
 
     let mut client = RackManagerClient::new(channel);
+
     let res = client
-        .list_racks(tonic::Request::new(rm::ListRacksRequest {}))
+        .get_version(tonic::Request::new(rm::GetVersionRequest {}))
         .await;
 
     assert!(
@@ -336,19 +336,22 @@ fn client_trusting_next_server_ca(fx: &MtlsFixture) -> ClientTlsConfig {
     )
 }
 
-async fn expect_list_racks(port: u16, tls: ClientTlsConfig, scenario: &str) {
+async fn expect_get_version(port: u16, tls: ClientTlsConfig, scenario: &str) {
     let channel = endpoint(port)
         .tls_config(tls)
         .expect("client tls config")
         .connect()
         .await
         .unwrap_or_else(|e| panic!("{scenario} should connect: {e}"));
+
     let mut client = RackManagerClient::new(channel);
+
     let resp = client
-        .list_racks(tonic::Request::new(rm::ListRacksRequest {}))
+        .get_version(tonic::Request::new(rm::GetVersionRequest {}))
         .await
-        .unwrap_or_else(|e| panic!("{scenario} should complete list_racks: {e}"));
-    assert!(resp.into_inner().rack_ids.is_empty());
+        .unwrap_or_else(|e| panic!("{scenario} should complete GetVersion: {e}"));
+
+    assert!(!resp.into_inner().version.is_empty());
 }
 
 async fn start_reloading(fx: &MtlsFixture) -> (GrpcServer, u16) {
@@ -373,7 +376,7 @@ async fn mtls_reload_serves_a_renewed_leaf_to_a_new_rpc() {
     install_server_leaf(&fx, &fx.server_ca);
     tokio::time::sleep(RELOAD_WAIT).await;
 
-    expect_list_racks(
+    expect_get_version(
         port,
         trusted_client(&fx),
         "renewed leaf signed by the original CA",
@@ -401,8 +404,10 @@ async fn mtls_reload_rejects_a_client_that_trusts_only_the_old_issuer() {
     let old = endpoint(port)
         .tls_config(trusted_client(&fx))
         .expect("client tls config");
+
     expect_rpc_rejected(old, "a client that trusts only the original server issuer").await;
-    expect_list_racks(
+
+    expect_get_version(
         port,
         client_trusting_next_server_ca(&fx),
         "client that trusts the new server issuer",
@@ -427,7 +432,7 @@ async fn mtls_open_rpc_survives_leaf_rotation() {
         .expect("initial handshake should succeed");
     let mut client = RackManagerClient::new(channel);
     client
-        .list_racks(tonic::Request::new(rm::ListRacksRequest {}))
+        .get_version(tonic::Request::new(rm::GetVersionRequest {}))
         .await
         .expect("rpc before rotation should succeed");
 
@@ -435,7 +440,7 @@ async fn mtls_open_rpc_survives_leaf_rotation() {
     tokio::time::sleep(RELOAD_WAIT).await;
 
     client
-        .list_racks(tonic::Request::new(rm::ListRacksRequest {}))
+        .get_version(tonic::Request::new(rm::GetVersionRequest {}))
         .await
         .expect("already-open rpc should survive leaf rotation");
 
@@ -456,7 +461,7 @@ async fn mtls_reload_ignores_a_garbage_certificate_file() {
     std::fs::write(&fx.server_cert_path, b"not a certificate").unwrap();
     tokio::time::sleep(RELOAD_WAIT).await;
 
-    expect_list_racks(
+    expect_get_version(
         port,
         trusted_client(&fx),
         "rpc after a garbage certificate file",
@@ -476,7 +481,7 @@ async fn mtls_reload_ignores_a_deleted_certificate_file() {
     std::fs::remove_file(&fx.server_cert_path).unwrap();
     tokio::time::sleep(RELOAD_WAIT).await;
 
-    expect_list_racks(
+    expect_get_version(
         port,
         trusted_client(&fx),
         "rpc after the certificate file is deleted",
@@ -497,7 +502,7 @@ async fn mtls_reload_ignores_a_certificate_until_its_key_matches() {
     std::fs::write(&fx.server_cert_path, &cert_pem).unwrap();
     tokio::time::sleep(RELOAD_WAIT).await;
 
-    expect_list_racks(
+    expect_get_version(
         port,
         trusted_client(&fx),
         "rpc while the new certificate does not match the key",
@@ -511,7 +516,7 @@ async fn mtls_reload_ignores_a_certificate_until_its_key_matches() {
     std::fs::write(&fx.server_key_path, key_pem).unwrap();
     tokio::time::sleep(RELOAD_WAIT).await;
 
-    expect_list_racks(
+    expect_get_version(
         port,
         client_trusting_next_server_ca(&fx),
         "rpc after the matching key is published",

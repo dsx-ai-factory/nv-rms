@@ -23,7 +23,7 @@ nvssvt:
   enabled: true
   image:
     repository: nvssvt-server
-    tag: 2.0.0-QS2
+    tag: 2.0.0
     pullPolicy: IfNotPresent
 
 global:

@@ -78,11 +78,13 @@ directory and applies the same optional SHA-256 check.
 
 Artifactory and JFrog use the same HTTP/HTTPS download path as a plain file
 server. When you pass a non-empty `access_token` in `AddFirmwareObjectRequest`,
-RMS attaches it as the `X-JFrog-Art-Api` header only after the request host
-and effective port match the catalog URL origin. Credentialed requests do not
-use automatic HTTP redirects; same-origin `Location` hops are followed only
-when that origin check passes. When `access_token` is absent or empty, RMS
-performs an unauthenticated GET.
+RMS attaches it as the `X-JFrog-Art-Api` header to that location's request,
+whatever host the location names. RMS does not check the host against a
+separate expected origin, so make sure each `artifactory` or `jfrog` location
+names the host the token belongs to. Credentialed requests do not use
+automatic HTTP redirects: the request must be HTTPS, and `Location` hops are
+followed only while they stay on the location URL's own origin. When
+`access_token` is absent or empty, RMS performs an unauthenticated GET.
 
 ### Unsupported endpoints
 

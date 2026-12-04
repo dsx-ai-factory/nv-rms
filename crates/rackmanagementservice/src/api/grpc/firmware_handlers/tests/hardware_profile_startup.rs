@@ -3,7 +3,6 @@
 
 use super::*;
 use crate::config::hardware_profiles::HardwareProfileCatalog;
-use librms::protos::rack_manager::rack_manager_server::RackManager as RackManagerRpc;
 
 const GB200: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -49,25 +48,23 @@ async fn firmware_update_uses_configured_targets_and_reports_profile_provenance(
         "driver_default_targets: true",
         "request_targets: [/redfish/v1/Managers/CustomBMC]",
     );
+
     std::fs::write(&profile_path, &configured).unwrap();
     let catalog = Arc::new(HardwareProfileCatalog::load_directory(temporary.path()).unwrap());
-    let (manager, rack) = rack_manager_with_rack().unwrap();
     let events = Arc::new(Mutex::new(Vec::new()));
-    rack.add_node(
-        "compute-1",
-        Arc::new(NodeInstance::from_test_node(RecordingUpdateNode {
-            events: Arc::clone(&events),
-        })),
-    )
-    .unwrap();
-    let mut service = test_service(manager);
+
+    let node = Arc::new(NodeInstance::from_test_node(RecordingUpdateNode {
+        events: Arc::clone(&events),
+    }));
+
+    let mut service = RackManagerServiceImpl::new_for_test();
     service.hardware_profiles = catalog;
     service.firmware_dir = temporary.path().to_path_buf();
     std::fs::write(temporary.path().join("test.fwpkg"), b"fixture").unwrap();
-    let request = rm::UpdateFirmwareRequest {
-        rack_id: "rack-01".to_owned(),
-        node_id: "compute-1".to_owned(),
-        firmware_targets: vec![
+
+    let targets = build_firmware_targets_from_list(
+        NodeType::ComputeGb200Nvidia,
+        &[
             rm::FirmwareTarget {
                 target: "HMC".to_owned(),
                 filename: "test.fwpkg".to_owned(),
@@ -77,22 +74,30 @@ async fn firmware_update_uses_configured_targets_and_reports_profile_provenance(
                 filename: "test.fwpkg".to_owned(),
             },
         ],
-        activate: false,
-        force_update: true,
-        ..Default::default()
-    };
-    let response = service
-        .update_firmware(tonic::Request::new(request))
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(
-        response.status,
-        rm::ReturnCode::Success as i32,
-        "{}",
-        response.message
+        &service.firmware_dir,
+    )
+    .unwrap();
+
+    let pending = service
+        .job_tracker
+        .create_visible_workflow_job_if_node_idle("rack-01", "compute-1", JobType::FirmwareUpdate)
+        .unwrap();
+
+    let pending = service.trace_firmware_job(pending, Some(NodeType::ComputeGb200Nvidia));
+    let job_id = pending.id().to_string();
+
+    service.spawn_profiled_firmware_update_job(
+        pending,
+        node,
+        targets,
+        false,
+        true,
+        false,
+        service.recovery_dispatch(RecoverySource::Latest),
     );
-    let finished = wait_for_firmware_job_terminal(&service.job_tracker, &response.job_id).await;
+
+    let finished = wait_for_firmware_job_terminal(&service.job_tracker, &job_id).await;
+
     assert_eq!(
         finished.state,
         crate::orchestrator::job_lifecycle::JobState::Completed,

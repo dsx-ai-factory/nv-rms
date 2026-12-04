@@ -10,6 +10,7 @@
 //! the reads can reflect different points in time.
 
 mod collection;
+mod details;
 mod membership;
 mod projection;
 mod readback;

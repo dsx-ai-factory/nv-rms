@@ -6,62 +6,11 @@ Read installed firmware versions and compare them with a firmware manifest.
 
 | RPC | Execution | Summary |
 | --- | --- | --- |
-| [`GetNodeFirmwareInventory`](#getnodefirmwareinventory) | Synchronous | GetNodeFirmwareInventory retrieves all firmware component information for a node. |
 | [`BatchGetFirmwareInventory`](#batchgetfirmwareinventory) | Synchronous | BatchGetFirmwareInventory retrieves firmware information for caller-supplied nodes without requiring them to be registered in RMS. |
 | [`CompareFirmwareObject`](#comparefirmwareobject) | Synchronous | CompareFirmwareObject compares the versions in a proposed firmware manifest with firmware currently installed on caller-supplied nodes. |
-| [`GetRackFirmwareInventory`](#getrackfirmwareinventory) | Synchronous | GetRackFirmwareInventory retrieves firmware information for all nodes in a rack. |
+| [`CompareFirmwareObjectByPLDM`](#comparefirmwareobjectbypldm) | Synchronous | Compare live inventory with the PLDM packages selected by a firmware object. |
 
 For definitions of execution modes and job polling, refer to [Async jobs](../async-jobs.md).
-
-## GetNodeFirmwareInventory
-
-`rack_manager.RackManager/GetNodeFirmwareInventory`
-
-GetNodeFirmwareInventory retrieves all firmware component information for a node. Returns version, update status, and health for each firmware component.
-
-| Property | Value |
-| --- | --- |
-| Execution | **Synchronous.** The response carries the full result. |
-| Target | **Registered inventory.** Reads or changes nodes and racks stored in RMS inventory. |
-| Behavior details | [Operations guide](../../operations/firmware.md) |
-| Protobuf reference | [`GetNodeFirmwareInventory`](/rms/api-reference/protobuf-reference/rack-manager/rack-manager/rack-manager-get-node-firmware-inventory) |
-
-**Request:** [`GetNodeFirmwareInventoryRequest`](types-rack-manager.md#getnodefirmwareinventoryrequest)
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `node_id` | `string` | Target node identifier |
-| `rack_id` | `string` | Rack containing the target node |
-
-**Response:** [`GetNodeFirmwareInventoryResponse`](types-rack-manager.md#getnodefirmwareinventoryresponse)
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `status` | [`ReturnCode`](types-rack-manager.md#returncode) | RETURN_CODE_SUCCESS if retrieved, RETURN_CODE_FAILURE otherwise |
-| `firmware_list` | repeated [`FirmwareInventoryInfo`](types-rack-manager.md#firmwareinventoryinfo) | List of firmware components on the node |
-
-**Errors:** Refer to [Conventions](../conventions.md#error-handling) for how RMS reports failures.
-
-<Accordion title="Example request">
-
-Replace each `<placeholder>` with a real value. Define `RMS_GRPCURL_FLAGS` and `RMS_ADDR` as described in [Getting started](../getting-started.md#call-an-rpc-with-grpcurl).
-
-```bash
-grpcurl $RMS_GRPCURL_FLAGS \
-  -d '{
-  "node_id": "<node_id>",
-  "rack_id": "<rack_id>"
-}' \
-  "$RMS_ADDR" rack_manager.RackManager/GetNodeFirmwareInventory
-```
-
-The `rack_manager_client` test client offers an equivalent command:
-
-```bash
-rack_manager_client <host> <port> firmware_inventory_node <rack_id> <node_id>
-```
-
-</Accordion>
 
 ## BatchGetFirmwareInventory
 
@@ -174,6 +123,10 @@ rack_manager_client <host> <port> batch_get_firmware_inventory <nodes.csv>
 
 CompareFirmwareObject compares the versions in a proposed firmware manifest with firmware currently installed on caller-supplied nodes. It is read-only and does not download firmware artifacts or start update jobs.
 
+<Warning>
+Provide exactly one of `config_json` or `object_id`. The example uses inline JSON; to compare a stored object, replace `config_json` with `object_id`. GPU applicability is an exception to the metadata-only behavior described in the pinned proto comments: RMS may read or download selected firmware packages to resolve GPU hardware identities omitted from the manifest. Authenticated sources require a previously downloaded stored object with manifest SHA256 hashes. No firmware is flashed and no update job is started. See the operations guide for filtering and package-access details.
+</Warning>
+
 | Property | Value |
 | --- | --- |
 | Execution | **Synchronous.** The response carries the full result. |
@@ -190,6 +143,8 @@ CompareFirmwareObject compares the versions in a proposed firmware manifest with
 | `nodes` | [`NodeSet`](types-rack-manager.md#nodeset) | Caller-supplied node connection details. A concrete NodeInfo.type takes precedence; NodeInfo.node_descriptor is used to resolve the node type when type is unspecified. |
 | `component_filters` | map of `int32` to [`FirmwareObjectComponentFilter`](types-rack-manager.md#firmwareobjectcomponentfilter) | If non-empty, compare only listed node types and components. An empty component list for a listed node type selects all eligible components. |
 | `node_descriptor_component_filters` | repeated [`NodeDescriptorFirmwareObjectComponentFilter`](types-rack-manager.md#nodedescriptorfirmwareobjectcomponentfilter) | Descriptor filters are resolved to node types and supplement component_filters. A component_filters entry wins when both selectors resolve to the same node type. |
+| `object_id` | `string` | Exactly one of config_json or object_id is required. Stored objects need not have downloaded artifacts. Unscoped GPU applicability can require reading or downloading the selected PLDM package; unreadable packages yield UNVERIFIED GPU rows. Prepared cached packages are reused subject to hash policy. |
+| `inventory_components` | repeated `string` | Optional exact manifest component names, inventory IDs, or full inventory URIs. Case-insensitive; no substring matching. Applied within the package selection above. Every selector must match, or the node comparison fails. |
 
 **Response:** [`CompareFirmwareObjectResponse`](types-rack-manager.md#comparefirmwareobjectresponse)
 
@@ -268,28 +223,7 @@ grpcurl $RMS_GRPCURL_FLAGS \
         ]
       }
     ]
-  },
-  "component_filters": {
-    "<key>": {
-      "components": [
-        "<components>"
-      ]
-    }
-  },
-  "node_descriptor_component_filters": [
-    {
-      "node_descriptor": {
-        "attributes": {
-          "<key>": "<attributes>"
-        }
-      },
-      "component_filter": {
-        "components": [
-          "<components>"
-        ]
-      }
-    }
-  ]
+  }
 }' \
   "$RMS_ADDR" rack_manager.RackManager/CompareFirmwareObject
 ```
@@ -302,31 +236,42 @@ rack_manager_client <host> <port> compare_firmware_object <nodes.csv> <manifest.
 
 </Accordion>
 
-## GetRackFirmwareInventory
+## CompareFirmwareObjectByPLDM
 
-`rack_manager.RackManager/GetRackFirmwareInventory`
+`rack_manager.RackManager/CompareFirmwareObjectByPLDM`
 
-GetRackFirmwareInventory retrieves firmware information for all nodes in a rack. Provides a comprehensive view of firmware versions across the rack.
+Compare live inventory with the PLDM packages selected by a firmware object. Downloads/reads packages but never flashes firmware or activates a device.
+
+<Warning>
+Provide exactly one of `config_json` or `object_id`. The manifest selects PLDM packages; expected versions come from package metadata, not SOT versions. RMS may download selected packages but never flashes or activates devices. Results preserve native NVFWUPD semantics: `matched` means no detected mismatches and may be true with unverified rows. Inspect `details.all_targets_matched`, status, and individual components. See the operations guide for artifact access and package-selection limitations.
+</Warning>
 
 | Property | Value |
 | --- | --- |
 | Execution | **Synchronous.** The response carries the full result. |
-| Target | **Registered inventory.** Reads or changes nodes and racks stored in RMS inventory. |
+| Target | **Caller-supplied nodes.** The request carries each node's endpoints and credentials, and RMS does not store them. |
 | Behavior details | [Operations guide](../../operations/firmware.md) |
-| Protobuf reference | [`GetRackFirmwareInventory`](/rms/api-reference/protobuf-reference/rack-manager/rack-manager/rack-manager-get-rack-firmware-inventory) |
+| Protobuf reference | [`CompareFirmwareObjectByPLDM`](/rms/api-reference/protobuf-reference/rack-manager/rack-manager/rack-manager-compare-firmware-object-by-pldm) |
 
-**Request:** [`GetRackFirmwareInventoryRequest`](types-rack-manager.md#getrackfirmwareinventoryrequest)
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `rack_id` | `string` | Target rack identifier |
-
-**Response:** [`GetRackFirmwareInventoryResponse`](types-rack-manager.md#getrackfirmwareinventoryresponse)
+**Request:** [`CompareFirmwareObjectByPLDMRequest`](types-rack-manager.md#comparefirmwareobjectbypldmrequest)
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `status` | [`ReturnCode`](types-rack-manager.md#returncode) | RETURN_CODE_SUCCESS if retrieved, RETURN_CODE_FAILURE otherwise |
-| `nodes` | repeated [`NodeFirmwareInventory`](types-rack-manager.md#nodefirmwareinventory) | Firmware inventory grouped by node |
+| `config_json` | `string` | - |
+| `firmware_type` | `string` | Channel; omitted uses the manifest default |
+| `nodes` | [`NodeSet`](types-rack-manager.md#nodeset) | Same node type/descriptor resolution as CompareFirmwareObject |
+| `component_filters` | map of `int32` to [`FirmwareObjectComponentFilter`](types-rack-manager.md#firmwareobjectcomponentfilter) | - |
+| `node_descriptor_component_filters` | repeated [`NodeDescriptorFirmwareObjectComponentFilter`](types-rack-manager.md#nodedescriptorfirmwareobjectcomponentfilter) | Supplements component_filters; an enum-keyed filter wins for the same node type. |
+| `object_id` | `string` | - |
+
+**Response:** [`CompareFirmwareObjectByPLDMResponse`](types-rack-manager.md#comparefirmwareobjectbypldmresponse)
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `response` | [`NodeBatchResponse`](types-rack-manager.md#nodebatchresponse) | RPC execution success, not version compliance |
+| `object_id` | `string` | - |
+| `matched` | `bool` | All requested nodes succeeded and their native matched values are true. False for an empty node set. Does not assert complete package coverage. |
+| `nodes` | repeated [`NodePLDMComparison`](types-rack-manager.md#nodepldmcomparison) | - |
 
 **Errors:** Refer to [Conventions](../conventions.md#error-handling) for how RMS reports failures.
 
@@ -337,9 +282,68 @@ Replace each `<placeholder>` with a real value. Define `RMS_GRPCURL_FLAGS` and `
 ```bash
 grpcurl $RMS_GRPCURL_FLAGS \
   -d '{
-  "rack_id": "<rack_id>"
+  "config_json": "<config_json>",
+  "firmware_type": "<firmware_type>",
+  "nodes": {
+    "nodes": [
+      {
+        "node_id": "<node_id>",
+        "rack_id": "<rack_id>",
+        "type": "COMPUTE_GB200_NVIDIA",
+        "bmc_endpoint": {
+          "interface": {
+            "ip_address": "<ip_address>",
+            "mac_address": "<mac_address>",
+            "host_name": "<host_name>"
+          },
+          "port": 0,
+          "credentials": {
+            "user_pass": {
+              "username": "<username>",
+              "password": "<password>"
+            }
+          }
+        },
+        "host_endpoint": {
+          "interface": {
+            "ip_address": "<ip_address>",
+            "mac_address": "<mac_address>",
+            "host_name": "<host_name>"
+          },
+          "port": 0,
+          "credentials": {
+            "user_pass": {
+              "username": "<username>",
+              "password": "<password>"
+            }
+          }
+        },
+        "node_descriptor": {
+          "attributes": {
+            "<key>": "<attributes>"
+          }
+        },
+        "additional_host_endpoints": [
+          {
+            "interface": {
+              "ip_address": "<ip_address>",
+              "mac_address": "<mac_address>",
+              "host_name": "<host_name>"
+            },
+            "port": 0,
+            "credentials": {
+              "user_pass": {
+                "username": "<username>",
+                "password": "<password>"
+              }
+            }
+          }
+        ]
+      }
+    ]
+  }
 }' \
-  "$RMS_ADDR" rack_manager.RackManager/GetRackFirmwareInventory
+  "$RMS_ADDR" rack_manager.RackManager/CompareFirmwareObjectByPLDM
 ```
 
 </Accordion>

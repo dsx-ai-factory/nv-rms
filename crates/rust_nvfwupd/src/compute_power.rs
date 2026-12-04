@@ -22,12 +22,21 @@ use std::sync::Arc;
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ComputePowerPaths {
-    /// Host power-state resource, also used for reset discovery when configured.
+    /// Resource used for state reads and reset discovery; normally the host.
     pub system_state_path: Option<Arc<str>>,
-    /// Host reset action used for power on, off, and restart.
+    /// Reset action for the configured resource, normally the host power action.
     pub system_reset_path: Option<Arc<str>>,
     /// NVIDIA auxiliary power-cycle action used during firmware activation.
     pub aux_power_cycle_path: Option<Arc<str>>,
-    /// BMC readiness resource polled after auxiliary power cycling.
+    /// BMC readiness resource polled after a Manager reset or auxiliary power cycling.
     pub bmc_ready_path: Option<Arc<str>>,
+}
+
+/// Resource whose reset and recovery are observed by an explicitly configured workflow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComputeResetResource {
+    /// ComputerSystem recovery requires a fresh power On observation.
+    System,
+    /// Manager recovery requires management availability.
+    Manager,
 }

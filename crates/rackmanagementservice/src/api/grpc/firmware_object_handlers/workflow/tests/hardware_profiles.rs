@@ -8,7 +8,7 @@ use crate::nodes::nvfwupd_adapter::firmware_target_selector;
 #[tokio::test]
 async fn inline_and_stored_apply_resolve_current_profile_without_cross_platform_cache_changes() {
     let temp = tempfile::tempdir().unwrap();
-    let mut service = test_service();
+    let mut service = RackManagerServiceImpl::new_for_test();
     let manifest = local_manifest(temp.path(), "Prod").await;
     let stored_cache = temp.path().join("stored");
     // Import with the built-in profile, then apply using a changed target.
