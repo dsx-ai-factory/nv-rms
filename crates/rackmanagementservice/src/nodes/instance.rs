@@ -22,19 +22,22 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::Value;
 
+use crate::domain::log_collection::LogCollectionAttempt;
 use crate::domain::node::{
     ExpectedInventoryPolicy, FirmwareActivationRequest, FirmwareActivationSummary, FirmwareInfo,
     FirmwareTarget, FirmwareTaskCleanup, FirmwareTaskStatus, FirmwareUpdateOptions,
-    FirmwareUpdateOutcome, FirmwareVersionCheckSummary, Node, NodeKind, NodeType, PowerOp,
-    PowerState, PowerTargetType, Recoverable,
+    FirmwareUpdateOutcome, FirmwareVersionCheckSummary, LogCollector, Node, NodeKind, NodeType,
+    PowerOp, PowerState, PowerTargetType, Recoverable,
 };
 use crate::domain::rack::NodeConfig;
+use crate::domain::redfish_path::RedfishPath;
 use crate::nodes::compute_gb200_dell::DellGb200Compute;
 use crate::nodes::compute_gb200_nvidia::NvidiaGb200Compute;
 use crate::nodes::compute_gb200_wiwynn::WiwynnGb200Compute;
 use crate::nodes::compute_gb300_lenovo::LenovoGb300Compute;
 use crate::nodes::compute_gb300_nvidia::NvidiaGb300Compute;
 use crate::nodes::compute_gb300_supermicro::SupermicroGb300Compute;
+use crate::nodes::compute_lp30_nvidia::NvidiaLp30Compute;
 use crate::nodes::compute_vrnvl72_nvidia::NvidiaVrnvl72Compute;
 use crate::nodes::powershelf_gb200_delta::PowershelfGb200Delta;
 use crate::nodes::powershelf_gb200_liteon::PowershelfGb200Liteon;
@@ -64,6 +67,7 @@ macro_rules! match_node_instance {
             NodeInstance::ComputeGb300Lenovo($node) => $body,
             NodeInstance::ComputeGb300Supermicro($node) => $body,
             NodeInstance::ComputeVrnvl72Nvidia($node) => $body,
+            NodeInstance::ComputeLp30Nvidia($node) => $body,
             NodeInstance::SwitchVrnvl72Nvidia($node) => $body,
             NodeInstance::PowershelfVrnvl72Liteon($node) => $body,
             NodeInstance::PowershelfVrnvl72Delta($node) => $body,
@@ -179,6 +183,7 @@ pub enum NodeInstance {
     SwitchVrnvl72Nvidia(Box<SwitchVrnvl72Nvidia>),
     PowershelfVrnvl72Liteon(Box<PowershelfVrnvl72Liteon>),
     PowershelfVrnvl72Delta(Box<PowershelfVrnvl72Delta>),
+    ComputeLp30Nvidia(Box<NvidiaLp30Compute>),
     #[cfg(test)]
     Test(Box<dyn Node>),
 }
@@ -254,6 +259,9 @@ impl NodeInstance {
             NodeType::ComputeVrnvl72Nvidia => NvidiaVrnvl72Compute::from_config(config, rack_id)
                 .map(Box::new)
                 .map(Self::ComputeVrnvl72Nvidia),
+            NodeType::ComputeLp30Nvidia => NvidiaLp30Compute::from_config(config, rack_id)
+                .map(Box::new)
+                .map(Self::ComputeLp30Nvidia),
             NodeType::SwitchVrnvl72Nvidia => SwitchVrnvl72Nvidia::from_config(config, rack_id)
                 .map(Box::new)
                 .map(Self::SwitchVrnvl72Nvidia),
@@ -353,6 +361,11 @@ impl NodeInstance {
                 .and_then(mnnvlink_topology_to_value)
                 .map(Some),
             Self::ComputeVrnvl72Nvidia(node) => node
+                .get_mnnvlink_topology()
+                .await
+                .and_then(mnnvlink_topology_to_value)
+                .map(Some),
+            Self::ComputeLp30Nvidia(node) => node
                 .get_mnnvlink_topology()
                 .await
                 .and_then(mnnvlink_topology_to_value)
@@ -586,6 +599,14 @@ impl Node for NodeInstance {
         match_node_instance!(self, node => node.firmware_task_cleanup())
     }
 
+    fn implicit_firmware_inventory(&self, target: &FirmwareTarget) -> Option<RedfishPath> {
+        match_node_instance!(self, node => node.implicit_firmware_inventory(target))
+    }
+
+    async fn collect_logs(&self, collector: &dyn LogCollector) -> LogCollectionAttempt {
+        match_node_instance!(self, node => node.collect_logs(collector).await)
+    }
+
     async fn get_power_state(&self) -> Result<PowerState> {
         match_node_instance!(self, node => node.get_power_state().await)
     }
@@ -596,6 +617,20 @@ impl Node for NodeInstance {
 
     async fn get_firmware_inventory(&self) -> Result<Vec<FirmwareInfo>> {
         match_node_instance!(self, node => node.get_firmware_inventory().await)
+    }
+
+    async fn compare_firmware_metadata(
+        &self,
+        metadata: &[crate::domain::node::FirmwareVersionMetadata],
+    ) -> Result<Vec<crate::domain::node::FirmwareMetadataComparison>> {
+        match_node_instance!(self, node => node.compare_firmware_metadata(metadata).await)
+    }
+
+    async fn compare_firmware_packages(
+        &self,
+        firmware_files: &[String],
+    ) -> Result<crate::domain::node::FirmwareVersionCheckSummary> {
+        match_node_instance!(self, node => node.compare_firmware_packages(firmware_files).await)
     }
 
     async fn verify_firmware_package_versions(
@@ -763,7 +798,7 @@ mod tests {
     #[test]
     fn mnnvlink_topology_boundary_preserves_device_info_shape() {
         let topology = NvidiaMnnvlinkTopology {
-            chassis_sn: "1784124020070".to_owned(),
+            chassis_sn: "1000000000070".to_owned(),
             slot_number: 69,
             tray_index: 103,
         };
@@ -773,7 +808,7 @@ mod tests {
         assert_eq!(
             value,
             serde_json::json!({
-                "chassis_sn": "1784124020070",
+                "chassis_sn": "1000000000070",
                 "slot_number": 69,
                 "tray_index": 103,
             })
@@ -927,6 +962,7 @@ mod tests {
             NodeType::ComputeGb300Lenovo,
             NodeType::ComputeGb300Supermicro,
             NodeType::ComputeVrnvl72Nvidia,
+            NodeType::ComputeLp30Nvidia,
         ] {
             let config = NodeConfig {
                 recovery: None,
@@ -974,6 +1010,27 @@ mod tests {
 
             assert_eq!(node.node_type(), node_type);
         }
+    }
+
+    #[test]
+    fn lp30_builds_its_own_variant_without_switch_or_recovery_capabilities() {
+        let config = NodeConfig {
+            id: "lp30-01".to_owned(),
+            node_type: NodeType::ComputeLp30Nvidia,
+            bmc_endpoint: Some(endpoint_config("10.0.0.10", "00:00")),
+            host_endpoint: None,
+            expected_inventory: None,
+            recovery: None,
+            runtime_config: None,
+        };
+
+        let node = NodeInstance::from_config(&config, "rack-01").unwrap();
+
+        assert!(matches!(&node, NodeInstance::ComputeLp30Nvidia(_)));
+        assert_eq!(node.node_type(), NodeType::ComputeLp30Nvidia);
+        assert!(node.recovery().is_none());
+        assert!(node.require_nvidia_switch().is_err());
+        assert_eq!(node.get_info()["type"], "compute_lp30_nvidia");
     }
 
     #[tokio::test]

@@ -296,6 +296,7 @@ mod error;
 mod handle;
 mod ids;
 mod job_type;
+pub(crate) mod listing;
 mod registry;
 mod state;
 mod store;
@@ -307,6 +308,7 @@ pub(crate) use error::job_error_of;
 pub use handle::{JobHandle, JobJoinHandle};
 pub use ids::JobId;
 pub use job_type::JobType;
+pub(crate) use registry::{ChildCounts, FinishedChildren};
 pub use registry::{
     JobLifecycleState, JobRegistry, JobScope, JobSnapshot, JobSpec, MAX_TRACKED_JOBS,
     MutationReservation,
@@ -412,6 +414,101 @@ mod tests {
         assert_eq!(job_error_of(&failure), JobError::Other);
         let result: serde_json::Value = serde_json::from_str(&result_json).unwrap();
         assert_eq!(result["configuration"], "trusted");
+    }
+
+    #[test]
+    fn forced_shutdown_seal_keeps_metadata_added_while_running() {
+        use crate::orchestrator::job_tracker::RmsJobDomain;
+
+        let registry = Arc::new(JobRegistry::<RmsJobDomain>::new(TTL));
+
+        let mut running = registry
+            .create_leaf(test_spec("rack", "node"))
+            .unwrap()
+            .with_result_metadata(serde_json::Map::from_iter([(
+                "configuration".to_owned(),
+                serde_json::json!("trusted"),
+            )]));
+
+        running.extend_result_metadata(serde_json::Map::from_iter([(
+            "pending_activation".to_owned(),
+            serde_json::json!([{"component": "BMC"}]),
+        )]));
+
+        let job_id = running.id().clone();
+
+        // A wedged worker still holds its handle when shutdown seals the job.
+        registry.fail_non_terminal_for_shutdown(std::slice::from_ref(&job_id));
+        running.fail(JobFailure::new(TestFailure::Dropped, "late failure"));
+
+        let JobLifecycleState::Failed {
+            message,
+            result_json,
+            ..
+        } = registry.get(&job_id).unwrap().state
+        else {
+            panic!("expected shutdown failure");
+        };
+
+        let result: serde_json::Value = serde_json::from_str(&result_json).unwrap();
+
+        assert_eq!(message, "job cancelled because the server is shutting down");
+        assert_eq!(result["configuration"], "trusted");
+        assert_eq!(result["pending_activation"][0]["component"], "BMC");
+    }
+
+    #[test]
+    fn forced_shutdown_seal_publishes_the_last_result_stored_before_it() {
+        use crate::orchestrator::job_tracker::RmsJobDomain;
+
+        // A worker keeps recording metadata while shutdown seals its job. Reading the
+        // prepared result outside the sealing lock would let a newer one land between.
+        for _ in 0..200 {
+            let registry = Arc::new(JobRegistry::<RmsJobDomain>::new(TTL));
+            let mut running = registry.create_leaf(test_spec("rack", "node")).unwrap();
+            let job_id = running.id().clone();
+
+            let writer = {
+                let registry = Arc::clone(&registry);
+                let job_id = job_id.clone();
+
+                std::thread::spawn(move || {
+                    let mut index = 0;
+
+                    while !registry.get(&job_id).unwrap().state.is_terminal() {
+                        running.extend_result_metadata(serde_json::Map::from_iter([(
+                            "index".to_owned(),
+                            serde_json::json!(index),
+                        )]));
+
+                        index += 1;
+                    }
+                })
+            };
+
+            while registry
+                .read_job(&job_id, |job| job.shutdown_result_json.is_none())
+                .unwrap()
+            {
+                std::thread::yield_now();
+            }
+
+            registry.fail_non_terminal_for_shutdown(std::slice::from_ref(&job_id));
+            writer.join().unwrap();
+
+            let (state, stored) = registry
+                .read_job(&job_id, |job| {
+                    (job.state.clone(), job.shutdown_result_json.clone())
+                })
+                .unwrap();
+
+            let JobLifecycleState::Failed { result_json, .. } = state else {
+                panic!("expected shutdown failure");
+            };
+
+            // A sealed job ignores later stores, so the stored result is the last before the seal.
+            assert_eq!(Some(result_json), stored);
+        }
     }
 
     #[test]
@@ -1299,6 +1396,114 @@ mod tests {
         assert_eq!(
             failure.error.downcast_ref::<TestFailure>().copied(),
             Some(TestFailure::ParentUnavailable)
+        );
+    }
+
+    #[test]
+    fn parent_counters_follow_committed_child_state_changes() {
+        let registry = Arc::new(JobRegistry::<TestDomain>::new(TTL));
+        let parent = registry
+            .create_parent(ParentJobSpec::new("rack", "parent", tracing::Span::none()))
+            .unwrap();
+        let job = registry
+            .create_child(parent.id(), test_spec("rack", "updating"))
+            .unwrap();
+        let skipped = registry
+            .create_child(parent.id(), test_spec("rack", "current"))
+            .unwrap();
+        let abandoned = registry
+            .create_child(parent.id(), test_spec("rack", "abandoned"))
+            .unwrap();
+        let counts = || registry.get(parent.id()).unwrap().child_counts.unwrap();
+        assert_eq!(counts().queued, 3);
+
+        assert!(job.progress("uploading"));
+        let last_change = registry.get(parent.id()).unwrap().updated_at_mono;
+        assert!(job.progress("installing"));
+        assert_eq!(
+            registry.get(parent.id()).unwrap().updated_at_mono,
+            last_change
+        );
+        assert_eq!((counts().queued, counts().running), (2, 1));
+
+        let skipped_id = skipped.id().clone();
+        skipped.complete("up to date", r#"{"status":"already_up_to_date"}"#);
+        assert!(!registry.mark_failed(&skipped_id, TestDomain::dropped_failure()));
+        drop(abandoned);
+        job.complete("updated", "{}");
+        let counts = counts();
+        assert_eq!(
+            (
+                counts.queued,
+                counts.running,
+                counts.completed,
+                counts.failed
+            ),
+            (0, 0, 2, 1)
+        );
+        assert_eq!(counts.total(), 3);
+        assert_eq!(counts.done(), 3);
+    }
+
+    #[test]
+    fn closed_admissions_allow_one_finalizer_and_freeze_membership() {
+        let registry = Arc::new(JobRegistry::<TestDomain>::new(TTL));
+        let parent = registry
+            .create_parent(
+                ParentJobSpec::new("rack", "accepting", tracing::Span::none())
+                    .with_workflow_type(JobType::FirmwareUpdate),
+            )
+            .unwrap();
+        let first_admission = registry
+            .begin_admission(parent.id().clone(), |_| {})
+            .unwrap();
+        let second_admission = registry
+            .begin_admission(parent.id().clone(), |_| {})
+            .unwrap();
+        assert!(!registry.get(parent.id()).unwrap().is_parent());
+        assert!(registry.claim_finished_children(parent.id()).is_none());
+
+        let child = registry
+            .create_child(parent.id(), test_spec("rack", "first"))
+            .unwrap();
+        let first_id = child.id().clone();
+        child.complete("done", "{}");
+        drop(first_admission);
+        assert!(registry.claim_finished_children(parent.id()).is_none());
+        let child = registry
+            .create_child(parent.id(), test_spec("rack", "second"))
+            .unwrap();
+        let second_id = child.id().clone();
+        drop(second_admission);
+        assert!(registry.claim_finished_children(parent.id()).is_none());
+        child.fail(TestDomain::dropped_failure());
+
+        let start = Barrier::new(2);
+        let results = std::thread::scope(|threads| {
+            let claim = || {
+                start.wait();
+                registry.claim_finished_children(parent.id())
+            };
+            let other = threads.spawn(claim);
+            [claim(), other.join().unwrap()]
+        });
+        assert_eq!(
+            results.into_iter().flatten().collect::<Vec<_>>(),
+            [FinishedChildren {
+                job_type: JobType::FirmwareUpdate,
+                ids: vec![first_id, second_id],
+                failed: 1
+            }]
+        );
+        assert!(
+            registry
+                .create_child(parent.id(), test_spec("rack", "late"))
+                .is_err()
+        );
+        assert!(
+            registry
+                .begin_admission(parent.id().clone(), |_| {})
+                .is_none()
         );
     }
 

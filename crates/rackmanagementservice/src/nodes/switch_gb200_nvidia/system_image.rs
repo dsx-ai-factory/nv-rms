@@ -17,9 +17,14 @@
 
 //! System-image state and workflows for NVIDIA GB200 switches.
 
+use std::future::Future;
 use std::path::Path;
 use std::time::Duration;
 
+use super::password::{
+    AdminRecoveryOptions, LoginCheck, Persistence, ensure_not_factory_password,
+    is_factory_change_unconfirmed,
+};
 use super::validation::is_valid_firmware_filename;
 use super::{SwitchGb200Nvidia, config, extract_job_id};
 use crate::api::grpc::switch_certificate_handlers::SwitchCertificateInstallNode;
@@ -28,7 +33,7 @@ use crate::domain::rack::EndpointConfig;
 use crate::nodes::SwitchSystemImageNode;
 use crate::observability::tracing::record_phase_result;
 use crate::transport::http_client::HttpClient;
-use crate::transport::ssh_client::{SshClient, SshEndpoint, SshUploadOptions};
+use crate::transport::ssh_client::{SshClient, SshUploadOptions};
 use crate::utilities::error::{ErrorCode, Result, RmsError};
 
 use async_trait::async_trait;
@@ -39,14 +44,14 @@ use nvue_client::system::{
     SystemImageUninstallRequest,
 };
 use regex::Regex;
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 pub const NVOS_PARTITION_1_ID: &str = "partition1";
 pub const NVOS_PARTITION_2_ID: &str = "partition2";
 
-const NVOS_INSTALLATION_PROBE_COMMAND: &str = "command -v nv >/dev/null 2>&1";
+pub(super) const NVOS_INSTALLATION_PROBE_COMMAND: &str = "command -v nv >/dev/null 2>&1";
 const NVOS_INSTALLATION_REST_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const NVOS_VERSION_PROBE_COMMAND: &str = "nv show system version";
 const NVOS_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -554,7 +559,7 @@ impl SwitchGb200Nvidia {
     }
 
     /// Validate the NVOS admin credentials used after ONIE installs the image.
-    /// ONIE authenticates with the separate recovery endpoint credentials.
+    /// ONIE uses the separate recovery endpoint, whose credentials are optional.
     fn validate_recovered_nvos_admin_credentials(&self) -> Result<()> {
         let (target_username, target_password) = self.require_host_credentials()?;
 
@@ -570,12 +575,21 @@ impl SwitchGb200Nvidia {
             ));
         }
 
+        // Fail before staging or installing anything: recovery would reject
+        // this value only after the installer had started.
+        ensure_not_factory_password(target_password.expose_secret())?;
+
         Ok(())
     }
 
     async fn connect_onie(endpoint: &EndpointConfig) -> Result<SshClient> {
-        SshClient::connect(
-            Self::onie_ssh_endpoint(endpoint)?,
+        let (host, username, password) = Self::onie_ssh_access(endpoint)?;
+
+        SshClient::try_passwordless(
+            host,
+            22,
+            username,
+            password.map(|password| password.expose_secret()),
             SshClient::DEFAULT_TIMEOUT,
         )
         .await
@@ -664,18 +678,18 @@ impl SwitchGb200Nvidia {
         let onie_password = endpoint
             .credentials
             .as_ref()
-            .and_then(|credentials| credentials.user_pass_secret())?
-            .1
-            .expose_secret();
+            .and_then(|credentials| credentials.user_pass_secret())
+            .map(|(_, password)| password.expose_secret());
 
         // Redact both known credentials before applying the shared field
         // redactor. Collapse control characters so errors remain one line.
         let redacted = output.replace(target_password, common::DEFAULT_REPLACEMENT);
 
-        let redacted = if onie_password.is_empty() {
-            redacted
-        } else {
-            redacted.replace(onie_password, common::DEFAULT_REPLACEMENT)
+        let redacted = match onie_password {
+            Some(password) if !password.is_empty() => {
+                redacted.replace(password, common::DEFAULT_REPLACEMENT)
+            }
+            _ => redacted,
         };
 
         let redacted = redacted
@@ -705,13 +719,17 @@ impl SwitchGb200Nvidia {
         (!diagnostic.is_empty()).then_some(diagnostic)
     }
 
-    async fn probe_ssh_command(&self, endpoint: SshEndpoint, command: &str) -> Result<String> {
+    async fn probe_ssh_command(
+        &self,
+        connection: impl Future<Output = Result<SshClient>>,
+        command: &str,
+    ) -> Result<String> {
         #[cfg(test)]
         if let Some(exec) = &self.ssh_exec_for_test {
             return exec(command);
         }
 
-        let client = SshClient::connect(endpoint, SshClient::DEFAULT_TIMEOUT).await?;
+        let client = connection.await?;
         let result = client.exec(command, SshClient::DEFAULT_TIMEOUT).await;
 
         // The probe result is authoritative. Dropping the client still
@@ -721,7 +739,7 @@ impl SwitchGb200Nvidia {
         result
     }
 
-    fn onie_ssh_endpoint(endpoint: &EndpointConfig) -> Result<SshEndpoint> {
+    fn onie_ssh_access(endpoint: &EndpointConfig) -> Result<(&str, &str, Option<&SecretString>)> {
         if endpoint.endpoint.ip_address.is_empty() {
             return Err(RmsError::invalid_argument(
                 "ONIE recovery endpoint is missing an IP address",
@@ -735,21 +753,23 @@ impl SwitchGb200Nvidia {
             )));
         }
 
-        let (username, password) = endpoint
+        let credentials = endpoint
             .credentials
             .as_ref()
-            .and_then(|credentials| credentials.user_pass_secret())
-            .ok_or_else(|| {
-                RmsError::invalid_argument(
-                    "ONIE recovery endpoint requires username/password credentials",
-                )
-            })?;
+            .map(|credentials| {
+                credentials.user_pass_secret().ok_or_else(|| {
+                    RmsError::invalid_argument(
+                        "ONIE recovery endpoint supports only username/password credentials",
+                    )
+                })
+            })
+            .transpose()?;
 
-        Ok(SshEndpoint::new(
-            &endpoint.endpoint.ip_address,
-            username,
-            password.expose_secret(),
-        ))
+        let (username, password) = credentials
+            .map(|(username, password)| (username, Some(password)))
+            .unwrap_or(("root", None));
+
+        Ok((&endpoint.endpoint.ip_address, username, password))
     }
 
     /// Determine whether the switch is running NVOS or ONIE.
@@ -760,7 +780,7 @@ impl SwitchGb200Nvidia {
     /// to authorize recovery. SSH first runs `nv show system version` with a
     /// five-second budget. If that query fails, a binary-presence check still
     /// identifies NVOS without requiring `nvued`. Only failure of both NVOS
-    /// checks permits probing ONIE with its own credentials.
+    /// checks permits probing ONIE through the separate recovery endpoint.
     ///
     /// # Errors
     ///
@@ -793,8 +813,11 @@ impl SwitchGb200Nvidia {
         );
 
         let version_probe = tokio::time::timeout(NVOS_VERSION_PROBE_TIMEOUT, async {
-            self.probe_ssh_command(self.ssh_endpoint()?, NVOS_VERSION_PROBE_COMMAND)
-                .await
+            self.probe_ssh_command(
+                SshClient::connect(self.ssh_endpoint()?, SshClient::DEFAULT_TIMEOUT),
+                NVOS_VERSION_PROBE_COMMAND,
+            )
+            .await
         })
         .await;
 
@@ -821,7 +844,10 @@ impl SwitchGb200Nvidia {
         // checking the independently configured ONIE endpoint.
         let nvos_error = match self.ssh_endpoint() {
             Ok(endpoint) => match self
-                .probe_ssh_command(endpoint, NVOS_INSTALLATION_PROBE_COMMAND)
+                .probe_ssh_command(
+                    SshClient::connect(endpoint, SshClient::DEFAULT_TIMEOUT),
+                    NVOS_INSTALLATION_PROBE_COMMAND,
+                )
                 .await
             {
                 Ok(_) => return Ok(NvosInstallationState::Installed),
@@ -834,7 +860,7 @@ impl SwitchGb200Nvidia {
             return Err(nvos_error);
         };
 
-        let onie_ssh_endpoint = Self::onie_ssh_endpoint(onie_endpoint)?;
+        Self::onie_ssh_access(onie_endpoint)?;
 
         let expected_mac = self
             .host_endpoint
@@ -862,7 +888,10 @@ impl SwitchGb200Nvidia {
         }
 
         match self
-            .probe_ssh_command(onie_ssh_endpoint, ONIE_INSTALLATION_PROBE_COMMAND)
+            .probe_ssh_command(
+                Self::connect_onie(onie_endpoint),
+                ONIE_INSTALLATION_PROBE_COMMAND,
+            )
             .await
         {
             Ok(observed_mac) => {
@@ -1011,6 +1040,11 @@ impl SwitchGb200Nvidia {
             .checked_add(recovery_timeout)
             .ok_or_else(|| RmsError::invalid_argument("ONIE recovery timeout is too large"))?;
 
+        // Once recovery submits the factory password change without confirming
+        // it, the commit may still be running. From then on only read-only
+        // credential probes are allowed; another factory login would race it.
+        let mut factory_change_unconfirmed = false;
+
         let last_probe_error = loop {
             if cancel.is_cancelled() {
                 return Err(RmsError::cancelled(
@@ -1026,19 +1060,51 @@ impl SwitchGb200Nvidia {
                 Ok(NvosInstallationState::NotInstalled) => {
                     "NVOS probe did not identify NVOS".to_owned()
                 }
+                Err(error)
+                    if error.code == ErrorCode::Unauthenticated && factory_change_unconfirmed =>
+                {
+                    format!(
+                        "configured credentials were rejected while the factory password change \
+                         is unconfirmed; not repeating it: {}",
+                        error.message
+                    )
+                }
                 Err(error) if error.code == ErrorCode::Unauthenticated => {
                     // A fresh NVOS install exposes the expired `admin/admin`
                     // account before the configured host credentials work.
                     // Only enter that interactive flow after SSH has rejected
                     // the configured credential; transport failures still mean
                     // the new operating system may be booting.
+                    //
+                    // Recovery gets what is left of this wait, verifies with
+                    // the binary-presence check so it does not depend on NVUE
+                    // having started, and leaves the save to the bounded
+                    // persistence stage that follows certificate bootstrap.
+                    let options = AdminRecoveryOptions {
+                        budget: Some(
+                            deadline.saturating_duration_since(tokio::time::Instant::now()),
+                        ),
+                        login_check: LoginCheck::BinaryPresent,
+                        persistence: Persistence::Deferred,
+                    };
+
                     match self
-                        .recover_admin_password_after_boot(&target_password)
+                        .recover_admin_password_after_boot_with(&target_password, options)
                         .await
                     {
                         Ok(()) => {
                             "factory-default admin password changed; waiting for configured NVOS verification"
                                 .to_owned()
+                        }
+                        Err(recovery_error)
+                            if is_factory_change_unconfirmed(&recovery_error.message) =>
+                        {
+                            factory_change_unconfirmed = true;
+
+                            format!(
+                                "factory-default admin recovery could not confirm the password change: {}",
+                                recovery_error.message
+                            )
                         }
                         Err(recovery_error)
                             if matches!(
@@ -1202,6 +1268,7 @@ impl SwitchGb200Nvidia {
             status: status.status,
             message: status.message,
             rejection: None,
+            version_match_skipped: false,
         })
     }
 
@@ -1456,6 +1523,7 @@ mod phase_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::rack::{Endpoint, EndpointCredentials};
     use crate::utilities::error::ErrorCode;
 
     fn dual_image_state() -> SwitchSystemImageState {
@@ -1469,6 +1537,67 @@ mod tests {
             partition1_build_id: "nvos-1.0.0".to_owned(),
             partition2_build_id: "nvos-0.9.0".to_owned(),
         }
+    }
+
+    #[test]
+    fn onie_ssh_access_uses_root_without_credentials_and_supplied_credentials_when_present() {
+        let endpoint = Endpoint {
+            ip_address: "192.0.2.50".to_owned(),
+            mac_address: String::new(),
+            port: 22,
+            host_name: None,
+        };
+
+        let without_credentials = EndpointConfig::new(endpoint.clone());
+
+        let (host, username, password) =
+            SwitchGb200Nvidia::onie_ssh_access(&without_credentials).unwrap();
+
+        assert_eq!(host, "192.0.2.50");
+        assert_eq!(username, "root");
+        assert!(password.is_none());
+
+        let with_credentials = EndpointConfig::with_credentials(
+            endpoint,
+            Some(EndpointCredentials::new("onie-admin", "onie-secret")),
+            false,
+        );
+
+        let (host, username, password) =
+            SwitchGb200Nvidia::onie_ssh_access(&with_credentials).unwrap();
+
+        assert_eq!(host, "192.0.2.50");
+        assert_eq!(username, "onie-admin");
+
+        assert_eq!(
+            password.map(ExposeSecret::expose_secret),
+            Some("onie-secret")
+        );
+    }
+
+    #[tokio::test]
+    async fn onie_installer_log_tail_returns_diagnostic_without_onie_credentials() {
+        let switch = SwitchGb200Nvidia::for_test("http://127.0.0.1:9")
+            .with_host_credentials_for_test("admin", "requested-password")
+            .with_ssh_exec_for_test(|command| {
+                assert_eq!(command, "tail -c 1024 '/tmp/rms-onie-nos-install.log'");
+                Ok("installer failed with requested-password".to_owned())
+            });
+
+        let onie_endpoint = EndpointConfig::new(Endpoint {
+            ip_address: "192.0.2.50".to_owned(),
+            mac_address: String::new(),
+            port: 22,
+            host_name: None,
+        });
+
+        let diagnostic = switch
+            .onie_installer_log_tail(&onie_endpoint, &CancellationToken::new())
+            .await
+            .expect("ONIE log tail should be available without recovery credentials");
+
+        assert!(diagnostic.contains("installer failed"));
+        assert!(!diagnostic.contains("requested-password"));
     }
 
     #[test]

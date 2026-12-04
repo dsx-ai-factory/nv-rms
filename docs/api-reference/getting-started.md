@@ -57,83 +57,59 @@ The response carries the server version:
 If you prefer a purpose-built client, the `rack_manager_client` binary in the RMS repository
 wraps many of the RPCs. Each RPC page lists the equivalent command where one exists.
 
-## Control power on a registered node
+## Control power on a caller-supplied node
 
-Registered RPCs act on nodes that you store in RMS inventory.
+Use [`BatchSetPowerState`](generated/power-control.md#batchsetpowerstate) with a single node
+or a list of nodes. Set `type` to a [`NodeType`](generated/types-rack-manager.md#nodetype)
+value that matches the hardware, and provide a BMC endpoint with credentials.
+The request is synchronous, so the response carries the result for each node.
 
-1. Register the node with [`CreateNodes`](generated/inventory.md#createnodes). Set `type` to a
-   [`NodeType`](generated/types-rack-manager.md#nodetype) value that matches the hardware. The node
-   needs a BMC endpoint with credentials.
-
-   ```bash
-   grpcurl $RMS_GRPCURL_FLAGS -d '{
-     "nodes": {
-       "nodes": [
-         {
-           "node_id": "compute-01",
-           "rack_id": "rack-1",
-           "type": "<node_type>",
-           "bmc_endpoint": {
-             "interface": { "ip_address": "<bmc_ip>", "mac_address": "<bmc_mac>" },
-             "port": 443,
-             "credentials": {
-               "user_pass": { "username": "<username>", "password": "<password>" }
-             }
-           }
-         }
-       ]
-     }
-   }' "$RMS_ADDR" rack_manager.RackManager/CreateNodes
-   ```
-
-1. Read the power state with [`GetPowerState`](generated/power-control.md#getpowerstate):
-
-   ```bash
-   grpcurl $RMS_GRPCURL_FLAGS -d '{"rack_id": "rack-1", "node_id": "compute-01"}' \
-     "$RMS_ADDR" rack_manager.RackManager/GetPowerState
-   ```
-
-1. Change it with [`SetPowerState`](generated/power-control.md#setpowerstate). Both calls are
-   synchronous, so the response carries the result.
-
-   ```bash
-   grpcurl $RMS_GRPCURL_FLAGS -d '{
-     "rack_id": "rack-1",
-     "node_id": "compute-01",
-     "operation": "POWER_OPERATION_ON"
-   }' "$RMS_ADDR" rack_manager.RackManager/SetPowerState
-   ```
+```bash
+grpcurl $RMS_GRPCURL_FLAGS -d '{
+  "nodes": {
+    "nodes": [
+      {
+        "node_id": "compute-01",
+        "rack_id": "rack-1",
+        "type": "<node_type>",
+        "bmc_endpoint": {
+          "interface": { "ip_address": "<bmc_ip>", "mac_address": "<bmc_mac>" },
+          "port": 443,
+          "credentials": {
+            "user_pass": { "username": "<username>", "password": "<password>" }
+          }
+        }
+      }
+    ]
+  },
+  "operation": "POWER_OPERATION_ON"
+}' "$RMS_ADDR" rack_manager.RackManager/BatchSetPowerState
+```
 
 ## Update firmware and poll the job
 
 Firmware updates are asynchronous. The RPC starts the work and returns a job ID.
 
-1. Start the update with [`UpdateFirmware`](generated/firmware-updates.md#updatefirmware). The
-   `filename` is relative to the RMS firmware directory, or an absolute path.
+1. Start the update with [`BatchUpdateFirmware`](generated/firmware-updates.md#batchupdatefirmware).
+   Supply the nodes with their endpoints and credentials, as in the power example. Provide
+   `firmware_targets` keyed by each node type's numeric `NodeType` value, or use
+   `node_descriptor_firmware_targets` for descriptor-based selectors. The `filename` is relative
+   to the RMS firmware directory, or an absolute path within that directory.
 
-   ```bash
-   grpcurl $RMS_GRPCURL_FLAGS -d '{
-     "rack_id": "rack-1",
-     "node_id": "compute-01",
-     "firmware_targets": [
-       { "target": "<target>", "filename": "<firmware_file>" }
-     ],
-     "activate": true
-   }' "$RMS_ADDR" rack_manager.RackManager/UpdateFirmware
-   ```
+   The response includes the parent job ID in `response.job_id` and each node's job ID in `jobs`.
 
-   The response includes `job_id`.
-
-1. Poll [`GetFirmwareJobStatus`](generated/utility-jobs.md#getfirmwarejobstatus) with that ID until
-   `job_state` is `FIRMWARE_JOB_STATE_COMPLETED` or `FIRMWARE_JOB_STATE_FAILED`:
+1. Poll [`GetJobStatus`](generated/utility-jobs.md#getjobstatus) with that ID until
+   the requested entry in `job_states` has `execution_state` set to
+   `JOB_EXECUTION_STATE_COMPLETED` or `JOB_EXECUTION_STATE_FAILED`:
 
    ```bash
    grpcurl $RMS_GRPCURL_FLAGS -d '{"job_id": "<job_id>"}' \
-     "$RMS_ADDR" rack_manager.RackManager/GetFirmwareJobStatus
+     "$RMS_ADDR" rack_manager.RackManager/GetJobStatus
    ```
 
-   If the job fails, `error_code` and `error_message` explain why. On completion, `result_json`
-   holds the detailed result.
+   The requested job is the first entry in `job_states`. If it fails, its `error_code` and
+   `error_message` explain why. On completion, its `result_json` holds the detailed result.
+   An unknown job ID returns gRPC `NOT_FOUND`.
 
 For the job model, including parent and child jobs for batch RPCs, refer to
 [Async jobs](async-jobs.md).

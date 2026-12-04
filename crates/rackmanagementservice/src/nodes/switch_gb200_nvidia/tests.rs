@@ -2146,10 +2146,9 @@ async fn mount_manager_update(server: &MockServer, app: &str, desired: &str) {
         .await;
 }
 
-/// Mounts the NVUE cluster-app manager GET that `check_grpc_status` reads to
-/// decide whether gRPC is currently enabled. This drives the idempotent
-/// short-circuit in `enable_grpc_for_external_clients`: a state of
-/// `enabled`/`start`/`active` reports gRPC on, anything else reports it off.
+/// Mocks the manager GET used by the external gRPC status check.
+/// RMS treats `enabled`, `start`, and `active` as enabled, and `disabled` as
+/// disabled. Other state strings make the status check return an error.
 async fn mount_manager_state_get(server: &MockServer, app: &str, state: &str) {
     Mock::given(method("GET"))
         .and(path(format!("/nvue_v1/cluster/apps/{app}/manager")))
@@ -3959,16 +3958,24 @@ async fn verify_nvos_installation_rejects_an_invalid_onie_mac_output() {
 }
 
 #[tokio::test]
-async fn verify_nvos_installation_rejects_an_onie_endpoint_without_credentials() {
+async fn verify_nvos_installation_accepts_a_passwordless_onie_endpoint() {
     let commands = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&commands);
 
     let exec = move |command: &str| {
         recorded.lock().unwrap().push(command.to_owned());
-        Err(RmsError::unauthenticated("NVOS credentials rejected"))
+
+        match command {
+            "nv show system version" | "command -v nv >/dev/null 2>&1" => {
+                Err(RmsError::unauthenticated("NVOS credentials rejected"))
+            }
+            "onie-sysinfo -e" => Ok("aa:bb:cc:00:00:50\n".to_owned()),
+            unexpected => panic!("unexpected operating-system probe: {unexpected}"),
+        }
     };
 
-    let switch = SwitchGb200Nvidia::for_test("http://127.0.0.1:9").with_ssh_exec_for_test(exec);
+    let mut switch = SwitchGb200Nvidia::for_test("http://127.0.0.1:9").with_ssh_exec_for_test(exec);
+    switch.host_endpoint.as_mut().unwrap().endpoint.mac_address = "aa:bb:cc:00:00:50".to_owned();
 
     let onie_endpoint = EndpointConfig::new(Endpoint {
         ip_address: "192.0.2.50".to_owned(),
@@ -3977,19 +3984,19 @@ async fn verify_nvos_installation_rejects_an_onie_endpoint_without_credentials()
         host_name: None,
     });
 
-    let error = switch
+    let state = switch
         .verify_nvos_installation(Some(&onie_endpoint))
         .await
-        .expect_err("the ONIE probe requires explicit credentials");
+        .expect("passwordless ONIE should be accepted after its MAC matches");
 
-    assert_eq!(error.code, ErrorCode::InvalidArgument);
-    assert!(error.message.contains("username/password credentials"));
+    assert_eq!(state, NvosInstallationState::NotInstalled);
 
     assert_eq!(
         recorded_ssh_commands(&commands),
         vec![
             "nv show system version".to_owned(),
             "command -v nv >/dev/null 2>&1".to_owned(),
+            "onie-sysinfo -e".to_owned(),
         ]
     );
 }
@@ -4220,6 +4227,99 @@ async fn install_staged_nvos_image_respects_the_recovery_timeout() {
 }
 
 #[tokio::test]
+async fn install_staged_nvos_image_does_not_repeat_an_unconfirmed_factory_password_change() {
+    let recoveries = Arc::new(AtomicUsize::new(0));
+    let recovered = Arc::clone(&recoveries);
+
+    let mut switch = SwitchGb200Nvidia::for_test("http://127.0.0.1:9")
+        .with_host_credentials_for_test("admin", "requested-password")
+        .with_ssh_password_recovery_for_test(move |_, _| {
+            recovered.fetch_add(1, Ordering::SeqCst);
+
+            Err(RmsError::timeout(
+                "factory password change unconfirmed: NVOS did not confirm the password change",
+            ))
+        })
+        .with_ssh_exec_for_test(|command| {
+            if command.starts_with("rm -f '/tmp/rms-onie-nos-install.log'")
+                || command.starts_with("if [ -f '/tmp/rms-onie-nos-install.status'")
+            {
+                Ok(String::new())
+            } else if command.starts_with("tail -c ") {
+                Ok("installer did not finish".to_owned())
+            } else {
+                Err(RmsError::unauthenticated("NVOS rejected the credentials"))
+            }
+        });
+
+    let onie_endpoint = endpoint_config("192.0.2.50", "", 22, "onie", "onie-password");
+
+    let error = switch
+        .install_staged_nvos_image_and_wait(
+            &onie_endpoint,
+            "nvos-25.02.0.bin",
+            Duration::from_millis(100),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("the credentials never start working");
+
+    assert_eq!(error.code, ErrorCode::Timeout);
+    assert!(
+        error.message.contains("not repeating it"),
+        "{}",
+        error.message
+    );
+    assert_eq!(
+        recoveries.load(Ordering::SeqCst),
+        1,
+        "a pending factory change must not be followed by another factory login"
+    );
+}
+
+#[tokio::test]
+async fn install_staged_nvos_image_retries_a_recovery_that_never_submitted_a_change() {
+    let recoveries = Arc::new(AtomicUsize::new(0));
+    let recovered = Arc::clone(&recoveries);
+
+    let mut switch = SwitchGb200Nvidia::for_test("http://127.0.0.1:9")
+        .with_host_credentials_for_test("admin", "requested-password")
+        .with_ssh_password_recovery_for_test(move |_, _| {
+            if recovered.fetch_add(1, Ordering::SeqCst) < 2 {
+                Err(RmsError::connection_refused("factory SSH is not up yet"))
+            } else {
+                Ok(())
+            }
+        })
+        .with_ssh_exec_for_test(|command| {
+            if command.starts_with("rm -f '/tmp/rms-onie-nos-install.log'")
+                || command.starts_with("if [ -f '/tmp/rms-onie-nos-install.status'")
+            {
+                Ok(String::new())
+            } else if command == "command -v nv >/dev/null 2>&1" {
+                Err(RmsError::unauthenticated("NVOS rejected the credentials"))
+            } else {
+                Ok(String::new())
+            }
+        });
+
+    let onie_endpoint = endpoint_config("192.0.2.50", "", 22, "onie", "onie-password");
+
+    // Recovery succeeds on its third call; the loop then keeps waiting for the
+    // configured credentials, so the overall wait times out.
+    let _ = switch
+        .install_staged_nvos_image_and_wait(
+            &onie_endpoint,
+            "nvos-25.02.0.bin",
+            Duration::from_millis(100),
+            &CancellationToken::new(),
+        )
+        .await;
+
+    assert!(recoveries.load(Ordering::SeqCst) >= 3);
+}
+
+#[tokio::test]
 async fn install_staged_nvos_image_reports_failed_status_with_redacted_log_tail() {
     let mut switch = SwitchGb200Nvidia::for_test("http://127.0.0.1:9")
         .with_host_credentials_for_test("admin", "requested-password")
@@ -4258,6 +4358,41 @@ async fn install_staged_nvos_image_reports_failed_status_with_redacted_log_tail(
     assert!(!error.message.contains("requested-password"));
     assert!(!error.message.contains("token=unknown"));
     assert!(error.message.chars().count() < 600);
+}
+
+#[tokio::test]
+async fn onie_recovery_rejects_the_factory_password_before_staging_or_installing() {
+    let mut switch = SwitchGb200Nvidia::for_test("http://127.0.0.1:9")
+        .with_host_credentials_for_test("admin", "admin")
+        .with_scp_upload_for_test(|_, _| panic!("a rejected request must not stage the image"))
+        .with_ssh_exec_for_test(|_| panic!("a rejected request must not run any command"));
+
+    let onie_endpoint = endpoint_config("192.0.2.50", "", 22, "onie", "onie-password");
+
+    let stage_error = switch
+        .stage_nvos_recovery_image(
+            &onie_endpoint,
+            "/var/lib/rms/nvos-25.02.0.bin",
+            "nvos-25.02.0.bin",
+            SshUploadOptions::default(),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("the factory password is not a valid replacement");
+
+    assert_eq!(stage_error.code, ErrorCode::InvalidArgument);
+
+    let install_error = switch
+        .install_staged_nvos_image_and_wait(
+            &onie_endpoint,
+            "nvos-25.02.0.bin",
+            Duration::from_millis(100),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("the installer must not start");
+
+    assert_eq!(install_error.code, ErrorCode::InvalidArgument);
 }
 
 #[tokio::test]
@@ -4445,6 +4580,7 @@ fn mk_status(state: &str, percent: i32, completed: bool, msg: &str) -> FirmwareT
         status: String::new(),
         message: msg.into(),
         rejection: None,
+        version_match_skipped: false,
     }
 }
 
@@ -4534,6 +4670,7 @@ fn describe_install_poll_includes_all_fields() {
         completed: false,
         percent: 42,
         rejection: None,
+        version_match_skipped: false,
     };
     let desc = describe_install_poll(&s);
     assert!(desc.contains("state=action_running"));
@@ -6468,26 +6605,6 @@ async fn nvue_revision_apply_preserves_retryable_error_code() {
     assert!(SwitchGb200Nvidia::is_nvue_retryable_error(&error));
 }
 
-// ── Firmware type classification ────────────────────────────────
-
-#[test]
-fn classify_switch_firmware_types() {
-    assert_eq!(classify_firmware_type_switch("BMC_FW"), FirmwareType::BMC);
-    assert_eq!(
-        classify_firmware_type_switch("BIOS_Update"),
-        FirmwareType::BIOS
-    );
-    assert_eq!(
-        classify_firmware_type_switch("FPGA_image"),
-        FirmwareType::FPGA
-    );
-    assert_eq!(classify_firmware_type_switch("CPLD_v1"), FirmwareType::CPLD);
-    assert_eq!(
-        classify_firmware_type_switch("unknown_thing"),
-        FirmwareType::Unknown
-    );
-}
-
 // ── Config constants ────────────────────────────────────────────
 
 #[test]
@@ -6510,93 +6627,6 @@ fn grpc_port_mapping() {
     assert_eq!(grpc_port_for_app("nmx-telemetry"), 9352);
     assert_eq!(grpc_port_for_app("nmx-controller"), 9370);
     assert_eq!(grpc_port_for_app("unknown-app"), 9370);
-}
-
-// ── CPLD version normalization ──────────────────────────────────
-
-#[test]
-fn strip_leading_zeros_cases() {
-    assert_eq!(strip_leading_zeros("0042"), "42");
-    assert_eq!(strip_leading_zeros("000"), "0");
-    assert_eq!(strip_leading_zeros("1"), "1");
-    assert_eq!(strip_leading_zeros("100"), "100");
-}
-
-#[test]
-fn normalize_cpld_version_empty() {
-    assert_eq!(normalize_cpld_version_string(""), "");
-}
-
-#[test]
-fn normalize_cpld_version_standard() {
-    assert_eq!(normalize_cpld_version_string("CPLD1_REV2"), "CPLD1_REV2");
-}
-
-#[test]
-fn normalize_cpld_version_strips_leading_zeros() {
-    assert_eq!(
-        normalize_cpld_version_string("cpld_001_rev_002"),
-        "CPLD1_REV2"
-    );
-}
-
-#[test]
-fn normalize_cpld_version_with_separators() {
-    assert_eq!(
-        normalize_cpld_version_string("CPLD 3 - REV 5"),
-        "CPLD3_REV5"
-    );
-}
-
-#[test]
-fn normalize_cpld_version_no_match_returns_collapsed() {
-    let result = normalize_cpld_version_string("UNKNOWN_FW");
-    assert_eq!(result, "UNKNOWN_FW");
-}
-
-#[test]
-fn build_cpld_package_version_formats() {
-    let sub = FwpkgCpldSubcomponent {
-        cpld_name: "cpld1".into(),
-        component_id: "42".into(),
-        revision: "REV3".into(),
-        parent_device_name: "CPLD".into(),
-        component_index: 0,
-    };
-    assert_eq!(build_cpld_package_version(&sub), "CPLD42_REV3");
-}
-
-// ── Switch version extraction ───────────────────────────────────
-
-#[test]
-fn extract_version_string_priority() {
-    let fw = serde_json::json!({"actual-firmware": "1.0", "version": "2.0"});
-    assert_eq!(extract_switch_version_string(&fw), "1.0");
-}
-
-#[test]
-fn extract_version_string_fallback() {
-    let fw = serde_json::json!({"sys_version": "3.0"});
-    assert_eq!(extract_switch_version_string(&fw), "3.0");
-}
-
-#[test]
-fn extract_version_string_unknown() {
-    let fw = serde_json::json!({});
-    assert_eq!(extract_switch_version_string(&fw), "unknown");
-}
-
-// ── Package device name mapping ─────────────────────────────────
-
-#[test]
-fn map_package_device_names() {
-    assert_eq!(map_package_device_name("bmc"), Some("BMC"));
-    assert_eq!(map_package_device_name("BMC"), Some("BMC"));
-    assert_eq!(map_package_device_name("fpga"), Some("SMR"));
-    assert_eq!(map_package_device_name("erot"), Some("EROT"));
-    assert_eq!(map_package_device_name("bios"), Some("SBIOS"));
-    assert_eq!(map_package_device_name("transceiver"), Some("TRANSCEIVER"));
-    assert_eq!(map_package_device_name("gpu"), None);
 }
 
 // ── Reboot hint detection ───────────────────────────────────────
@@ -6845,6 +6875,20 @@ async fn set_power_state_rejects_non_power_cycle() {
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::InvalidArgument);
     assert!(err.message.contains("BMC Redfish power details"));
+}
+
+/// A missing BMC must not turn an auxiliary cycle into an NVUE host reset.
+#[tokio::test]
+async fn aux_power_cycle_without_bmc_never_falls_back_to_nvue() {
+    let nvos = MockServer::start().await;
+    let sw = SwitchGb200Nvidia::for_test(&nvos.uri());
+    let error = sw
+        .set_power_state(PowerOp::AuxPowerCycle, PowerTargetType::System)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidArgument);
+    assert!(error.message.contains("BMC Redfish power details"));
+    assert!(nvos.received_requests().await.unwrap().is_empty());
 }
 
 #[tokio::test]

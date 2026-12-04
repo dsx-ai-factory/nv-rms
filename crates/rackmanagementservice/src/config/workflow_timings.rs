@@ -159,6 +159,15 @@ pub struct WorkflowTimings {
 
     /// Wait for NVUE to save recovered credentials after boot.
     pub recovered_credential_save_timeout: Duration,
+
+    /// Longest to wait for NVOS to confirm a replacement admin password during
+    /// factory-default recovery over the mandatory SSH prompt.
+    ///
+    /// Ten minutes is a proposed operating limit, not a bound NVOS guarantees:
+    /// some NVOS builds take several minutes to commit the password. RMS
+    /// returns as soon as NVOS confirms the apply, so a long window costs
+    /// nothing on healthy switches.
+    pub password_recovery_timeout: Duration,
 }
 
 impl Default for WorkflowTimings {
@@ -172,6 +181,7 @@ impl Default for WorkflowTimings {
             apply_history_timeout: Duration::from_hours(24),
             onie_recovery_timeout: Duration::from_secs(15 * 60),
             recovered_credential_save_timeout: Duration::from_secs(5 * 60),
+            password_recovery_timeout: Duration::from_secs(10 * 60),
         }
     }
 }
@@ -200,6 +210,7 @@ impl WorkflowTimings {
                 "recovered credential save",
                 self.recovered_credential_save_timeout,
             ),
+            ("password recovery", self.password_recovery_timeout),
         ] {
             if timeout.is_zero() || std::time::Instant::now().checked_add(timeout).is_none() {
                 return Err(RmsError::invalid_argument(format!(
@@ -225,6 +236,9 @@ impl TryFrom<&RmsWorkflowConfig> for WorkflowTimings {
             onie_recovery_timeout: Duration::from_secs(config.onie_recovery_timeout_seconds.get()),
             recovered_credential_save_timeout: Duration::from_secs(
                 config.recovered_credential_save_timeout_seconds.get(),
+            ),
+            password_recovery_timeout: Duration::from_secs(
+                config.password_recovery_timeout_seconds.get(),
             ),
             firmware_task_poll: FirmwareTaskPollOptions {
                 timeout: Duration::from_secs(config.firmware_task_timeout_seconds.get()),
@@ -331,9 +345,12 @@ mod tests {
             Duration::from_secs(300)
         );
 
+        assert_eq!(defaults.password_recovery_timeout, Duration::from_secs(600));
+
         let config = RmsWorkflowConfig {
             onie_recovery_timeout_seconds: NonZeroU64::new(1200).unwrap(),
             recovered_credential_save_timeout_seconds: NonZeroU64::new(420).unwrap(),
+            password_recovery_timeout_seconds: NonZeroU64::new(900).unwrap(),
             ..RmsWorkflowConfig::default()
         };
 
@@ -345,6 +362,8 @@ mod tests {
             timings.recovered_credential_save_timeout,
             Duration::from_secs(420)
         );
+
+        assert_eq!(timings.password_recovery_timeout, Duration::from_secs(900));
     }
 
     #[test]
@@ -356,6 +375,14 @@ mod tests {
             },
             WorkflowTimings {
                 recovered_credential_save_timeout: Duration::MAX,
+                ..WorkflowTimings::default()
+            },
+            WorkflowTimings {
+                password_recovery_timeout: Duration::MAX,
+                ..WorkflowTimings::default()
+            },
+            WorkflowTimings {
+                password_recovery_timeout: Duration::ZERO,
                 ..WorkflowTimings::default()
             },
         ] {

@@ -5,6 +5,70 @@ use super::*;
 use std::time::Duration;
 
 #[tokio::test]
+async fn slow_progress_consumer_does_not_block_downloads() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("firmware.bin");
+
+    tokio::fs::write(&source, b"firmware fixture")
+        .await
+        .unwrap();
+
+    let location = serde_json::from_value(serde_json::json!({
+        "Location": source, "LocationType": "file"
+    }))
+    .unwrap();
+
+    // Include a queued artifact beyond the initial concurrency limit.
+    let count = DOWNLOAD_CONCURRENCY + 1;
+
+    let mut artifacts: Vec<_> = (0..count)
+        .map(|index| {
+            Artifact::from_location("revision", format!("artifact-{index}"), &location).unwrap()
+        })
+        .collect();
+
+    artifacts.push(artifacts.first().unwrap().clone());
+
+    let cache = temp.path().join("cache");
+    let policy = ArtifactDownloadPolicy::default();
+    let cancel = CancellationToken::new();
+    let (updates, mut changes) = tokio::sync::mpsc::channel(count);
+
+    // Leave the receiver unread until every download has completed.
+    let ready = tokio::time::timeout(
+        Duration::from_secs(5),
+        materialize(
+            &artifacts,
+            &cache,
+            None,
+            false,
+            &policy,
+            &cancel,
+            Some(updates),
+        ),
+    )
+    .await
+    .expect("downloads must complete with an unread progress receiver")
+    .unwrap();
+
+    let mut reported = HashSet::new();
+
+    while let Ok(artifact_id) = changes.try_recv() {
+        assert!(
+            reported.insert(artifact_id),
+            "each artifact is reported once"
+        );
+    }
+
+    assert_eq!(reported, ready);
+    assert_eq!(ready.len(), count);
+
+    for artifact in artifacts {
+        assert!(artifact.cache_path(&cache).unwrap().is_file());
+    }
+}
+
+#[tokio::test]
 async fn cached_artifact_missing_digest_error_redacts_the_source() {
     let location = serde_json::from_value(serde_json::json!({
         "Location": "https://USER:PASSWORD@example.test/fw.bin?token=SECRET#FRAGMENT",
@@ -50,6 +114,8 @@ async fn optional_failures_do_not_enter_ready_or_fail_required_preparation() {
     let required = artifact("required-missing.bin", true);
     let temp = tempfile::tempdir().unwrap();
     let cancel = CancellationToken::new();
+    let (updates, mut changes) = tokio::sync::mpsc::channel(2);
+
     let ready = materialize(
         &[good.clone(), optional.clone()],
         temp.path(),
@@ -57,11 +123,18 @@ async fn optional_failures_do_not_enter_ready_or_fail_required_preparation() {
         false,
         &ArtifactDownloadPolicy::default(),
         &cancel,
+        Some(updates),
     )
     .await
     .unwrap();
+
     assert_eq!(ready, HashSet::from([good.id.clone()]));
+    assert_eq!(changes.try_recv().unwrap(), good.id);
+    assert!(changes.try_recv().is_err());
     assert!(!optional.cache_path(temp.path()).unwrap().exists());
+
+    let (updates, mut changes) = tokio::sync::mpsc::channel(3);
+
     let error = materialize(
         &[good.clone(), optional, required],
         temp.path(),
@@ -69,9 +142,14 @@ async fn optional_failures_do_not_enter_ready_or_fail_required_preparation() {
         false,
         &ArtifactDownloadPolicy::default(),
         &cancel,
+        Some(updates),
     )
     .await
     .unwrap_err();
+
+    assert_eq!(changes.try_recv().unwrap(), good.id);
+    assert!(changes.try_recv().is_err());
+
     let ArtifactError::Multiple(errors) = error else {
         panic!("required failure must be retained");
     };
@@ -118,6 +196,7 @@ async fn cancelling_during_a_retry_backoff_stops_the_download() {
             false,
             &policy,
             &cancel,
+            None,
         ),
         cancel_during_backoff
     );
@@ -173,6 +252,7 @@ async fn cancelling_a_large_local_copy_removes_the_partial_file() {
                 false,
                 &policy,
                 &cancel,
+                None,
             ),
             watch_copy
         );

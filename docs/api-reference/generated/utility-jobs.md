@@ -8,7 +8,8 @@ Read the server version and poll asynchronous jobs.
 | --- | --- | --- |
 | [`GetVersion`](#getversion) | Synchronous | GetVersion returns server version information. |
 | [`GetJobStatus`](#getjobstatus) | Synchronous | GetJobStatus returns the current state of a job including its results if finished. |
-| [`GetFirmwareJobStatus`](#getfirmwarejobstatus) | Synchronous | GetFirmwareJobStatus retrieves the current status of an asynchronous firmware job. |
+| [`ListActiveJobs`](#listactivejobs) | Synchronous | ListActiveJobs finds queued and running workflow jobs without a job ID. |
+| [`ListJobHistory`](#listjobhistory) | Synchronous | ListJobHistory finds completed and failed workflow jobs still retained by this RMS process. |
 | [`GetSwitchSystemImageJobStatus`](#getswitchsystemimagejobstatus) | Synchronous | GetSwitchSystemImageJobStatus retrieves the current status of an asynchronous switch system image update job. |
 | [`GetConfigureSwitchCertificateJobStatus`](#getconfigureswitchcertificatejobstatus) | Synchronous | GetConfigureSwitchCertificateJobStatus retrieves the current status of an asynchronous switch certificate configuration job. |
 
@@ -109,42 +110,39 @@ rack_manager_client <host> <port> job_status <job_id> [--include-child-job-state
 
 </Accordion>
 
-## GetFirmwareJobStatus
+## ListActiveJobs
 
-`rack_manager.RackManager/GetFirmwareJobStatus`
+`rack_manager.RackManager/ListActiveJobs`
 
-GetFirmwareJobStatus retrieves the current status of an asynchronous firmware job. Returns state and error information for the specified job ID. Works for all node types (compute, powershelf, switch) and parent batch jobs.
+ListActiveJobs finds queued and running workflow jobs without a job ID.
 
 | Property | Value |
 | --- | --- |
 | Execution | **Synchronous.** The response carries the full result. |
 | Target | **Not node-specific.** Acts on the service, the firmware catalog, or a job. |
-| Behavior details | [Operations guide](../../operations/firmware.md) |
-| Protobuf reference | [`GetFirmwareJobStatus`](/rms/api-reference/protobuf-reference/rack-manager/rack-manager/rack-manager-get-firmware-job-status) |
+| Behavior details | [Operations guide](../../operations/utility.md) |
+| Protobuf reference | [`ListActiveJobs`](/rms/api-reference/protobuf-reference/rack-manager/rack-manager/rack-manager-list-active-jobs) |
 
-**Request:** [`GetFirmwareJobStatusRequest`](types-rack-manager.md#getfirmwarejobstatusrequest)
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `job_id` | `string` | Job ID returned from UpdateFirmware or BatchUpdateFirmwareByNodeType |
-
-**Response:** [`GetFirmwareJobStatusResponse`](types-rack-manager.md#getfirmwarejobstatusresponse)
+**Request:** [`ListJobsRequest`](types-rack-manager.md#listjobsrequest)
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `status` | [`ReturnCode`](types-rack-manager.md#returncode) | RETURN_CODE_SUCCESS if job found, RETURN_CODE_FAILURE if job_id not found |
-| `job_id` | `string` | Echoed job ID |
-| `job_state` | [`FirmwareJobState`](types-rack-manager.md#firmwarejobstate) | Current state of the firmware job |
-| `state_description` | `string` | Human-readable description of current state (e.g., "Installing firmware") |
-| `rack_id` | `string` | Rack ID associated with this job |
-| `node_id` | `string` | Node ID associated with this job |
-| `error_code` | [`FirmwareUpdateError`](types-rack-manager.md#firmwareupdateerror) | Error code if job failed |
-| `error_message` | `string` | Error details if job failed |
-| `result_json` | `string` | JSON with detailed result data (populated on completion) |
-| `created_at` | `google.protobuf.Timestamp` | Time when job was created |
-| `updated_at` | `google.protobuf.Timestamp` | Time when job was last updated |
+| `rack_id` | `string` | Empty means any rack. |
+| `node_id` | `string` | Empty means any node, including rack-scoped jobs. |
+| `page_size` | `uint32` | Number of summaries per page. Zero uses 100. Values above 500 use 500. |
+| `page_token` | `string` | Opaque next_page_token from the same RPC and filters; omit for the first page. |
+| `workflow_type` | [`WorkflowType`](types-rack-manager.md#workflowtype) | Unspecified matches every workflow type. |
 
-**Errors:** Refer to [Conventions](../conventions.md#error-handling) for how RMS reports failures.
+**Response:** [`ListJobsResponse`](types-rack-manager.md#listjobsresponse)
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `jobs` | repeated [`JobSummary`](types-rack-manager.md#jobsummary) | May be empty. Each page reflects current state. |
+| `next_page_token` | `string` | Empty on the last page. |
+
+**Errors:** Refer to [Conventions](../conventions.md#error-handling) for how RMS reports failures. This RPC also returns these gRPC errors:
+
+- `INVALID_ARGUMENT`: The workflow type is unknown or the page token is invalid for the requested RPC and filters.
 
 <Accordion title="Example request">
 
@@ -153,15 +151,77 @@ Replace each `<placeholder>` with a real value. Define `RMS_GRPCURL_FLAGS` and `
 ```bash
 grpcurl $RMS_GRPCURL_FLAGS \
   -d '{
-  "job_id": "<job_id>"
+  "rack_id": "<rack_id>",
+  "node_id": "<node_id>",
+  "page_size": 0,
+  "page_token": "<page_token>",
+  "workflow_type": "WORKFLOW_TYPE_FIRMWARE_UPDATE"
 }' \
-  "$RMS_ADDR" rack_manager.RackManager/GetFirmwareJobStatus
+  "$RMS_ADDR" rack_manager.RackManager/ListActiveJobs
 ```
 
 The `rack_manager_client` test client offers an equivalent command:
 
 ```bash
-rack_manager_client <host> <port> firmware_job_status <job_id>
+rack_manager_client <host> <port> list_active_jobs [--rack-id RACK] [--node-id NODE] [--workflow-type TYPE] [--page-size N] [--page-token TOKEN]
+```
+
+</Accordion>
+
+## ListJobHistory
+
+`rack_manager.RackManager/ListJobHistory`
+
+ListJobHistory finds completed and failed workflow jobs still retained by this RMS process. This is not a persistent audit log.
+
+| Property | Value |
+| --- | --- |
+| Execution | **Synchronous.** The response carries the full result. |
+| Target | **Not node-specific.** Acts on the service, the firmware catalog, or a job. |
+| Behavior details | [Operations guide](../../operations/utility.md) |
+| Protobuf reference | [`ListJobHistory`](/rms/api-reference/protobuf-reference/rack-manager/rack-manager/rack-manager-list-job-history) |
+
+**Request:** [`ListJobsRequest`](types-rack-manager.md#listjobsrequest)
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `rack_id` | `string` | Empty means any rack. |
+| `node_id` | `string` | Empty means any node, including rack-scoped jobs. |
+| `page_size` | `uint32` | Number of summaries per page. Zero uses 100. Values above 500 use 500. |
+| `page_token` | `string` | Opaque next_page_token from the same RPC and filters; omit for the first page. |
+| `workflow_type` | [`WorkflowType`](types-rack-manager.md#workflowtype) | Unspecified matches every workflow type. |
+
+**Response:** [`ListJobsResponse`](types-rack-manager.md#listjobsresponse)
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `jobs` | repeated [`JobSummary`](types-rack-manager.md#jobsummary) | May be empty. Each page reflects current state. |
+| `next_page_token` | `string` | Empty on the last page. |
+
+**Errors:** Refer to [Conventions](../conventions.md#error-handling) for how RMS reports failures. This RPC also returns these gRPC errors:
+
+- `INVALID_ARGUMENT`: The workflow type is unknown or the page token is invalid for the requested RPC and filters.
+
+<Accordion title="Example request">
+
+Replace each `<placeholder>` with a real value. Define `RMS_GRPCURL_FLAGS` and `RMS_ADDR` as described in [Getting started](../getting-started.md#call-an-rpc-with-grpcurl).
+
+```bash
+grpcurl $RMS_GRPCURL_FLAGS \
+  -d '{
+  "rack_id": "<rack_id>",
+  "node_id": "<node_id>",
+  "page_size": 0,
+  "page_token": "<page_token>",
+  "workflow_type": "WORKFLOW_TYPE_FIRMWARE_UPDATE"
+}' \
+  "$RMS_ADDR" rack_manager.RackManager/ListJobHistory
+```
+
+The `rack_manager_client` test client offers an equivalent command:
+
+```bash
+rack_manager_client <host> <port> list_job_history [--rack-id RACK] [--node-id NODE] [--workflow-type TYPE] [--page-size N] [--page-token TOKEN]
 ```
 
 </Accordion>

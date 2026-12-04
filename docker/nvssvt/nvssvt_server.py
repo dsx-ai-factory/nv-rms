@@ -4,10 +4,9 @@
 """
 FastAPI add-on module that exposes NVSSVT as an HTTP service.
 
-This is intentionally kept separate from the CLI (src/nvssvt.py): it launches
-NVSSVT as a subprocess (the same way NVSSVT launches itself for multi-DUT
-runs, see create_nvssvt_sub() in src/nvssvt.py) and tracks the run by reading
-the same JSON artifacts NVSSVT already writes to its log directory.
+This is intentionally kept separate from the NVSSVT CLI: it launches NVSSVT
+as a subprocess and tracks the run by reading the same JSON artifacts NVSSVT
+already writes to its log directory.
 
 It always launches the standalone NVSSVT PyInstaller binary from an NVSSVT
 release bundle (see docker/nvssvt/Dockerfile), never the CLI source directly -
@@ -17,6 +16,16 @@ file's parent.parent, which must hold the bundle's config files.
 The API has no authentication, so it listens on loopback only. RMS runs in
 the same pod and reaches it on 127.0.0.1.
 
+DUT addresses and credentials never appear on the NVSSVT command line, which
+the kernel publishes at /proc/<pid>/cmdline to every process in the PID
+namespace. Each run instead gets its own dut_config.yaml in its run directory
+(mode 0600) inside a launcher-owned subdirectory, built from the bundle's
+template and passed with --dutconfig. The
+launcher deletes it as soon as the process exits (a watcher thread per run),
+and again, as part of _cleanup_old_runs(), at the first request it handles
+after the process has exited, which also covers runs left by an earlier
+launcher process.
+
 Run with:
     NVSSVT_BIN=/app/nvssvt uvicorn nvssvt_server:app --host 127.0.0.1 --port 8000
 or:
@@ -24,6 +33,7 @@ or:
 """
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -35,13 +45,44 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Set
 
-import yaml
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 NVSSVT_BIN = os.environ.get("NVSSVT_BIN")
 RUNS_ROOT = REPO_ROOT / "api_runs"
+
+# Qualification level a run uses when the request names none. Without it NVSSVT
+# would fall back to the level in the bundle's config.yaml, which is not the
+# profile RMS validates against.
+DEFAULT_QUALLEVEL = "NICo"
+
+# The bundle's dut_config.yaml, the base of every run's DUT config, and the
+# name each run's copy of it is written under.
+DUT_CONFIG_TEMPLATE = REPO_ROOT / "dut_config.yaml"
+DUT_CONFIG_FILENAME = "dut_config.yaml"
+# Run subdirectory that holds the credentials file and nothing else. Keeping it
+# apart from NVSSVT's own output means cleaning it up can never remove results.
+CREDENTIALS_DIRNAME = ".credentials"
+
+# Request field -> dut_config.yaml key, for every value that identifies or
+# authenticates to a DUT.
+DUT_CONFIG_FIELDS = (
+    ("bmc_ip", "BMC_IP"),
+    ("bmc_user", "BMC_USERNAME"),
+    ("bmc_pwd", "BMC_PASSWORD"),
+    ("host_ip", "HOST_IP"),
+    ("host_user", "HOST_USERNAME"),
+    ("host_pwd", "HOST_PASSWORD"),
+)
+
+# A top-level key in dut_config.yaml: the name of a DUT entry.
+DUT_ENTRY_PATTERN = re.compile(r"[A-Za-z0-9_.-]+:")
+# The template's defaults section and the YAML anchor it defines, which each
+# DUT entry merges in.
+DUT_DEFAULTS_PATTERN = re.compile(r"DUT_Defaults:\s*&([A-Za-z0-9_-]+)")
+
+logger = logging.getLogger("uvicorn.error")
 
 # Number of most-recent run directories to keep under RUNS_ROOT; older ones
 # are deleted on each new run request to avoid unbounded disk usage.
@@ -61,9 +102,17 @@ RESULT_SUMMARY_FILENAMES = (
 )
 TAIL_BYTES = 4000
 
+
 app = FastAPI(title="NVSSVT Launcher API", version="1.0")
 
 RUN_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+
+# A qualification level is a short bare token. Each element becomes its own
+# argv entry, so a value starting with "-" would reach the NVSSVT CLI as a
+# flag and reinstate the options this model deliberately does not expose.
+# Matched on shape rather than against a list of levels: the set of valid
+# levels lives in the bundle, not here.
+QUALLEVEL_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}")
 
 _runs: Dict[str, dict] = {}
 # run_ids claimed by an in-flight launch_run() that hasn't registered in _runs yet.
@@ -73,11 +122,20 @@ _runs_lock = threading.Lock()
 
 class LaunchRequest(BaseModel):
     """
-    Attributes needed to launch an NVSSVT run. Fields map directly to the
-    NVSSVT CLI flags (see src/nvssvt_cli_help.py); anything left unset falls
-    back to the NVSSVT CLI's own defaults (e.g. config.yaml/dut_config.yaml
-    in the repo root).
+    Attributes needed to launch an NVSSVT run. Fields map directly to NVSSVT
+    CLI flags; anything left unset falls back to the NVSSVT CLI's own defaults
+    (e.g. config.yaml/dut_config.yaml in the repo root).
+
+    Deliberately limited to the fields RMS sends: the DUT's addresses and
+    credentials, and the qualification level, which defaults to NICo. Every
+    other NVSSVT option is rejected, so a caller cannot run anything beyond
+    that profile. Add a field here, and to the RMS client, only when RMS needs
+    to drive it.
     """
+
+    # Reject keys this server does not implement instead of silently dropping
+    # them, so a caller sending a removed option gets a 422.
+    model_config = ConfigDict(extra="forbid")
 
     run_id: Optional[str] = None
     bmc_ip: Optional[str] = None
@@ -86,31 +144,18 @@ class LaunchRequest(BaseModel):
     host_ip: Optional[str] = None
     host_user: Optional[str] = None
     host_pwd: Optional[str] = None
-    quallevel: List[str] = Field(default_factory=list)
-    mgmtsuites: List[str] = Field(default_factory=list)
-    servertype: Optional[str] = None
-    boardtype: Optional[str] = None
-    dcgmport: Optional[str] = None
-    config: Optional[str] = None
-    dutconfig: Optional[str] = None
-    # Raw YAML text (not a path, unlike the other fields here) written to
-    # config_<run_id>.yaml in the run directory; that path is what's passed
-    # to --config-override.
-    config_override: Optional[str] = None
-    logdir: Optional[str] = None
-    useroemconfig: Optional[str] = None
-    ignorequallevelteststorun: List[str] = Field(default_factory=list)
-    catalogtesttoexecute: List[str] = Field(default_factory=list)
-    verbose: bool = False
-    local: bool = False
-    nologsanitization: bool = False
-    stop_on_preflight_failure: bool = False
-    allow_preflight_failures: bool = False
-    allow_security_failures: bool = False
-    auto_remediate: bool = False
-    fast_start: bool = False
-    clear_bmc_logs: bool = False
-    ignoreconfigversion: bool = False
+    quallevel: List[str] = Field(default_factory=lambda: [DEFAULT_QUALLEVEL])
+
+    @field_validator("quallevel")
+    @classmethod
+    def _reject_unparsable_quallevels(cls, levels: List[str]) -> List[str]:
+        for level in levels:
+            if not QUALLEVEL_PATTERN.fullmatch(level):
+                raise ValueError(
+                    "quallevel entries must be 1-32 characters of [A-Za-z0-9._-] and "
+                    f"start with a letter or digit; got {level!r}"
+                )
+        return levels
 
 
 class LaunchResponse(BaseModel):
@@ -120,53 +165,71 @@ class LaunchResponse(BaseModel):
     started_at: str
 
 
-def _build_argv(req: LaunchRequest, run_dir: Path) -> List[str]:
-    argv = [NVSSVT_BIN]
+def _yaml_scalar(field: str, value: str) -> str:
+    """
+    Quote value as a YAML scalar that keeps its text verbatim, without YAML
+    escapes. Values that cannot be written verbatim are refused.
+    """
+    # U+0085 folds to a space inside a quoted scalar, which would change the
+    # value that is sent. The rest of 0x7F-0x9F is outside YAML's printable set
+    # and fails the parse outright, and U+2028 and U+2029 are line breaks under
+    # YAML 1.1.
+    if any(ord(char) < 32 or 0x7F <= ord(char) <= 0x9F or char in "\u2028\u2029" for char in value):
+        raise HTTPException(status_code=400, detail=f"{field} must not contain control characters")
+    if "'" not in value:
+        return f"'{value}'"
+    if '"' not in value and "\\" not in value:
+        return f'"{value}"'
+    raise HTTPException(
+        status_code=400,
+        detail=f"{field} contains a mix of quote and backslash characters that cannot be written verbatim",
+    )
 
-    def add(flag: str, value: Optional[str]) -> None:
-        if value:
-            argv.extend([flag, str(value)])
 
-    add("--bmcip", req.bmc_ip)
-    add("--bmcuser", req.bmc_user)
-    add("--bmcpwd", req.bmc_pwd)
-    add("--hostip", req.host_ip)
-    add("--hostuser", req.host_user)
-    add("--hostpwd", req.host_pwd)
-    add("--servertype", req.servertype)
-    add("--boardtype", req.boardtype)
-    add("--dcgmport", req.dcgmport)
-    add("--config", req.config)
-    add("--dutconfig", req.dutconfig)
-    if req.config_override:
-        override_path = run_dir / f"config_{run_dir.name}.yaml"
-        override_path.write_text(req.config_override, encoding="utf-8")
-        add("--config-override", str(override_path))
-    add("--useroemconfig", req.useroemconfig)
+def _render_dut_config(req: LaunchRequest) -> str:
+    """
+    The run's dut_config.yaml: the bundle's template up to its first DUT entry
+    (so NVSSVT's defaults are unchanged), then that one entry with the request's
+    addresses and credentials filled in. Any further template entries are
+    dropped, since a run scans a single DUT.
+    """
+    try:
+        lines = DUT_CONFIG_TEMPLATE.read_text(encoding="utf-8").splitlines()
+        defaults = next(i for i, line in enumerate(lines) if DUT_DEFAULTS_PATTERN.match(line))
+        anchor = DUT_DEFAULTS_PATTERN.match(lines[defaults]).group(1)
+        entry = next(i for i in range(defaults + 1, len(lines)) if DUT_ENTRY_PATTERN.match(lines[i]))
+    except (OSError, StopIteration) as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=(
+                f"NVSSVT DUT config template {DUT_CONFIG_TEMPLATE} is missing, has no "
+                "'DUT_Defaults: &<anchor>' section, or has no DUT entry after it"
+            ),
+        ) from exc
 
-    if req.quallevel:
-        argv += ["--quallevel", *req.quallevel]
-    if req.mgmtsuites:
-        argv += ["--mgmtsuites", *req.mgmtsuites]
-    if req.ignorequallevelteststorun:
-        argv += ["--ignorequallevelteststorun", *req.ignorequallevelteststorun]
-    if req.catalogtesttoexecute:
-        argv += ["--catalogtesttoexecute", *req.catalogtesttoexecute]
+    values = [(key, getattr(req, field)) for field, key in DUT_CONFIG_FIELDS]
+    rendered = lines[:entry] + [lines[entry].split(":", 1)[0] + ":", f"  <<: *{anchor}"]
+    rendered += [f"  {key}: {_yaml_scalar(key, value)}" for key, value in values if value]
+    return "\n".join(rendered) + "\n"
 
-    for flag, enabled in (
-        ("--verbose", req.verbose),
-        ("--local", req.local),
-        ("--nologsanitization", req.nologsanitization),
-        ("--stop-on-preflight-failure", req.stop_on_preflight_failure),
-        ("--allow-preflight-failures", req.allow_preflight_failures),
-        ("--allow-security-failures", req.allow_security_failures),
-        ("--auto-remediate", req.auto_remediate),
-        ("--fast-start", req.fast_start),
-        ("--clear-bmc-logs", req.clear_bmc_logs),
-        ("--ignoreconfigversion", req.ignoreconfigversion),
-    ):
-        if enabled:
-            argv.append(flag)
+
+def _write_dut_config(run_dir: Path, text: str) -> Path:
+    credentials_dir = run_dir / CREDENTIALS_DIRNAME
+    credentials_dir.mkdir(mode=0o700)
+    path = credentials_dir / DUT_CONFIG_FILENAME
+    # Created 0600 and never overwritten: it holds the DUT's credentials.
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as dut_config:
+        dut_config.write(text)
+    return path
+
+
+def _build_argv(req: LaunchRequest, dut_config: Path, run_dir: Path) -> List[str]:
+    argv = [NVSSVT_BIN, "--dutconfig", str(dut_config)]
+    # Safe to splat: QUALLEVEL_PATTERN has already rejected any element the
+    # CLI would read as a flag rather than as a value for -q.
+    # An explicitly empty list means "unspecified" too, not "NVSSVT's default".
+    argv += ["-q", *(req.quallevel or [DEFAULT_QUALLEVEL])]
 
     # Keep results as a browsable folder (not a .zip) so the status endpoint
     # can read the JSON artifacts while, and after, the run is in progress.
@@ -196,6 +259,34 @@ def _mtime(path: Path) -> Optional[float]:
         return None
 
 
+def _remove_credentials(run_dir: Path) -> None:
+    def warn(_func, path, exc):
+        # Already removed by the other of the two removal paths.
+        if not isinstance(exc, FileNotFoundError):
+            logger.warning("could not remove %s, which holds DUT credentials: %s", path, exc)
+
+    shutil.rmtree(run_dir / CREDENTIALS_DIRNAME, onexc=warn)
+
+
+def _remove_credentials_on_exit(process: subprocess.Popen, run_dir: Path) -> None:
+    """Remove a run's credentials the moment its NVSSVT process exits."""
+    process.wait()
+    _remove_credentials(run_dir)
+
+
+def _remove_credentials_unless_in_progress(run_dir: Path) -> None:
+    credentials_dir = run_dir / CREDENTIALS_DIRNAME
+    if not credentials_dir.is_dir():
+        return
+    # A launch never reuses an existing run directory (it answers 409), so a
+    # run that is not in progress here cannot start while it is being removed.
+    with _runs_lock:
+        record = _runs.get(run_dir.name)
+        if run_dir.name in _reserved_run_ids or (record and record["process"].poll() is None):
+            return
+    _remove_credentials(run_dir)
+
+
 def _cleanup_old_runs() -> None:
     """
     Delete the oldest run directories under RUNS_ROOT beyond the retention
@@ -203,6 +294,12 @@ def _cleanup_old_runs() -> None:
     disk usage doesn't grow unbounded. Runs that are reserved or still in
     progress are kept regardless of age/position, as are directories modified
     within the last NVSSVT_MIN_RUN_AGE_SECONDS.
+
+    Also removes the credentials directory of every run that is neither
+    reserved nor in progress, whatever its age, so DUT credentials do not
+    outlive the NVSSVT process that needed them. That includes runs this
+    launcher process has no record of: leftovers of an earlier one. This
+    assumes a single launcher process owns RUNS_ROOT, as the image's CMD runs.
     """
     retain = _max_retained_runs()
     min_age = _min_run_age_seconds()
@@ -214,6 +311,7 @@ def _cleanup_old_runs() -> None:
         mtime = _mtime(run_dir)
         if mtime is not None and run_dir.is_dir():
             dated_dirs.append((mtime, run_dir))
+            _remove_credentials_unless_in_progress(run_dir)
     dated_dirs.sort(key=lambda dated: dated[0], reverse=True)
 
     now = time.time()
@@ -266,11 +364,7 @@ def launch_run(req: LaunchRequest) -> LaunchResponse:
         raise HTTPException(status_code=500, detail="NVSSVT_BIN environment variable is not set")
     if not Path(NVSSVT_BIN).exists():
         raise HTTPException(status_code=500, detail=f"NVSSVT binary not found at {NVSSVT_BIN}")
-    if req.config_override:
-        try:
-            yaml.safe_load(req.config_override)
-        except yaml.YAMLError as exc:
-            raise HTTPException(status_code=400, detail=f"config_override is not valid YAML: {exc}") from exc
+    dut_config_text = _render_dut_config(req)
 
     _cleanup_old_runs()
 
@@ -306,7 +400,8 @@ def launch_run(req: LaunchRequest) -> LaunchResponse:
         raise
 
     try:
-        argv = _build_argv(req, run_dir)
+        dut_config = _write_dut_config(run_dir, dut_config_text)
+        argv = _build_argv(req, dut_config, run_dir)
         stdout_path = run_dir / "server_stdout.log"
         stderr_path = run_dir / "server_stderr.log"
 
@@ -329,9 +424,13 @@ def launch_run(req: LaunchRequest) -> LaunchResponse:
             "run_dir": run_dir,
             "stdout_path": stdout_path,
             "stderr_path": stderr_path,
-            "argv": argv,
             "started_at": started_at,
         }
+
+    # Deterministic removal; the cleanup on later requests stays as a backstop.
+    threading.Thread(
+        target=_remove_credentials_on_exit, args=(process, run_dir), name=f"credentials-{run_id}", daemon=True
+    ).start()
 
     return LaunchResponse(
         run_id=run_id,
@@ -347,6 +446,9 @@ def get_run_status(run_id: str) -> dict:
     Track progress of a previously launched NVSSVT run and return results
     once available.
     """
+    # Backstop for the per-run watcher thread: also removes the credentials of
+    # a run that ended while this launcher was not running.
+    _cleanup_old_runs()
     with _runs_lock:
         record = _runs.get(run_id)
     if record is None:

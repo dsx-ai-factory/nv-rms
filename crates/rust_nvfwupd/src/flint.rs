@@ -141,6 +141,126 @@ struct PlannedUpdate {
     image: FlintImage,
 }
 
+/// Compare SOT NIC versions using read-only host queries. Unlike an update,
+/// this does not start MST, stage images, flash, reset, or recover the host.
+/// The OS and MST devices must already be available.
+pub async fn compare_firmware_metadata(
+    target: HostTargetConfig,
+    metadata: &[crate::workflow::FirmwareVersionMetadata],
+) -> Result<Vec<crate::workflow::FirmwareMetadataComparison>> {
+    compare_metadata_with_access(&os_access_from_config(&target)?, metadata).await
+}
+
+async fn compare_metadata_with_access<A: FlintHostAccess>(
+    access: &A,
+    metadata: &[crate::workflow::FirmwareVersionMetadata],
+) -> Result<Vec<crate::workflow::FirmwareMetadataComparison>> {
+    use crate::workflow::{FirmwareComponent, FirmwareMetadataComparison, FirmwareMetadataStatus};
+    let family_of = |entry: &crate::workflow::FirmwareVersionMetadata| {
+        FlintDeviceFamily::from_component(
+            entry
+                .component
+                .split(['_', ':', ','])
+                .next()
+                .unwrap_or_default(),
+        )
+    };
+    let targets: Vec<_> = metadata
+        .iter()
+        .filter_map(family_of)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|family| FlintFirmwareTarget {
+            family,
+            firmware_files: Vec::new(),
+        })
+        .collect();
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    validate_host_tools(access, QUERY_TIMEOUT_SECS).await?;
+    let devices = discover_and_query_devices(
+        access,
+        &targets,
+        &FlintExpectedDeviceCounts::new(),
+        QUERY_TIMEOUT_SECS,
+        DiscoveryPolicy::AllowPartial,
+    )
+    .await?;
+    let mut results = Vec::new();
+    for device in devices {
+        let candidates: Vec<_> = metadata
+            .iter()
+            .filter(|entry| family_of(entry) == Some(device.family))
+            .filter(|entry| {
+                manifest_psid(entry).is_none_or(|psid| psid.eq_ignore_ascii_case(&device.psid))
+            })
+            .collect();
+        let fallback = metadata
+            .iter()
+            .find(|entry| family_of(entry) == Some(device.family));
+        let Some(entry) = candidates.first().copied().or(fallback) else {
+            continue;
+        };
+        let (status, reason) = if candidates.is_empty() {
+            (
+                FirmwareMetadataStatus::Unverified,
+                "no manifest entry matches the installed NIC PSID",
+            )
+        } else if candidates.iter().any(|other| {
+            !other
+                .version
+                .trim()
+                .eq_ignore_ascii_case(entry.version.trim())
+        }) {
+            (
+                FirmwareMetadataStatus::Unverified,
+                "multiple manifest versions match this NIC PSID",
+            )
+        } else if entry.version.trim().is_empty() || entry.version.eq_ignore_ascii_case("N/A") {
+            (
+                FirmwareMetadataStatus::Unverified,
+                "manifest did not provide a usable version",
+            )
+        } else if device
+            .version
+            .trim()
+            .eq_ignore_ascii_case(entry.version.trim())
+        {
+            (FirmwareMetadataStatus::Matched, "")
+        } else {
+            (
+                FirmwareMetadataStatus::Mismatched,
+                "installed version differs from proposed manifest",
+            )
+        };
+        results.push(FirmwareMetadataComparison {
+            metadata: entry.clone(),
+            installed: vec![FirmwareComponent {
+                name: device.path.clone(),
+                version: Some(device.version),
+                device_class: Some("NIC".to_owned()),
+                inventory_path: Some(device.path),
+                details: json!({"PSID":device.psid, "transport":"ssh"}),
+            }],
+            status,
+            reason: reason.to_owned(),
+        });
+    }
+    Ok(results)
+}
+
+fn manifest_psid(entry: &crate::workflow::FirmwareVersionMetadata) -> Option<&str> {
+    if entry.sku_id.starts_with("MT_") || entry.sku_id.starts_with("NVD") {
+        return Some(entry.sku_id.as_str());
+    }
+    entry
+        .component
+        .find("MT_")
+        .or_else(|| entry.component.find("NVD"))
+        .map(|index| &entry.component[index..])
+}
+
 /// Update host-visible adapter firmware using Flint.
 ///
 /// # Errors
@@ -437,6 +557,7 @@ async fn verify_firmware_versions_with_access<A: FlintHostAccess>(
             &request.targets,
             &request.expected_device_counts,
             QUERY_TIMEOUT_SECS,
+            DiscoveryPolicy::RequireAll,
         )
         .await?;
         check_cancelled(
@@ -595,7 +716,14 @@ async fn start_mst_and_discover_devices<A: FlintHostAccess>(
     query_timeout_secs: u64,
 ) -> Result<Vec<FlintDevice>> {
     start_mst(access, query_timeout_secs).await?;
-    discover_and_query_devices(access, targets, expected_device_counts, query_timeout_secs).await
+    discover_and_query_devices(
+        access,
+        targets,
+        expected_device_counts,
+        query_timeout_secs,
+        DiscoveryPolicy::RequireAll,
+    )
+    .await
 }
 
 async fn create_remote_temp_dir<A: FlintHostAccess>(
@@ -654,11 +782,17 @@ async fn cleanup_remote_temp_dir<A: FlintHostAccess>(
     }
 }
 
+enum DiscoveryPolicy {
+    RequireAll,
+    AllowPartial,
+}
+
 async fn discover_and_query_devices<A: FlintHostAccess>(
     access: &A,
     targets: &[FlintFirmwareTarget],
     expected_device_counts: &FlintExpectedDeviceCounts,
     query_timeout_secs: u64,
+    policy: DiscoveryPolicy,
 ) -> Result<Vec<FlintDevice>> {
     let status = access
         .execute("mst status -v", query_timeout_secs, true)
@@ -680,7 +814,11 @@ async fn discover_and_query_devices<A: FlintHostAccess>(
         .filter(|(family, _)| requested.contains(family))
         .collect();
     selected.sort_by(|left, right| left.1.cmp(&right.1));
-    validate_discovered_families(&requested, &selected)?;
+    // A comparison can report on the present families while its caller retains
+    // missing rows. Updates and post-activation verification remain strict.
+    if matches!(policy, DiscoveryPolicy::RequireAll) || selected.is_empty() {
+        validate_discovered_families(&requested, &selected)?;
+    }
 
     let mut devices = Vec::with_capacity(selected.len());
     for (family, path) in selected {
@@ -2854,6 +2992,118 @@ mod tests {
             self.cancel_on_flash = Some(cancellation);
             self
         }
+    }
+
+    #[tokio::test]
+    async fn metadata_comparison_queries_without_starting_mst_staging_or_flashing() {
+        use crate::workflow::{FirmwareMetadataStatus, FirmwareVersionMetadata};
+        for (psid, expected) in [
+            ("MT_123", FirmwareMetadataStatus::Matched),
+            ("MT_999", FirmwareMetadataStatus::Unverified),
+        ] {
+            let access = FakeAccess::new(vec![
+                success("/usr/bin/mst\n/usr/bin/flint\n"),
+                success(mst_output()),
+                success(&format!("FW Version: 2.0\nPSID: {psid}\n")),
+            ]);
+            let results = compare_metadata_with_access(
+                &access,
+                &[FirmwareVersionMetadata {
+                    component: "CX7_MT_123".to_owned(),
+                    version: "2.0".to_owned(),
+                    ..Default::default()
+                }],
+            )
+            .await
+            .unwrap();
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].status, expected);
+            assert_eq!(
+                results[0].installed[0].inventory_path.as_deref(),
+                Some("/dev/mst/mt4129_pciconf0")
+            );
+            let commands = access.commands.lock().unwrap();
+            assert_eq!(commands.len(), 3);
+            assert_eq!(commands[1], "mst status -v");
+            assert!(commands[2].ends_with(" query"));
+            assert!(!commands.iter().any(|command| command.contains("mst start")
+                || command.starts_with("upload")
+                || command.ends_with(" b")));
+        }
+    }
+
+    #[tokio::test]
+    async fn metadata_comparison_keeps_present_families_when_another_is_absent() {
+        use crate::workflow::{FirmwareMetadataStatus, FirmwareVersionMetadata};
+        let status = "DEVICE_TYPE MST PCI\nConnectX7(rev:0) /dev/mst/mt4129_pciconf0 01:00.0\n";
+        let access = FakeAccess::new(vec![
+            success("/usr/bin/mst\n/usr/bin/flint\n"),
+            success(status),
+            success("FW Version: 2.0\nPSID: MT_123\n"),
+        ]);
+        let metadata = ["CX7", "BF3_NIC"].map(|component| FirmwareVersionMetadata {
+            component: component.into(),
+            version: "2.0".into(),
+            ..Default::default()
+        });
+        let rows = compare_metadata_with_access(&access, &metadata)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].metadata.component, "CX7");
+        assert_eq!(rows[0].status, FirmwareMetadataStatus::Matched);
+        assert_eq!(access.commands.lock().unwrap().len(), 3);
+
+        // The update and post-activation discovery policy must still reject this host.
+        let access = FakeAccess::new(vec![success(status)]);
+        assert!(discover_and_query_devices(
+            &access,
+            &[
+                target(FlintDeviceFamily::ConnectX7, &[]),
+                target(FlintDeviceFamily::BlueField3, &[])
+            ],
+            &FlintExpectedDeviceCounts::new(),
+            QUERY_TIMEOUT_SECS,
+            DiscoveryPolicy::RequireAll,
+        )
+        .await
+        .is_err());
+        assert_eq!(access.commands.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn metadata_comparison_with_no_requested_family_fails() {
+        let access = FakeAccess::new(vec![
+            success("/usr/bin/mst\n/usr/bin/flint\n"),
+            success("DEVICE_TYPE MST PCI\nBlueField3(rev:1) /dev/mst/mt41692_pciconf0 03:00.0\n"),
+        ]);
+        assert!(compare_metadata_with_access(
+            &access,
+            &[crate::workflow::FirmwareVersionMetadata {
+                component: "CX7".into(),
+                version: "2.0".into(),
+                ..Default::default()
+            }]
+        )
+        .await
+        .is_err());
+        assert_eq!(access.commands.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn metadata_comparison_tool_failure_never_attempts_recovery() {
+        let access = FakeAccess::new(vec![failure("flint: command not found")]);
+        assert!(compare_metadata_with_access(
+            &access,
+            &[crate::workflow::FirmwareVersionMetadata {
+                component: "CX7".to_owned(),
+                version: "2.0".to_owned(),
+                ..Default::default()
+            }]
+        )
+        .await
+        .is_err());
+        assert_eq!(access.commands.lock().unwrap().len(), 1);
     }
 
     #[async_trait]

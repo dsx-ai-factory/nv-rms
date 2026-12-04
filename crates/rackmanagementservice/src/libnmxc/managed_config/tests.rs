@@ -23,7 +23,7 @@ fn fixture_config() -> ManagedConfig {
     .unwrap()
 }
 
-fn complete_response(owned_value: &str) -> nmxc_model::NmxGetStaticConfigResponse {
+fn complete_response(owned_value: &str) -> nmxc_model::StaticConfigResponse {
     let topology = "MODE=enabled\n".to_owned();
     let managed = format!("owned={owned_value}\nunowned=preserved\n");
 
@@ -696,4 +696,103 @@ fn unrequested_absence_is_not_evidence_that_a_different_target_matches() {
 
     assert!(config_matches(&snapshot, &config));
     assert!(!config_matches(&snapshot, &different));
+}
+
+#[test]
+fn a_validated_entry_exposes_the_strings_it_was_built_from() {
+    let entry = StaticConfigEntry::new("engine.cfg", "MODE", "enabled").unwrap();
+
+    assert_eq!(entry.config_file_name(), "engine.cfg");
+    assert_eq!(entry.key(), "MODE");
+    assert_eq!(entry.value(), "enabled");
+}
+
+#[test]
+fn an_entry_value_carrying_a_second_directive_is_rejected() {
+    let error = StaticConfigEntry::new(
+        NMX_C_FM_CONFIG_FILE,
+        "ROUTING_MODE",
+        "0\nMNNVL_TOPOLOGY = injected",
+    )
+    .expect_err("an embedded newline must not reach a controller");
+
+    assert!(error.contains("control characters"));
+}
+
+#[test]
+fn an_entry_file_name_escaping_its_directory_is_rejected() {
+    for file in ["../fm_config", ".hidden", "sub/fm_config"] {
+        StaticConfigEntry::new(file, "ROUTING_MODE", "0")
+            .expect_err("file names must be plain basenames");
+    }
+}
+
+#[test]
+fn an_entry_naming_the_reserved_topology_key_is_rejected_in_any_case() {
+    for (file, key) in [
+        (NMX_C_FM_CONFIG_FILE, NMX_C_TOPOLOGY_KEY),
+        ("FM_CONFIG", "mnnvl_topology"),
+    ] {
+        let error = StaticConfigEntry::new(file, key, "topology-a")
+            .expect_err("topology must use the dedicated field");
+
+        assert!(error.contains("dedicated topology field"));
+    }
+}
+
+#[test]
+fn the_topology_constructor_owns_the_reserved_pair_but_still_checks_the_literal() {
+    let entry = StaticConfigEntry::topology("topology-a").unwrap();
+
+    assert_eq!(entry.config_file_name(), NMX_C_FM_CONFIG_FILE);
+    assert_eq!(entry.key(), NMX_C_TOPOLOGY_KEY);
+    assert_eq!(entry.value(), "topology-a");
+
+    StaticConfigEntry::topology("topology-a\nROUTING_MODE = 0")
+        .expect_err("an embedded newline must not reach a controller");
+}
+
+#[tokio::test]
+async fn a_managed_topology_target_is_written_rather_than_refused() {
+    let config = ManagedConfig::try_from(BTreeMap::from([(
+        (NMX_C_FM_CONFIG_FILE.into(), NMX_C_TOPOLOGY_KEY.into()),
+        Some("topology-b".into()),
+    )]))
+    .expect("the managed helper owns no dedicated topology field");
+
+    let before = format!("{NMX_C_TOPOLOGY_KEY}=topology-a\n");
+    let after = format!("{NMX_C_TOPOLOGY_KEY}=topology-b\n");
+
+    let mut client = FakeNmxc {
+        get_static_config_results: VecDeque::from([
+            Ok(FakeNmxc::static_config_files_response(&[(
+                NMX_C_FM_CONFIG_FILE,
+                &before,
+            )])),
+            Ok(FakeNmxc::static_config_files_response(&[(
+                NMX_C_FM_CONFIG_FILE,
+                &after,
+            )])),
+            Ok(FakeNmxc::static_config_files_response(&[(
+                NMX_C_FM_CONFIG_FILE,
+                &after,
+            )])),
+        ]),
+        set_results: VecDeque::from([Ok(FakeNmxc::success_return_code())]),
+        ..Default::default()
+    };
+
+    let result = reconcile_config(&mut client, &config, "gateway").await;
+
+    assert_eq!(result, Ok(true));
+
+    assert_eq!(
+        client.set_calls,
+        [(
+            NMX_C_FM_CONFIG_FILE.to_owned(),
+            NMX_C_TOPOLOGY_KEY.to_owned(),
+            "topology-b".to_owned(),
+            "gateway".to_owned()
+        )]
+    );
 }

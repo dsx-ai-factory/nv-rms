@@ -17,80 +17,17 @@
 
 use std::sync::Arc;
 
+use super::server::RackManagerServiceImpl;
 use crate::api::grpc::conversions::{flatten_node_info, power_state_to_string};
 use crate::api::grpc::node_type_resolver::resolve_node_info;
-use crate::domain::node::{Node, NodeKind, NodeType, PowerOp, PowerTargetType};
-use crate::domain::rack::{Endpoint, EndpointConfig, NodeConfig, RACK_POWER_BUSY_MESSAGE};
+use crate::domain::node::{Node, NodeKind, PowerOp, PowerTargetType};
+use crate::domain::rack::{Endpoint, EndpointConfig, NodeConfig};
 use crate::nodes::NodeInstance;
+
 use librms::protos::rack_manager as rm;
 
-use super::server::{RackManagerServiceImpl, find_node, find_rack};
-
 impl RackManagerServiceImpl {
-    pub(crate) async fn handle_set_power_state(
-        &self,
-        req: tonic::Request<rm::SetPowerStateRequest>,
-    ) -> std::result::Result<tonic::Response<rm::SetPowerStateResponse>, tonic::Status> {
-        let r = req.into_inner();
-        let mut resp = rm::SetPowerStateResponse {
-            status: rm::ReturnCode::Failure.into(),
-        };
-
-        let op = rm::PowerOperation::try_from(r.operation)
-            .ok()
-            .and_then(|op| PowerOp::try_from(op).ok())
-            .ok_or_else(|| {
-                tonic::Status::invalid_argument(format!("invalid operation: {}", r.operation))
-            })?;
-
-        let rack = match find_rack(&self.rack_manager, &r.rack_id) {
-            Ok(r) => r,
-            Err(_) => {
-                tracing::error!(rack = %r.rack_id, "rack not found");
-                return Ok(tonic::Response::new(resp));
-            }
-        };
-
-        // Inventory-backed single-node power must not overlap another
-        // registered power mutation in the same rack; otherwise callers can
-        // both see success while the BMC applies whichever command arrives last.
-        let Ok(_power_guard) = rack.try_power_operation_guard() else {
-            tracing::warn!(
-                rack = r.rack_id,
-                node = r.node_id,
-                "{}",
-                RACK_POWER_BUSY_MESSAGE
-            );
-            return Ok(tonic::Response::new(resp));
-        };
-
-        let node = match find_node(rack.as_ref(), &r.node_id) {
-            Ok(n) => n,
-            Err(_) => {
-                tracing::error!(node = %r.node_id, rack = %r.rack_id, "node not found");
-                return Ok(tonic::Response::new(resp));
-            }
-        };
-
-        if let Err(error) = self
-            .initialize_power_nvue_client_if_needed(node.as_ref(), Some(op))
-            .await
-        {
-            tracing::error!(node = %r.node_id, rack = %r.rack_id, error = %error.message, "failed to configure NVUE client");
-            return Ok(tonic::Response::new(resp));
-        }
-        match node.set_power_state(op, PowerTargetType::System).await {
-            Ok(()) => {
-                tracing::info!(node = %r.node_id, rack = %r.rack_id, ?op, "power state set");
-                resp.status = rm::ReturnCode::Success.into();
-            }
-            Err(e) => {
-                tracing::error!(node = %r.node_id, rack = %r.rack_id, error = %e.message, "SetPowerState failed")
-            }
-        }
-        Ok(tonic::Response::new(resp))
-    }
-
+    /// Apply the operation to caller-supplied nodes and report independent per-node failures.
     pub(crate) async fn handle_batch_set_power_state(
         &self,
         req: tonic::Request<rm::BatchSetPowerStateRequest>,
@@ -131,9 +68,8 @@ impl RackManagerServiceImpl {
             //
             // NOTE:
             //
-            // Batch power is the standalone trusted-admin direct endpoint path.
-            // It intentionally does not look up inventory or join rack power
-            // serialization; inventory-backed callers use SetPowerState instead.
+            // Batch power uses caller-supplied endpoints and does not look up
+            // inventory or join registered-rack power serialization.
             //
 
             let node = match build_ephemeral_power_node(
@@ -157,7 +93,7 @@ impl RackManagerServiceImpl {
                 }
             };
 
-            match node.set_power_state(op, PowerTargetType::System).await {
+            match node.set_power_state(op, power_target(op)).await {
                 Ok(()) => {
                     tracing::info!(
                         node = %node_id,
@@ -211,52 +147,6 @@ impl RackManagerServiceImpl {
             successful_nodes,
             failed_nodes,
         )))
-    }
-
-    pub(crate) async fn handle_get_power_state(
-        &self,
-        req: tonic::Request<rm::GetPowerStateRequest>,
-    ) -> std::result::Result<tonic::Response<rm::GetPowerStateResponse>, tonic::Status> {
-        let r = req.into_inner();
-        let mut resp = rm::GetPowerStateResponse {
-            status: rm::ReturnCode::Failure.into(),
-            node_id: r.node_id.clone(),
-            rack_id: r.rack_id.clone(),
-            pstate: String::new(),
-        };
-
-        let rack = match find_rack(&self.rack_manager, &r.rack_id) {
-            Ok(r) => r,
-            Err(_) => {
-                tracing::error!(rack = %r.rack_id, "rack not found");
-                return Ok(tonic::Response::new(resp));
-            }
-        };
-        let node = match find_node(rack.as_ref(), &r.node_id) {
-            Ok(n) => n,
-            Err(_) => {
-                tracing::error!(node = %r.node_id, rack = %r.rack_id, "node not found");
-                return Ok(tonic::Response::new(resp));
-            }
-        };
-
-        if let Err(error) = self
-            .initialize_power_nvue_client_if_needed(node.as_ref(), None)
-            .await
-        {
-            tracing::error!(node = %r.node_id, rack = %r.rack_id, error = %error.message, "failed to configure NVUE client");
-            return Ok(tonic::Response::new(resp));
-        }
-        match node.get_power_state().await {
-            Ok(state) => {
-                resp.status = rm::ReturnCode::Success.into();
-                resp.pstate = power_state_to_string(state).to_owned();
-            }
-            Err(e) => {
-                tracing::error!(node = %r.node_id, rack = %r.rack_id, error = %e.message, "GetPowerState failed")
-            }
-        }
-        Ok(tonic::Response::new(resp))
     }
 
     pub(crate) async fn handle_batch_get_power_state(
@@ -369,21 +259,14 @@ impl RackManagerServiceImpl {
             failed_nodes,
         )))
     }
-    async fn initialize_power_nvue_client_if_needed(
-        &self,
-        node: &NodeInstance,
-        op: Option<PowerOp>,
-    ) -> crate::utilities::error::Result<()> {
-        let Some(client) = node.nvue_client() else {
-            return Ok(());
-        };
-        if node.node_type() == NodeType::SwitchVrnvl72Nvidia || node.supports_bmc_aux_powercycle() {
-            return Ok(());
-        }
-        if op.is_some_and(|op| op != PowerOp::PowerCycle) {
-            return Ok(());
-        }
-        self.initialize_nvue_client(Some(client), None).await
+}
+
+/// Auxiliary cycles act on the BMC; existing power RPC operations retain their system target.
+fn power_target(op: PowerOp) -> PowerTargetType {
+    if op == PowerOp::AuxPowerCycle {
+        PowerTargetType::BMC
+    } else {
+        PowerTargetType::System
     }
 }
 
@@ -519,197 +402,22 @@ fn batch_get_power_state_response(
 mod tests {
     use super::*;
 
-    use async_trait::async_trait;
-    use std::collections::HashMap;
-    use std::path::PathBuf;
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot};
-
-    use super::super::server::SwitchTlsRoots;
-    use crate::domain::node::{Node, NodeType, PowerState, ProductFamily};
-    use crate::orchestrator::job_tracker::JobTracker;
-    use crate::orchestrator::rack_manager::RackManager;
-    use crate::persistence::Backends;
-    use crate::racks::ManagedRack;
-    use crate::utilities::error::Result;
-
-    const RACK_ID: &str = "rack-01";
-    const NODE_ID: &str = "c-01";
-
-    type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
-
-    struct BlockingPowerState {
-        entered: AsyncMutex<Option<oneshot::Sender<()>>>,
-        release: Notify,
-        calls: AtomicUsize,
-    }
-
-    struct BlockingPowerNode {
-        state: Arc<BlockingPowerState>,
-    }
-
-    #[async_trait]
-    impl Node for BlockingPowerNode {
-        fn id(&self) -> &str {
-            NODE_ID
+    /// Keep the new BMC routing isolated from all existing power operation targets.
+    #[test]
+    fn auxiliary_power_cycle_is_the_only_bmc_targeted_power_operation() {
+        assert_eq!(power_target(PowerOp::AuxPowerCycle), PowerTargetType::BMC);
+        for op in [
+            PowerOp::On,
+            PowerOp::Off,
+            PowerOp::ForceOn,
+            PowerOp::ForceOff,
+            PowerOp::PowerCycle,
+            PowerOp::GracefulShutdown,
+            PowerOp::GracefulRestart,
+            PowerOp::ForceRestart,
+            PowerOp::Nmi,
+        ] {
+            assert_eq!(power_target(op), PowerTargetType::System, "{op:?}");
         }
-
-        fn rack_id(&self) -> &str {
-            RACK_ID
-        }
-
-        fn node_type(&self) -> NodeType {
-            NodeType::ComputeGb200Nvidia
-        }
-
-        fn get_info(&self) -> HashMap<String, String> {
-            HashMap::new()
-        }
-
-        async fn get_power_state(&self) -> Result<PowerState> {
-            Ok(PowerState::On)
-        }
-
-        async fn set_power_state(&self, _op: PowerOp, _target: PowerTargetType) -> Result<()> {
-            self.state.calls.fetch_add(1, Ordering::SeqCst);
-            let entered = self.state.entered.lock().await.take();
-            if let Some(entered) = entered {
-                let _ = entered.send(());
-            }
-
-            self.state.release.notified().await;
-            Ok(())
-        }
-    }
-
-    fn test_service(rack_manager: Arc<RackManager>) -> RackManagerServiceImpl {
-        RackManagerServiceImpl {
-            rack_manager,
-            job_tracker: Arc::new(JobTracker::new()),
-            firmware_download_cancellations: Arc::new(Mutex::new(HashMap::new())),
-            backends: Backends::memory(),
-            firmware_dir: PathBuf::from("firmware"),
-            artifact_require_sha256: false,
-            insecure_bmc: true,
-            artifact_download_policy:
-                crate::api::grpc::artifact_download::ArtifactDownloadPolicy::default(),
-            switch_tls_roots: SwitchTlsRoots::default(),
-            sftp_upload_options: crate::transport::ssh::SshUploadOptions::default(),
-            nmx_gateway_id: crate::libnmxc::DEFAULT_NMX_C_GATEWAY_ID.to_owned(),
-            expected_inventory_catalog: crate::config::ExpectedInventoryCatalog::default(),
-            workflow_timings: crate::config::WorkflowTimings::default(),
-            recovery_profiles: crate::config::RecoveryProfiles::default(),
-            fabric_operations: std::sync::Arc::new(Default::default()),
-            fabric_layout_catalog: std::sync::Arc::new(
-                crate::config::fabric_layout::FabricLayoutCatalog::default(),
-            ),
-            hardware_profiles: Arc::new(
-                crate::config::hardware_profiles::HardwareProfileCatalog::built_in().unwrap(),
-            ),
-        }
-    }
-
-    fn rack_manager_with_rack() -> TestResult<(Arc<RackManager>, Arc<ManagedRack>)> {
-        let rack_manager = Arc::new(RackManager::new());
-        rack_manager.create_rack(RACK_ID, ProductFamily::Gb200.rack_type())?;
-        let Some(rack) = rack_manager.find_rack(RACK_ID) else {
-            return Err("rack not found".into());
-        };
-        Ok((rack_manager, rack))
-    }
-
-    fn add_blocking_node(
-        rack: &Arc<ManagedRack>,
-    ) -> TestResult<(oneshot::Receiver<()>, Arc<BlockingPowerState>)> {
-        let (entered_tx, entered) = oneshot::channel();
-        let state = Arc::new(BlockingPowerState {
-            entered: AsyncMutex::new(Some(entered_tx)),
-            release: Notify::new(),
-            calls: AtomicUsize::new(0),
-        });
-        let node = Arc::new(NodeInstance::from_test_node(BlockingPowerNode {
-            state: state.clone(),
-        }));
-
-        rack.add_node(NODE_ID, node)?;
-        Ok((entered, state))
-    }
-
-    fn set_power_request() -> tonic::Request<rm::SetPowerStateRequest> {
-        tonic::Request::new(rm::SetPowerStateRequest {
-            rack_id: RACK_ID.to_owned(),
-            node_id: NODE_ID.to_owned(),
-            operation: rm::PowerOperation::On as i32,
-        })
-    }
-
-    #[tokio::test]
-    async fn set_power_state_rejects_concurrent_request_for_same_rack() -> TestResult {
-        let (rack_manager, rack) = rack_manager_with_rack()?;
-        let (entered, state) = add_blocking_node(&rack)?;
-        let service = test_service(rack_manager);
-
-        let first_service = service.clone();
-        let first = tokio::spawn(async move {
-            first_service
-                .handle_set_power_state(set_power_request())
-                .await
-        });
-
-        entered.await?;
-
-        let second = service
-            .handle_set_power_state(set_power_request())
-            .await?
-            .into_inner();
-
-        assert_eq!(second.status, rm::ReturnCode::Failure as i32);
-        assert_eq!(state.calls.load(Ordering::SeqCst), 1);
-
-        state.release.notify_waiters();
-        let first = first.await??.into_inner();
-
-        assert_eq!(first.status, rm::ReturnCode::Success as i32);
-        assert_eq!(state.calls.load(Ordering::SeqCst), 1);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn delete_node_rejected_while_set_power_state_in_progress() -> TestResult {
-        let (rack_manager, rack) = rack_manager_with_rack()?;
-        let (entered, state) = add_blocking_node(&rack)?;
-        let service = test_service(rack_manager);
-
-        let power_service = service.clone();
-        let power = tokio::spawn(async move {
-            power_service
-                .handle_set_power_state(set_power_request())
-                .await
-        });
-
-        entered.await?;
-
-        let delete = service
-            .handle_delete_node(tonic::Request::new(rm::DeleteNodeRequest {
-                node_id: NODE_ID.to_owned(),
-                rack_id: RACK_ID.to_owned(),
-            }))
-            .await?
-            .into_inner();
-
-        let delete_response = delete.response.ok_or("missing delete response")?;
-
-        assert_eq!(delete_response.status, rm::ReturnCode::Failure as i32);
-        assert_eq!(delete_response.message, RACK_POWER_BUSY_MESSAGE);
-        assert!(rack.find_node(NODE_ID).is_some());
-        assert_eq!(state.calls.load(Ordering::SeqCst), 1);
-
-        state.release.notify_waiters();
-        let power = power.await??.into_inner();
-
-        assert_eq!(power.status, rm::ReturnCode::Success as i32);
-        assert_eq!(state.calls.load(Ordering::SeqCst), 1);
-        Ok(())
     }
 }

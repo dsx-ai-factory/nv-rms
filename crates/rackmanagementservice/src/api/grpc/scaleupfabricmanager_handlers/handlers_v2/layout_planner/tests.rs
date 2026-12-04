@@ -227,6 +227,7 @@ fn fixture() -> (
         rm_v2::ScaleUpFabricConfig {
             topology_type: "synthetic-fabric".into(),
             extra_static_configs: vec![],
+            ha_config: None,
         },
     )
 }

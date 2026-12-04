@@ -61,15 +61,17 @@ Classify the new hardware before making code changes:
 Unless stated otherwise, paths in this guide are relative to
 `crates/rackmanagementservice`.
 
-Add or update the public node identity first. RMS uses the protobuf `NodeType`
-as the API contract and `src/domain/node.rs` as the domain source of truth.
+Declare the domain `NodeType` variant, stable name, and device kind in `src/domain/node.rs`.
+Update descriptor construction and resolution in `src/api/grpc/node_type_resolver.rs`.
 
-Expected changes:
+For descriptor-only platforms such as LP30, identify the node with the canonical
+`role`, `vendor`, and `product_family` attributes. This lets clients that support
+descriptors use new hardware without a new protobuf enum value.
 
-- Update the `NodeType` enum in `crates/librms/proto/rack_manager.proto` (from the repository root).
-- Add the matching domain variant in `src/domain/node.rs`.
-- Add the stable config string in `NodeType::as_str()`.
-- Add the role in `NodeType::kind()`.
+If the public API needs a new protobuf enum value, update
+`crates/librms/proto/rack_manager.proto` from the repository root. For a descriptor-only
+platform, map the domain type to `Unspecified` in `src/api/grpc/conversions.rs`.
+
 - Add the rack generation in `NodeType::product_family()`.
 - Confirm `NodeType::uses_host_management_endpoint()` is correct. Switches use the host endpoint; compute and powershelf nodes normally use the BMC endpoint.
 - Add or reuse the right `NvfwupdServerProfile` in `NodeType::nvfwupd_server_profile()`.
@@ -144,13 +146,15 @@ duplicating rack behavior.
 
 ## gRPC Conversion and Endpoint Policy
 
-Update `src/api/grpc/conversions.rs` whenever a new protobuf node type is
-introduced.
+Update `src/api/grpc/conversions.rs` for both explicit and descriptor-only
+types.
 
 Expected changes:
 
 - Map protobuf `NodeType` to the domain `NodeType`.
 - Map domain `NodeType` back to protobuf.
+- Return `NODE_TYPE_UNSPECIFIED` and preserve the canonical descriptor for a
+  descriptor-only node.
 - Confirm `proto_node_type_to_string()` returns the stable node type name.
 - Add tests for both conversion directions.
 - Confirm flattened endpoint handling still selects BMC or host endpoint based on the new node type.
@@ -174,8 +178,9 @@ Expected changes in RMS:
 - Update `activation_mode_for_node()` in `src/api/grpc/firmware_handlers.rs`.
 - Update `node_supports_post_activation_version_check()` when post-activation
   version verification applies.
-- Update firmware-object node-type role keys and component mappings in
-  `src/api/grpc/firmware_object_handlers.rs`.
+- Update firmware component mappings in `src/api/grpc/firmware_object_handlers.rs`.
+- Add new catalog device kinds and their role labels to `DEVICE_ROLES` in `src/api/grpc/firmware_object_handlers/metadata.rs`.
+  The catalog follows `DEVICE_ROLES` order across kinds and node declaration order within each kind.
 - Add component policy for vendor-specific firmware targets, such as BMC-only,
   HMC-only, LiteOn PSU/PMC, or Delta PSU/PMC.
 - Add multi-package rules when one logical target needs more than one firmware
@@ -192,6 +197,15 @@ The following NVFWUPD paths are relative to `crates/rust_nvfwupd`.
   activation, update, or version-check workflow differs.
 - Add tests for server-type mapping, package parsing, update request options,
   and activation behavior.
+
+When useful behavior exists on an older branch, identify the smallest
+commits that contain the platform logic and port them onto current main. Do not
+merge or cherry-pick an old branch without reviewing intervening changes.
+Gate platform-specific behavior on the new server profile so shared targets do
+not change existing platforms.
+
+For a worked descriptor-only example, see
+[LP30 Hardware Support Notes](lp30-support.md).
 
 Use vendor-specific firmware options only in the wrapper for that vendor. For
 example, Lenovo GB300 sets OEM parameters for BMC and HGX targets without
@@ -276,6 +290,11 @@ For real hardware validation, run a small progression before broad rollout:
 1. Run firmware inventory.
 1. Verify firmware package versions for a known-good package.
 1. Exercise the narrowest safe firmware update or activation flow in a controlled lab.
+
+For a descriptor-only node, put its stable RMS name (for example,
+`compute_lp30_nvidia`) in the node CSV's `type` column. The test client builds
+the descriptor; there are no separate `role,vendor,product_family` columns.
+Legacy numeric node types keep their existing layout.
 
 ## Documentation and Release Checklist
 

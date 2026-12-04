@@ -41,7 +41,6 @@ async fn launch_posts_the_scan_fields_and_returns_the_run_handle() {
             "bmc_ip": "10.0.0.5",
             "bmc_user": "admin",
             "quallevel": ["L1"],
-            "config_override": "power_limit=500",
         })))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "run_id": "rms-job-7",
@@ -60,7 +59,6 @@ async fn launch_posts_the_scan_fields_and_returns_the_run_handle() {
                 bmc_ip: Some("10.0.0.5".to_string()),
                 bmc_user: Some("admin".to_string()),
                 quallevel: vec!["L1".to_string()],
-                config_override: Some("power_limit=500".to_string()),
                 ..Default::default()
             },
         )

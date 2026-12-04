@@ -17,168 +17,65 @@
 
 //! Transport-level tests for scale-up fabric reconciliation.
 
-use std::collections::HashMap;
+mod link_config;
+
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use wiremock::matchers::{method, path, query_param};
-use wiremock::{Mock, MockServer, ResponseTemplate};
-
+use super::super::NmxHelloVersionMismatch;
 use super::*;
 use crate::api::grpc::server::SwitchTlsRoots;
+use crate::libnmxc::nmxc_model::nmx_controller_server::{NmxController, NmxControllerServer};
 use crate::libnmxc::{nmxc_model, test_support::FakeNmxc};
 use crate::nodes::nvos::NvBridge;
 use crate::orchestrator::job_lifecycle::JobState;
 use crate::orchestrator::job_tracker::JobTracker;
-use crate::orchestrator::rack_manager::RackManager;
-use crate::persistence::Backends;
 
-#[derive(Clone)]
+use tonic::{Request, Response, Status};
+use wiremock::matchers::{method, path, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
 struct TestNmxController {
-    static_config: nmxc_model::NmxGetStaticConfigResponse,
+    static_config: nmxc_model::StaticConfigResponse,
     hello_calls: Arc<AtomicUsize>,
 }
 
-impl<B> tonic::codegen::Service<http::Request<B>> for TestNmxController
-where
-    B: tonic::codegen::Body + Send + 'static,
-    B::Error: Into<tonic::codegen::StdError> + Send + 'static,
-{
-    type Response = http::Response<tonic::body::Body>;
-    type Error = std::convert::Infallible;
-    type Future = tonic::codegen::BoxFuture<Self::Response, Self::Error>;
-
-    fn poll_ready(
-        &mut self,
-        _context: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
-        std::task::Poll::Ready(Ok(()))
+#[tonic::async_trait]
+impl NmxController for TestNmxController {
+    async fn hello(
+        &self,
+        _request: Request<nmxc_model::ClientHello>,
+    ) -> Result<Response<nmxc_model::ServerHello>, Status> {
+        self.hello_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(Response::new(FakeNmxc::hello_response()))
     }
 
-    fn call(&mut self, request: http::Request<B>) -> Self::Future {
-        match request.uri().path() {
-            "/nmx_c.NMX_Controller/Hello" => {
-                struct Hello {
-                    hello_calls: Arc<AtomicUsize>,
-                }
+    async fn get_domain_state_info(
+        &self,
+        _request: Request<nmxc_model::GetDomainStateInfoRequest>,
+    ) -> Result<Response<nmxc_model::DomainStateInfo>, Status> {
+        Ok(Response::new(nmxc_model::DomainStateInfo {
+            server_header: FakeNmxc::success_return_code().server_header,
+            control_plane_state: 3,
+            nmx_controller_health: 3,
+            ..Default::default()
+        }))
+    }
 
-                impl tonic::server::UnaryService<nmxc_model::NmxHelloRequest> for Hello {
-                    type Response = nmxc_model::NmxHelloResponse;
-                    type Future =
-                        tonic::codegen::BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
-
-                    fn call(
-                        &mut self,
-                        _request: tonic::Request<nmxc_model::NmxHelloRequest>,
-                    ) -> Self::Future {
-                        self.hello_calls.fetch_add(1, Ordering::SeqCst);
-                        let server_header = FakeNmxc::success_return_code().server_header;
-
-                        Box::pin(async move {
-                            Ok(tonic::Response::new(nmxc_model::NmxHelloResponse {
-                                server_header,
-                            }))
-                        })
-                    }
-                }
-
-                let hello = Hello {
-                    hello_calls: self.hello_calls.clone(),
-                };
-                Box::pin(async move {
-                    let codec = tonic_prost::ProstCodec::default();
-                    let mut grpc = tonic::server::Grpc::new(codec);
-
-                    Ok(grpc.unary(hello, request).await)
-                })
-            }
-            "/nmx_c.NMX_Controller/GetDomainStateInfo" => {
-                struct GetDomainStateInfo;
-
-                impl tonic::server::UnaryService<nmxc_model::NmxGetDomainStateInfoRequest> for GetDomainStateInfo {
-                    type Response = nmxc_model::NmxDomainStateInfo;
-                    type Future =
-                        tonic::codegen::BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
-
-                    fn call(
-                        &mut self,
-                        _request: tonic::Request<nmxc_model::NmxGetDomainStateInfoRequest>,
-                    ) -> Self::Future {
-                        Box::pin(async {
-                            Ok(tonic::Response::new(nmxc_model::NmxDomainStateInfo {
-                                server_header: FakeNmxc::success_return_code().server_header,
-                                control_plane_state: 3,
-                                nmx_controller_health: 3,
-                                ..Default::default()
-                            }))
-                        })
-                    }
-                }
-
-                Box::pin(async move {
-                    let codec = tonic_prost::ProstCodec::default();
-                    let mut grpc = tonic::server::Grpc::new(codec);
-
-                    Ok(grpc.unary(GetDomainStateInfo, request).await)
-                })
-            }
-            "/nmx_c.NMX_Controller/GetStaticConfig" => {
-                struct GetStaticConfig {
-                    response: nmxc_model::NmxGetStaticConfigResponse,
-                }
-
-                impl tonic::server::UnaryService<nmxc_model::NmxGetStaticConfigRequest> for GetStaticConfig {
-                    type Response = nmxc_model::NmxGetStaticConfigResponse;
-                    type Future =
-                        tonic::codegen::BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
-
-                    fn call(
-                        &mut self,
-                        _request: tonic::Request<nmxc_model::NmxGetStaticConfigRequest>,
-                    ) -> Self::Future {
-                        let response = self.response.clone();
-                        Box::pin(async move { Ok(tonic::Response::new(response)) })
-                    }
-                }
-
-                let response = self.static_config.clone();
-
-                Box::pin(async move {
-                    let codec = tonic_prost::ProstCodec::default();
-                    let mut grpc = tonic::server::Grpc::new(codec);
-                    let method = GetStaticConfig { response };
-
-                    Ok(grpc.unary(method, request).await)
-                })
-            }
-            _ => Box::pin(async move {
-                let mut response = http::Response::new(tonic::body::Body::default());
-
-                response.headers_mut().insert(
-                    tonic::Status::GRPC_STATUS,
-                    (tonic::Code::Unimplemented as i32).into(),
-                );
-
-                response.headers_mut().insert(
-                    http::header::CONTENT_TYPE,
-                    tonic::metadata::GRPC_CONTENT_TYPE,
-                );
-
-                Ok(response)
-            }),
-        }
+    async fn get_static_config(
+        &self,
+        _request: Request<nmxc_model::GetStaticConfigRequest>,
+    ) -> Result<Response<nmxc_model::StaticConfigResponse>, Status> {
+        Ok(Response::new(self.static_config.clone()))
     }
 }
 
-impl tonic::server::NamedService for TestNmxController {
-    const NAME: &'static str = "nmx_c.NMX_Controller";
-}
-
-// Production NMX-C clients require port 9370. Serialize fixture owners within
-// this test process; the selected local address must also be free externally.
-static TEST_NMX_CONTROLLER_PORT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Serializes fixtures that bind the fixed NMX-C port (9370).
+/// The selected local address must also be available outside this test process.
+pub(super) static TEST_NMX_CONTROLLER_PORT_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
 
 struct TestNmxControllerServer {
     task: tokio::task::JoinHandle<()>,
@@ -207,7 +104,7 @@ impl TestNmxControllerServer {
         };
         let task = tokio::spawn(async move {
             tonic::transport::Server::builder()
-                .add_service(service)
+                .add_service(NmxControllerServer::new(service))
                 .serve_with_incoming(incoming)
                 .await
                 .expect("run test NMX Controller");
@@ -305,7 +202,7 @@ impl TestNmxControllerServer {
                         .client_ca_root(tonic::transport::Certificate::from_pem(ca.pem())),
                 )
                 .unwrap()
-                .add_service(controller)
+                .add_service(NmxControllerServer::new(controller))
                 .serve_with_incoming(Box::pin(incoming))
                 .await
                 .expect("run mTLS test NMX Controller");
@@ -415,31 +312,11 @@ impl Drop for WiremockHttpsProxy {
 
 pub(super) fn insecure_fabric_service() -> RackManagerServiceImpl {
     RackManagerServiceImpl {
-        rack_manager: Arc::new(RackManager::new()),
-        job_tracker: Arc::new(JobTracker::new()),
-        firmware_download_cancellations: Arc::new(std::sync::Mutex::new(HashMap::new())),
-        backends: Backends::memory(),
-        firmware_dir: std::path::PathBuf::from("firmware"),
-        artifact_require_sha256: false,
-        insecure_bmc: true,
-        artifact_download_policy:
-            crate::api::grpc::artifact_download::ArtifactDownloadPolicy::default(),
         switch_tls_roots: SwitchTlsRoots {
             insecure_switch: true,
             ..SwitchTlsRoots::default()
         },
-        sftp_upload_options: crate::transport::ssh::SshUploadOptions::default(),
-        nmx_gateway_id: crate::libnmxc::DEFAULT_NMX_C_GATEWAY_ID.to_owned(),
-        expected_inventory_catalog: crate::config::ExpectedInventoryCatalog::default(),
-        workflow_timings: crate::config::WorkflowTimings::default(),
-        recovery_profiles: crate::config::RecoveryProfiles::default(),
-        fabric_layout_catalog: std::sync::Arc::new(
-            crate::config::fabric_layout::FabricLayoutCatalog::default(),
-        ),
-        hardware_profiles: Arc::new(
-            crate::config::hardware_profiles::HardwareProfileCatalog::built_in().unwrap(),
-        ),
-        fabric_operations: std::sync::Arc::new(Default::default()),
+        ..RackManagerServiceImpl::new_for_test()
     }
 }
 
@@ -490,144 +367,6 @@ pub(super) fn non_loopback_local_ip() -> IpAddr {
     assert!(!super::super::is_disallowed_switch_target_ip(ip));
 
     ip
-}
-
-/// Slow discovery must not suppress a responsive controller's reported failure.
-#[tokio::test]
-async fn inspection_retains_controller_samples_when_discovery_reaches_deadline() {
-    use wiremock::matchers::any;
-
-    let switch_ip = non_loopback_local_ip();
-    let _controller = TestNmxControllerServer::start(switch_ip, "test-topology").await;
-    let service = insecure_fabric_service();
-
-    for stalled in ["compute", "other-switch", "primary-identity"] {
-        let nvue = MockServer::start().await;
-        let slow = MockServer::start().await;
-        let nvue_proxy = WiremockHttpsProxy::start(switch_ip, *nvue.address()).await;
-        let slow_proxy = WiremockHttpsProxy::start(switch_ip, *slow.address()).await;
-
-        Mock::given(method("GET"))
-            .and(path("/nvue_v1/cluster"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(serde_json::json!({"state": "enabled"})),
-            )
-            .mount(&nvue)
-            .await;
-
-        let identity = ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "chassis-sn": "inspection-chassis", "tray-index": "1", "slot-number": "2"
-        }));
-
-        let identity = if stalled == "primary-identity" {
-            identity.set_delay(Duration::from_secs(20))
-        } else {
-            identity
-        };
-
-        Mock::given(method("GET"))
-            .and(path("/nvue_v1/platform/chassis-location"))
-            .respond_with(identity)
-            .mount(&nvue)
-            .await;
-
-        Mock::given(any())
-            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(20)))
-            .mount(&slow)
-            .await;
-
-        let mut nodes = vec![vrnvl72_switch("primary", switch_ip, nvue_proxy.port)];
-
-        if stalled != "primary-identity" {
-            let mut node = vrnvl72_switch(stalled, switch_ip, slow_proxy.port);
-
-            if stalled == "compute" {
-                node.r#type = Some(rm::NodeType::ComputeGb200Nvidia.into());
-                node.bmc_endpoint = node.host_endpoint.take();
-
-                node.bmc_endpoint
-                    .as_mut()
-                    .unwrap()
-                    .interface
-                    .as_mut()
-                    .unwrap()
-                    .mac_address = "02:00:00:00:00:01".into();
-            }
-
-            nodes.push(node);
-        }
-
-        let mut request = tonic::Request::new(rm::InspectScaleUpFabricsRequest {
-            nodes: Some(rm::NodeSet { nodes }),
-            ..Default::default()
-        });
-
-        // Allow TLS and controller reads to finish under coverage instrumentation.
-        // The 20-second mock delays must still exceed the shared deadline.
-        request.set_timeout(Duration::from_secs(10));
-
-        let response = tokio::time::timeout(
-            Duration::from_secs(15),
-            service.handle_inspect_scale_up_fabrics(request),
-        )
-        .await
-        .expect("inspection must obey the shared deadline")
-        .unwrap()
-        .into_inner();
-
-        assert_eq!(response.fabrics.len(), 1, "{stalled}: {response:?}");
-
-        let fabric = &response.fabrics[0];
-
-        assert_eq!(fabric.primary_switch_node_id, "primary");
-
-        assert_eq!(
-            fabric.control_plane_state,
-            rm::ScaleUpFabricControlPlaneState::Configured as i32,
-            "{stalled}: {response:?}"
-        );
-
-        assert_eq!(
-            fabric.status,
-            rm::ScaleUpFabricReportedStatus::Abnormal as i32
-        );
-
-        assert_eq!(response.status, rm::ReturnCode::Failure as i32);
-
-        let errors: Vec<_> = response
-            .discovery_errors
-            .iter()
-            .chain(&fabric.inspection_errors)
-            .collect();
-
-        assert!(
-            errors
-                .iter()
-                .any(|error| error.message.contains("deadline")),
-            "{stalled}: {response:?}"
-        );
-
-        let servers = if stalled == "primary-identity" {
-            vec![&nvue]
-        } else {
-            vec![&nvue, &slow]
-        };
-
-        for server in servers {
-            let requests = server.received_requests().await.unwrap();
-
-            assert!(
-                !requests.is_empty(),
-                "{stalled}: discovery was not attempted"
-            );
-
-            assert!(
-                requests
-                    .iter()
-                    .all(|request| request.method == wiremock::http::Method::Get)
-            );
-        }
-    }
 }
 
 #[tokio::test]
@@ -779,33 +518,7 @@ async fn matching_starting_primary_waits_for_control_plane_convergence() {
     let proxy = WiremockHttpsProxy::start(switch_ip, *server.address()).await;
     let _nmx_controller = TestNmxControllerServer::start(switch_ip, "topology-a").await;
 
-    let service = RackManagerServiceImpl {
-        rack_manager: Arc::new(RackManager::new()),
-        job_tracker: Arc::new(JobTracker::new()),
-        firmware_download_cancellations: Arc::new(std::sync::Mutex::new(HashMap::new())),
-        backends: Backends::memory(),
-        firmware_dir: std::path::PathBuf::from("firmware"),
-        artifact_require_sha256: false,
-        insecure_bmc: true,
-        artifact_download_policy:
-            crate::api::grpc::artifact_download::ArtifactDownloadPolicy::default(),
-        switch_tls_roots: SwitchTlsRoots {
-            insecure_switch: true,
-            ..SwitchTlsRoots::default()
-        },
-        sftp_upload_options: crate::transport::ssh::SshUploadOptions::default(),
-        nmx_gateway_id: crate::libnmxc::DEFAULT_NMX_C_GATEWAY_ID.to_owned(),
-        expected_inventory_catalog: crate::config::ExpectedInventoryCatalog::default(),
-        workflow_timings: crate::config::WorkflowTimings::default(),
-        recovery_profiles: crate::config::RecoveryProfiles::default(),
-        fabric_layout_catalog: std::sync::Arc::new(
-            crate::config::fabric_layout::FabricLayoutCatalog::default(),
-        ),
-        hardware_profiles: Arc::new(
-            crate::config::hardware_profiles::HardwareProfileCatalog::built_in().unwrap(),
-        ),
-        fabric_operations: std::sync::Arc::new(Default::default()),
-    };
+    let service = insecure_fabric_service();
 
     let primary = rm::NodeInfo {
         node_id: "sw-01".into(),
@@ -831,6 +544,7 @@ async fn matching_starting_primary_waits_for_control_plane_convergence() {
     let config = rm_v2::ScaleUpFabricConfig {
         topology_type: "topology-a".into(),
         extra_static_configs: Vec::new(),
+        ha_config: None,
     };
 
     let reconciliation = tokio::spawn(async move {
@@ -921,75 +635,106 @@ async fn insecure_switch_unsets_enabled_manager_encryption_before_hello() {
         .mount(&server)
         .await;
 
-    let switch_ip = non_loopback_local_ip();
-    let proxy = WiremockHttpsProxy::start(switch_ip, *server.address()).await;
-    let nmx_controller = TestNmxControllerServer::start(switch_ip, "topology-a").await;
+    let restore_calls = Arc::new(AtomicUsize::new(0));
+    let observed_restore_calls = Arc::clone(&restore_calls);
 
-    let service = RackManagerServiceImpl {
-        rack_manager: Arc::new(RackManager::new()),
-        job_tracker: Arc::new(JobTracker::new()),
-        firmware_download_cancellations: Arc::new(std::sync::Mutex::new(HashMap::new())),
-        backends: Backends::memory(),
-        firmware_dir: std::path::PathBuf::from("firmware"),
-        artifact_require_sha256: false,
-        insecure_bmc: true,
-        artifact_download_policy:
-            crate::api::grpc::artifact_download::ArtifactDownloadPolicy::default(),
-        switch_tls_roots: SwitchTlsRoots {
-            insecure_switch: true,
-            ..SwitchTlsRoots::default()
-        },
-        sftp_upload_options: crate::transport::ssh::SshUploadOptions::default(),
-        nmx_gateway_id: crate::libnmxc::DEFAULT_NMX_C_GATEWAY_ID.to_owned(),
-        expected_inventory_catalog: crate::config::ExpectedInventoryCatalog::default(),
-        workflow_timings: crate::config::WorkflowTimings::default(),
-        recovery_profiles: crate::config::RecoveryProfiles::default(),
-        fabric_layout_catalog: std::sync::Arc::new(
-            crate::config::fabric_layout::FabricLayoutCatalog::default(),
-        ),
-        hardware_profiles: std::sync::Arc::new(
-            crate::config::hardware_profiles::HardwareProfileCatalog::built_in().unwrap(),
-        ),
-        fabric_operations: std::sync::Arc::new(Default::default()),
+    let switch = crate::nodes::switch_gb200_nvidia::SwitchGb200Nvidia::for_test(&server.uri())
+        .with_ssh_exec_for_test(move |command| {
+            assert_eq!(
+                command,
+                "nv action restore cluster apps nmx-controller manager encryption"
+            );
+
+            observed_restore_calls.fetch_add(1, Ordering::SeqCst);
+
+            Err(RmsError::internal("simulated encryption restore failure"))
+        });
+
+    let ephemeral = EphemeralSwitch {
+        switch: Box::new(switch),
+        target_ip: Ipv4Addr::LOCALHOST.into(),
+        tls_server_name: "localhost".into(),
     };
 
-    let primary = rm::NodeInfo {
-        node_id: "sw-01".into(),
-        rack_id: "rack-01".into(),
-        r#type: Some(rm::NodeType::SwitchGb200Nvidia as i32),
-        host_endpoint: Some(rm::Endpoint {
-            interface: Some(rm::NetworkInterface {
-                ip_address: switch_ip.to_string(),
-                mac_address: String::new(),
-                host_name: None,
-            }),
-            port: u32::from(proxy.port),
-            credentials: Some(rm::Credentials {
-                auth: Some(rm::credentials::Auth::UserPass(rm::UsernamePassword {
-                    username: "admin".into(),
-                    password: "password".into(),
-                })),
-            }),
-        }),
-        ..Default::default()
-    };
+    let service = insecure_fabric_service();
 
     let config = rm_v2::ScaleUpFabricConfig {
         topology_type: "topology-a".into(),
         extra_static_configs: Vec::new(),
+        ha_config: None,
+    };
+
+    let hello_calls = AtomicUsize::new(0);
+
+    let connection = async {
+        hello_calls.fetch_add(1, Ordering::SeqCst);
+
+        Err(NmxControllerConnectError::Other(
+            "plaintext Hello must not run before encryption is disabled".into(),
+        ))
     };
 
     let error = service
-        .reconcile_scale_up_fabric_primary(&primary, &config, None, false)
+        .reconcile_scale_up_fabric_primary_with_switch(
+            "sw-01", &ephemeral, &config, None, connection,
+        )
         .await
-        .expect_err("enabled manager encryption must be unset before plaintext Hello");
+        .expect_err("encryption restore failure must stop reconciliation");
 
     assert!(error.contains("failed to disable NMX-C mTLS"), "{error}");
+    assert_eq!(restore_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(hello_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn enabled_primary_hello_version_mismatch_stops_reconciliation_before_fallback() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/nvue_v1/cluster"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "state": "enabled",
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let switch = crate::nodes::switch_gb200_nvidia::SwitchGb200Nvidia::for_test(&server.uri());
+
+    let ephemeral = EphemeralSwitch {
+        switch: Box::new(switch),
+        target_ip: Ipv4Addr::LOCALHOST.into(),
+        tls_server_name: "localhost".into(),
+    };
+
+    let mut service = insecure_fabric_service();
+    service.switch_tls_roots.insecure_switch = false;
+
+    let config = rm_v2::ScaleUpFabricConfig {
+        topology_type: "topology-a".into(),
+        ..Default::default()
+    };
+
+    let connection = std::future::ready(Err(NmxControllerConnectError::HelloVersionMismatch(
+        NmxHelloVersionMismatch {
+            major_version: 2,
+            minor_version: 60,
+        },
+    )));
+
+    let error = service
+        .reconcile_scale_up_fabric_primary_with_switch(
+            "sw-01", &ephemeral, &config, None, connection,
+        )
+        .await
+        .expect_err("Hello version mismatch must stop reconciliation");
+
     assert_eq!(
-        nmx_controller.hello_calls.load(Ordering::SeqCst),
-        0,
-        "plaintext Hello must not run while manager encryption is still mtls"
+        error,
+        "NMX Controller Hello failed: NMX-C Hello version mismatch (sent 2.60)"
     );
+
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
 
 /// Verifies insecure V2 reconciliation opens a closed manager port on an
@@ -1037,28 +782,41 @@ async fn insecure_switch_opens_closed_manager_port_on_enabled_primary() {
         .mount(&server)
         .await;
 
-    // Keep 9370 closed, as on a switch whose manager port is disabled.
-    let _nmx_controller_port = TEST_NMX_CONTROLLER_PORT_LOCK.lock().await;
+    let switch = crate::nodes::switch_gb200_nvidia::SwitchGb200Nvidia::for_test(&server.uri());
 
-    let switch_ip = non_loopback_local_ip();
-    let proxy = WiremockHttpsProxy::start(switch_ip, *server.address()).await;
-    let service = insecure_fabric_service();
-    let primary = rm::NodeInfo {
-        r#type: Some(rm::NodeType::SwitchGb200Nvidia as i32),
-        ..vrnvl72_switch("sw-01", switch_ip, proxy.port)
+    let ephemeral = EphemeralSwitch {
+        switch: Box::new(switch),
+        target_ip: Ipv4Addr::LOCALHOST.into(),
+        tls_server_name: "localhost".into(),
     };
+
+    let service = insecure_fabric_service();
 
     let config = rm_v2::ScaleUpFabricConfig {
         topology_type: "topology-a".into(),
         extra_static_configs: Vec::new(),
+        ha_config: None,
+    };
+
+    let connection_calls = AtomicUsize::new(0);
+
+    let connection = async {
+        connection_calls.fetch_add(1, Ordering::SeqCst);
+
+        Err(NmxControllerConnectError::Other(
+            "simulated closed controller port".into(),
+        ))
     };
 
     let error = service
-        .reconcile_scale_up_fabric_primary(&primary, &config, None, false)
+        .reconcile_scale_up_fabric_primary_with_switch(
+            "sw-01", &ephemeral, &config, None, connection,
+        )
         .await
         .expect_err("the mocked manager port update is rejected");
 
     assert!(error.contains("failed to enable gRPC"), "{error}");
+    assert_eq!(connection_calls.load(Ordering::SeqCst), 1);
 }
 
 /// Verifies the legacy fabric disable clears VR NVL72 node IPs that V2 left
@@ -1210,6 +968,172 @@ async fn mount_nvbridge_probe(server: &MockServer, status: u16) {
         .await;
 }
 
+async fn mount_v2_node_ip_test_endpoints(server: &MockServer, switch_ip: IpAddr) {
+    for (endpoint, payload) in [
+        ("/nvue_v1/cluster", serde_json::json!({"state": "enabled"})),
+        (
+            "/nvue_v1/cluster/node/primary/server",
+            serde_json::json!({switch_ip.to_string(): {}}),
+        ),
+        (
+            "/nvue_v1/cluster/apps/nmx-controller",
+            serde_json::json!({
+                "status": "ok", "additional-info": "CONTROL_PLANE_STATE_CONFIGURED",
+                "manager": {"state": "enabled", "encryption": "disabled"}
+            }),
+        ),
+        (
+            "/nvue_v1/cluster/apps/nmx-controller/manager",
+            serde_json::json!({
+                "state": "enabled", "encryption": "disabled"
+            }),
+        ),
+        (
+            "/nvue_v1/revision/42",
+            serde_json::json!({"state": "applied"}),
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(endpoint))
+            .respond_with(ResponseTemplate::new(200).set_body_json(payload))
+            .mount(server)
+            .await;
+    }
+
+    for (verb, endpoint, payload) in [
+        ("POST", "/nvue_v1/revision", serde_json::json!("42")),
+        ("PATCH", "/nvue_v1/revision/42", serde_json::json!({})),
+        ("PATCH", "/nvue_v1/revision/applied", serde_json::json!({})),
+    ] {
+        Mock::given(method(verb))
+            .and(path(endpoint))
+            .respond_with(ResponseTemplate::new(200).set_body_json(payload))
+            .mount(server)
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn v2_clears_omitted_secondary_addresses_and_restores_them_on_final_drift() {
+    for final_drift in [false, true] {
+        let server = MockServer::start().await;
+        let switch_ip = non_loopback_local_ip();
+        let proxy = WiremockHttpsProxy::start(switch_ip, *server.address()).await;
+        let _controller = TestNmxControllerServer::start(switch_ip, "topology-a").await;
+        let previous = serde_json::json!({"192.0.2.101": {}});
+        let drift = serde_json::json!({"192.0.2.102": {}});
+        let reads = Arc::new(AtomicUsize::new(0));
+
+        mount_nvbridge_probe(&server, 200).await;
+
+        mount_v2_node_ip_test_endpoints(&server, switch_ip).await;
+
+        let applied_reads = Arc::clone(&reads);
+        let original = previous.clone();
+
+        Mock::given(method("GET"))
+            .and(path("/nvue_v1/cluster/node/secondary/server"))
+            .respond_with(move |request: &wiremock::Request| {
+                let applied = request
+                    .url
+                    .query_pairs()
+                    .any(|(key, value)| key == "rev" && value == "applied");
+
+                // Candidate revisions use the last observed applied state.
+                let read = if applied {
+                    applied_reads.fetch_add(1, Ordering::SeqCst)
+                } else {
+                    applied_reads.load(Ordering::SeqCst).saturating_sub(1)
+                };
+
+                // Snapshot, pre-clear, post-clear, final verification, then rollback.
+                let payload = match read {
+                    0 | 1 | 5.. => original.clone(),
+                    3 | 4 if final_drift => drift.clone(),
+                    _ => serde_json::json!({}),
+                };
+
+                ResponseTemplate::new(200).set_body_json(payload)
+            })
+            .mount(&server)
+            .await;
+
+        Mock::given(method("DELETE"))
+            .and(path("/nvue_v1/cluster/node/secondary"))
+            .and(query_param("rev", "42"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(if final_drift { 2 } else { 1 })
+            .mount(&server)
+            .await;
+
+        Mock::given(method("PATCH"))
+            .and(path("/nvue_v1/cluster/node/secondary/server"))
+            .and(query_param("rev", "42"))
+            .and(wiremock::matchers::body_json(previous))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .expect(if final_drift { 1 } else { 0 })
+            .mount(&server)
+            .await;
+
+        let service = insecure_fabric_service();
+        let node = vrnvl72_switch("sw-01", switch_ip, proxy.port);
+
+        let pending = service
+            .job_tracker
+            .create_job(
+                &node.rack_id,
+                &node.node_id,
+                JobType::ConfigureScaleUpFabricManagerV2,
+            )
+            .expect("create V2 job");
+
+        let job_id = pending.id().to_string();
+
+        let config = rm_v2::ScaleUpFabricConfig {
+            topology_type: "topology-a".into(),
+            ..Default::default()
+        };
+
+        tokio::time::timeout(
+            Duration::from_secs(45),
+            service.run_configure_scale_up_fabric_manager_v2_job(
+                pending,
+                vec![node],
+                Some("sw-01".into()),
+                config,
+                None,
+            ),
+        )
+        .await
+        .expect("V2 job should finish after the optional SSH report times out");
+
+        let job = service.job_tracker.get_job(&job_id).expect("recorded job");
+
+        if final_drift {
+            assert_eq!(job.state, JobState::Failed, "{}", job.error_message);
+
+            assert!(
+                job.error_message.contains("secondary node IP addresses"),
+                "{}",
+                job.error_message
+            );
+
+            assert!(
+                !job.error_message.contains("rollback incomplete"),
+                "{}",
+                job.error_message
+            );
+        } else {
+            assert_eq!(job.state, JobState::Completed, "{}", job.error_message);
+        }
+
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            if final_drift { 6 } else { 4 }
+        );
+    }
+}
+
 /// Requesting secondary addresses fails at session init when NVUE has no
 /// `/cluster/node/secondary`, before the primary address read.
 #[tokio::test]
@@ -1222,7 +1146,7 @@ async fn prepare_node_ip_snapshot_rejects_required_secondary_without_nvbridge() 
     let service = insecure_fabric_service();
     let node = with_secondary_address(vrnvl72_switch("sw-01", switch_ip, proxy.port), "10.1.3.101");
 
-    let error = match prepare_node_ip_snapshot(&service, &node, None, true, true).await {
+    let error = match prepare_node_ip_snapshot(&service, &node, None, true).await {
         Err(error) => error,
         Ok(_) => panic!("required secondary addresses need NVBridge"),
     };
@@ -1242,8 +1166,7 @@ async fn prepare_node_ip_snapshot_rejects_required_secondary_without_nvbridge() 
     );
 }
 
-/// A non-selected switch still asks to include secondary state, but an
-/// unsupported image must not GET `/cluster/node/secondary/server`.
+/// An unsupported image must not GET `/cluster/node/secondary/server`.
 #[tokio::test]
 async fn prepare_node_ip_snapshot_skips_secondary_read_without_nvbridge() {
     let server = MockServer::start().await;
@@ -1259,12 +1182,12 @@ async fn prepare_node_ip_snapshot_skips_secondary_read_without_nvbridge() {
     let service = insecure_fabric_service();
     let node = vrnvl72_switch("sw-02", switch_ip, proxy.port);
 
-    let snapshot = prepare_node_ip_snapshot(&service, &node, None, true, false)
+    let snapshot = prepare_node_ip_snapshot(&service, &node, None, false)
         .await
         .expect("unsupported NVBridge is allowed when secondary addresses are not required");
 
     assert!(snapshot.secondary_node_ips.is_none());
-    assert_eq!(snapshot.capabilities, Some(NvBridge::Unsupported));
+    assert_eq!(snapshot.capabilities, NvBridge::Unsupported);
 
     let requests = server.received_requests().await.expect("recorded requests");
     assert!(
@@ -1275,15 +1198,15 @@ async fn prepare_node_ip_snapshot_skips_secondary_read_without_nvbridge() {
     );
 }
 
-/// A selected switch with no secondary addresses does not probe NVBridge.
-/// A 503 on that GET must not fail preparation.
+/// Secondary support must be known before a primary-only request can clear
+/// old secondary addresses. A failed probe must stop preparation.
 #[tokio::test]
-async fn prepare_node_ip_snapshot_skips_nvbridge_probe_without_secondary_addresses() {
+async fn prepare_node_ip_snapshot_fails_probe_without_secondary_addresses() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/nvue_v1/cluster/node/secondary"))
         .respond_with(ResponseTemplate::new(503).set_body_json(serde_json::json!({})))
-        .expect(0)
+        .expect(1)
         .mount(&server)
         .await;
     Mock::given(method("GET"))
@@ -1297,12 +1220,21 @@ async fn prepare_node_ip_snapshot_skips_nvbridge_probe_without_secondary_address
     let service = insecure_fabric_service();
     let node = vrnvl72_switch("sw-01", switch_ip, proxy.port);
 
-    let snapshot = prepare_node_ip_snapshot(&service, &node, None, false, false)
-        .await
-        .expect("a primary-only snapshot must not probe the secondary collection");
+    let error = match prepare_node_ip_snapshot(&service, &node, None, false).await {
+        Err(error) => error,
+        Ok(_) => panic!("a failed secondary probe must stop preparation"),
+    };
 
-    assert!(snapshot.capabilities.is_none());
-    assert!(snapshot.secondary_node_ips.is_none());
+    assert!(error.contains("failed to probe NVBridge"), "{error}");
+
+    assert!(
+        server
+            .received_requests()
+            .await
+            .expect("recorded requests")
+            .iter()
+            .all(|request| request.method == wiremock::http::Method::Get)
+    );
 }
 
 /// Invalid inventories fail admission before switch endpoints are read.
@@ -1402,6 +1334,7 @@ async fn v2_job_filters_non_switch_nodes_and_rejects_unsupported_secondary_addre
                 config: Some(rm_v2::ScaleUpFabricConfig {
                     topology_type: "topology-a".into(),
                     extra_static_configs: Vec::new(),
+                    ha_config: None,
                 }),
                 ..Default::default()
             },

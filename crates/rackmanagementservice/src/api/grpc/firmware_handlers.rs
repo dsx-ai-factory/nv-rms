@@ -15,48 +15,50 @@
  * limitations under the License.
  */
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::StreamExt;
-use tokio_util::sync::CancellationToken;
-
-use crate::api::grpc::conversions::{
-    failed_node_results, flatten_node_info, timestamp_from_datetime,
-};
+use super::server::RackManagerServiceImpl;
+use crate::api::grpc::conversions::flatten_node_info;
 use crate::api::grpc::firmware_task_util::terminal_firmware_task_error;
-use crate::api::grpc::node_type_resolver::{
-    resolve_firmware_target_selectors, resolve_node_info, resolve_node_type,
-};
+use crate::api::grpc::node_type_resolver::{resolve_firmware_target_selectors, resolve_node_info};
 use crate::config::FirmwareTaskPollOptions;
 use crate::config::hardware_profiles::{
-    ActivationStrategy, FirmwareTargetPlan, HardwareProfileCatalog, HardwareUpdatePlan,
-    VerificationPolicy,
+    ActivationStrategy, FirmwareTargetPlan, FirmwareUpdateStage as ConfiguredFirmwareStage,
+    HardwareProfileCatalog, HardwareUpdatePlan, VerificationPolicy,
 };
+use crate::domain::firmware_target::FirmwareDestination;
+use crate::domain::log_collection::LogCollectionTrigger;
 use crate::domain::node::{
     ExpectedInventoryPolicy, FirmwareActivationMode, FirmwareActivationRequest, FirmwareInfo,
-    FirmwareTarget, FirmwareTaskStatus, FirmwareType, FirmwareUpdateOptions, FirmwareUpdateOutcome,
-    FirmwareUpdateSummary, FirmwareVersionCheckSummary, Node, NodeKind, NodeType, Recoverable,
+    FirmwareResetResource, FirmwareTarget, FirmwareTaskObserver, FirmwareTaskStatus, FirmwareType,
+    FirmwareUpdateOptions, FirmwareUpdateOutcome, FirmwareUpdateSummary,
+    FirmwareVersionCheckSummary, Node, NodeKind, NodeType, PowerState, Recoverable,
     RecoveryBundles, RecoveryProfile,
 };
 use crate::domain::rack::NodeConfig;
+use crate::domain::redfish_path::RedfishPath;
+use crate::log_collector::NvDebug;
 use crate::nodes::NodeInstance;
-use crate::nodes::compute_gb200_nvidia::flint_family_for_target;
+use crate::nodes::compute_gb200_nvidia::{flint_device_family, flint_family_for_target};
 use crate::nodes::compute_gb300_supermicro::{
     SUPERMICRO_BIOS_TARGET, SUPERMICRO_BMC_TARGET, SUPERMICRO_HGX_TARGET, supermicro_bmc_target,
 };
 use crate::nodes::nvfwupd_adapter::{effective_force_update, is_identical_image_rejection};
-use crate::orchestrator::job_lifecycle::{JobError, JobFailure, JobId};
+use crate::orchestrator::job_lifecycle::{JobError, JobFailure};
 use crate::orchestrator::job_tracker::{JobTracker, JobType, RmsJobHandle, job_error_of};
 use crate::persistence::FirmwareObjectStore;
 use crate::utilities::error::{ErrorCode, Result, RmsError};
 use crate::utilities::insert_json_field;
-use librms::protos::rack_manager as rm;
 
-use super::server::{RackManagerServiceImpl, find_node, find_rack};
+use futures::StreamExt;
+use librms::protos::rack_manager as rm;
+use tokio_util::sync::CancellationToken;
 
 mod profile_trace;
 
@@ -121,7 +123,7 @@ async fn sleep_unless_cancelled(duration: Duration, cancel: &CancellationToken) 
 /// cancellation (e.g. graceful shutdown) from a genuine device/poll failure.
 fn firmware_poll_cancelled_error(task_id: &str) -> RmsError {
     RmsError::cancelled(format!(
-        "firmware task {task_id} polling cancelled before completion"
+        "firmware task {task_id} polling cancelled before completion; the device task may continue, so its write outcome remains unverified; check the target and any external AC activation requirements before retrying"
     ))
 }
 
@@ -153,16 +155,20 @@ async fn poll_firmware_task_until_complete<N: Node>(
         options,
         false,
         &CancellationToken::new(),
+        None,
     )
     .await
 }
 
+/// `observer` receives a terminal status refetched after an initial failure;
+/// the caller observes a successful first completion itself.
 async fn poll_firmware_task_until_complete_with_retry_timeout<N: Node>(
     node: &N,
     task_id: &str,
     options: FirmwareTaskPollOptions,
     allow_identical_image_skip: bool,
     cancel: &CancellationToken,
+    observer: Option<FirmwareTaskObserver<'_>>,
 ) -> Result<PolledFirmwareTask> {
     let FirmwareTaskPollOptions {
         timeout,
@@ -176,14 +182,16 @@ async fn poll_firmware_task_until_complete_with_retry_timeout<N: Node>(
         if cancel.is_cancelled() {
             return Err(firmware_poll_cancelled_error(task_id));
         }
+
         tracing::info!(node = %node.id(), interval_secs = interval.as_secs(), timeout_secs = timeout.as_secs(), task_id, "polling firmware task");
-        match node.poll_firmware_task(task_id).await {
+
+        match observe_firmware_task(node, task_id).await {
             Ok(st) if st.completed => {
                 if let Some(error) = terminal_firmware_task_error("firmware task", task_id, &st) {
                     let initial_identical_image = is_identical_image_rejection(&st);
 
                     let (status, error) = refetch_terminal_firmware_task_failure(
-                        node, task_id, st, error, interval, cancel,
+                        node, task_id, st, error, interval, cancel, observer,
                     )
                     .await?;
 
@@ -261,6 +269,7 @@ async fn refetch_terminal_firmware_task_failure<N: Node>(
     initial_error: RmsError,
     interval: Duration,
     cancel: &CancellationToken,
+    observer: Option<FirmwareTaskObserver<'_>>,
 ) -> Result<(FirmwareTaskStatus, RmsError)> {
     let grace = std::cmp::min(interval, TERMINAL_TASK_REFETCH_GRACE);
 
@@ -271,13 +280,18 @@ async fn refetch_terminal_firmware_task_failure<N: Node>(
     let refetched = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Ok((initial_status, initial_error)),
-        result = node.poll_firmware_task(task_id) => result,
+        result = observe_firmware_task(node, task_id) => result,
     };
 
     let Ok(refetched_status) = refetched else {
         // An unreadable second response cannot confirm an identical-image-only rejection.
         return Err(initial_error);
     };
+
+    // Retain confirmed-write evidence even when the original failure is preserved.
+    if let Some(observer) = observer {
+        observer(&refetched_status);
+    }
 
     let Some(refetched_error) =
         terminal_firmware_task_error("firmware task", task_id, &refetched_status)
@@ -303,6 +317,7 @@ async fn refetch_terminal_firmware_task_failure<N: Node>(
 enum FirmwareTargetDisposition {
     Applied {
         summary: Option<FirmwareUpdateSummary>,
+        running_version_confirmed: bool,
     },
     Skipped {
         reason: String,
@@ -315,10 +330,21 @@ enum FirmwareTargetUpdateError {
     Poll(RmsError),
 }
 
+/// Read a task while monitoring; adapters with cleanup restore settings only in `finish`.
+async fn observe_firmware_task<N: Node>(node: &N, task_id: &str) -> Result<FirmwareTaskStatus> {
+    match node.firmware_task_cleanup() {
+        Some(cleanup) => cleanup.poll_before_cleanup(task_id).await,
+        None => node.poll_firmware_task(task_id).await,
+    }
+}
+
 struct FirmwareTaskProgress<'a> {
     tracker: &'a JobTracker,
     job_id: &'a str,
     target: &'a FirmwareTarget,
+    /// Called for each successful terminal task status that confirms a write,
+    /// including one observed by a refetch or by cleanup after polling stopped.
+    on_confirmed_write: Option<&'a mut (dyn FnMut() + Send)>,
 }
 
 /// Builds the per-node firmware update options, wiring the cooperative
@@ -469,7 +495,7 @@ async fn update_firmware_group_with_bmc_recovery<N: Node>(
     targets: &[FirmwareTarget],
     force_update: bool,
     poll_options: FirmwareTaskPollOptions,
-    progress: Option<FirmwareTaskProgress<'_>>,
+    mut progress: Option<FirmwareTaskProgress<'_>>,
     cancel: &CancellationToken,
 ) -> std::result::Result<FirmwareTargetDisposition, FirmwareTargetUpdateError> {
     let inband = node.node_type().supports_flint_inband_firmware()
@@ -523,7 +549,7 @@ async fn update_firmware_group_with_bmc_recovery<N: Node>(
         outcome,
         force_update,
         poll_options,
-        progress,
+        progress.as_mut(),
         cancel,
     )
     .await
@@ -537,7 +563,7 @@ async fn update_firmware_target_with_bmc_recovery<N: Node>(
     target: &FirmwareTarget,
     force_update: bool,
     poll_options: FirmwareTaskPollOptions,
-    progress: Option<FirmwareTaskProgress<'_>>,
+    mut progress: Option<FirmwareTaskProgress<'_>>,
     cancel: &CancellationToken,
 ) -> std::result::Result<FirmwareTargetDisposition, FirmwareTargetUpdateError> {
     match update_firmware_target_until_done_with_progress(
@@ -545,7 +571,7 @@ async fn update_firmware_target_with_bmc_recovery<N: Node>(
         target,
         force_update,
         poll_options,
-        progress,
+        progress.as_mut(),
         cancel,
     )
     .await
@@ -569,7 +595,7 @@ async fn update_firmware_target_with_bmc_recovery<N: Node>(
                         target,
                         force_update,
                         poll_options,
-                        None,
+                        progress.as_mut(),
                         cancel,
                     )
                     .await
@@ -632,7 +658,7 @@ async fn update_firmware_target_until_done_with_progress<N: Node>(
     target: &FirmwareTarget,
     force_update: bool,
     poll_options: FirmwareTaskPollOptions,
-    progress: Option<FirmwareTaskProgress<'_>>,
+    progress: Option<&mut FirmwareTaskProgress<'_>>,
     cancel: &CancellationToken,
 ) -> std::result::Result<FirmwareTargetDisposition, FirmwareTargetUpdateError> {
     if let Some(progress) = progress.as_ref() {
@@ -678,7 +704,7 @@ async fn firmware_update_outcome_until_done<N: Node>(
     outcome: FirmwareUpdateOutcome,
     force_update: bool,
     poll_options: FirmwareTaskPollOptions,
-    progress: Option<FirmwareTaskProgress<'_>>,
+    mut progress: Option<&mut FirmwareTaskProgress<'_>>,
     cancel: &CancellationToken,
 ) -> std::result::Result<FirmwareTargetDisposition, FirmwareTargetUpdateError> {
     match outcome {
@@ -705,34 +731,101 @@ async fn firmware_update_outcome_until_done<N: Node>(
                 &firmware_update_options_for_node(node, cancel),
             );
 
+            // Only a successful terminal status that installed firmware confirms a write.
+            let mut confirmed = false;
+
+            let mut observe = |status: &FirmwareTaskStatus| {
+                if !status.completed
+                    || status.version_match_skipped
+                    || terminal_firmware_task_error("firmware task", &handle.task_id, status)
+                        .is_some()
+                {
+                    return;
+                }
+
+                confirmed = true;
+
+                if let Some(record) = progress
+                    .as_mut()
+                    .and_then(|progress| progress.on_confirmed_write.as_deref_mut())
+                {
+                    record();
+                }
+            };
+
             let poll_result = poll_firmware_task_until_complete_with_retry_timeout(
                 node,
                 &handle.task_id,
                 poll_options,
                 !effective_force,
                 cancel,
+                Some(&mut observe),
             )
             .await;
+
+            if let Ok(PolledFirmwareTask::Completed(status)) = &poll_result {
+                observe(status);
+            }
+
             // Cleanup is deliberately outside the cancellation token. A device
             // task may outlive RMS polling; the adapter decides whether its
             // temporary settings can be restored and reports failures here.
-            let poll_result = finish_firmware_task(node, &handle.task_id, poll_result).await;
+            // Cleanup can still observe completion after polling stopped; record
+            // it before settings are restored while retaining the poll outcome.
+            let poll_result =
+                finish_firmware_task(node, &handle.task_id, poll_result, Some(&mut observe)).await;
+
+            // Cleanup can confirm the write after polling was cancelled. Keep the
+            // cancellation and any cleanup failure, but do not call the write unverified.
+            let poll_result = poll_result.map_err(|error| {
+                let unverified = firmware_poll_cancelled_error(&handle.task_id).message;
+
+                match error.message.strip_prefix(&unverified) {
+                    Some(cleanup) if confirmed => RmsError::cancelled(format!(
+                        "firmware task {} polling cancelled before completion; cleanup confirmed that the firmware was written; check the target and any external AC activation requirements before retrying{cleanup}",
+                        handle.task_id
+                    )),
+                    _ => error,
+                }
+            });
 
             let poll_error = match poll_result {
-                Ok(PolledFirmwareTask::Completed(status)) => {
+                Ok(PolledFirmwareTask::Completed(status)) if !status.version_match_skipped => {
                     debug_assert!(status.completed);
-                    return Ok(FirmwareTargetDisposition::Applied { summary: None });
+
+                    return Ok(FirmwareTargetDisposition::Applied {
+                        summary: None,
+                        running_version_confirmed: false,
+                    });
                 }
-                Ok(PolledFirmwareTask::IdenticalImageRejected(status)) => {
+                Ok(
+                    PolledFirmwareTask::Completed(status)
+                    | PolledFirmwareTask::IdenticalImageRejected(status),
+                ) => {
                     if cancel.is_cancelled() {
                         return Err(FirmwareTargetUpdateError::Poll(
                             firmware_poll_cancelled_error(&handle.task_id),
                         ));
                     }
 
-                    return Ok(FirmwareTargetDisposition::Skipped {
-                        reason: status.message,
-                    });
+                    let reason = if status.version_match_skipped {
+                        tracing::info!(
+                            node_id = %node.id(),
+                            task_id = %handle.task_id,
+                            native_state = %status.state,
+                            native_status = %status.status,
+                            native_message = %status.message,
+                            version_match_skipped = true,
+                            "firmware task skipped because installed versions already match"
+                        );
+
+                        "Firmware already current: installed versions match the requested firmware"
+                            .to_owned()
+                    } else {
+                        status.message
+                    };
+
+                    return Ok(FirmwareTargetDisposition::Skipped { reason });
                 }
                 Err(error) => error,
             };
@@ -767,6 +860,7 @@ async fn firmware_update_outcome_until_done<N: Node>(
 
                 return Ok(FirmwareTargetDisposition::Applied {
                     summary: Some(summary),
+                    running_version_confirmed: true,
                 });
             }
 
@@ -796,6 +890,7 @@ async fn firmware_update_outcome_until_done<N: Node>(
 
                 return Ok(FirmwareTargetDisposition::Applied {
                     summary: Some(summary),
+                    running_version_confirmed: true,
                 });
             }
 
@@ -803,6 +898,7 @@ async fn firmware_update_outcome_until_done<N: Node>(
         }
         FirmwareUpdateOutcome::Completed(summary) => Ok(FirmwareTargetDisposition::Applied {
             summary: Some(summary),
+            running_version_confirmed: false,
         }),
         FirmwareUpdateOutcome::Skipped { reason } => {
             Ok(FirmwareTargetDisposition::Skipped { reason })
@@ -810,11 +906,17 @@ async fn firmware_update_outcome_until_done<N: Node>(
     }
 }
 
-async fn finish_firmware_task<N: Node, T>(node: &N, task_id: &str, result: Result<T>) -> Result<T> {
+async fn finish_firmware_task<N: Node, T>(
+    node: &N,
+    task_id: &str,
+    result: Result<T>,
+    observer: Option<FirmwareTaskObserver<'_>>,
+) -> Result<T> {
     let Some(cleanup) = node.firmware_task_cleanup() else {
         return result;
     };
-    match (result, cleanup.finish(task_id).await) {
+
+    match (result, cleanup.finish(task_id, observer).await) {
         (result, Ok(())) => result,
         // The firmware is already applied; failing here would skip activation.
         // The adapter keeps the pending setting and retries before its next upload.
@@ -1083,7 +1185,7 @@ fn firmware_target_result_json(
     }
 
     match disposition {
-        FirmwareTargetDisposition::Applied { summary } => {
+        FirmwareTargetDisposition::Applied { summary, .. } => {
             insert_json_field(&mut result, "status", serde_json::json!("completed"));
             if let Some(summary) = summary {
                 insert_json_field(
@@ -1181,6 +1283,10 @@ fn activation_mode_for_type_and_strategy(
                 node_type.as_str()
             )))
         }
+        // Profile validation admits these only as target activation requirements.
+        Some(_) => Err(RmsError::failed_precondition(
+            "target activation requirements cannot be used as stage strategies",
+        )),
         None => activation_mode_for_type(node_type),
     }
 }
@@ -1193,7 +1299,8 @@ fn activation_mode_for_type(node_type: NodeType) -> Result<FirmwareActivationMod
         | NodeType::ComputeGb300Nvidia
         | NodeType::ComputeGb300Lenovo
         | NodeType::ComputeGb300Supermicro
-        | NodeType::ComputeVrnvl72Nvidia => Ok(FirmwareActivationMode::FullGb200Compute),
+        | NodeType::ComputeVrnvl72Nvidia
+        | NodeType::ComputeLp30Nvidia => Ok(FirmwareActivationMode::FullGb200Compute),
         NodeType::SwitchGb200Nvidia
         | NodeType::SwitchGb300Nvidia
         | NodeType::SwitchVrnvl72Nvidia => Ok(FirmwareActivationMode::SwitchPowerCycle),
@@ -1218,6 +1325,7 @@ fn node_supports_post_activation_version_check<N: Node>(node: &N) -> bool {
             | NodeType::ComputeGb300Lenovo
             | NodeType::ComputeGb300Supermicro
             | NodeType::ComputeVrnvl72Nvidia
+            | NodeType::ComputeLp30Nvidia
             | NodeType::SwitchGb200Nvidia
             | NodeType::SwitchGb300Nvidia
             | NodeType::SwitchVrnvl72Nvidia
@@ -1260,12 +1368,17 @@ async fn post_activation_version_check<N: Node>(
     targets: &[FirmwareTarget],
     cancel: &CancellationToken,
 ) -> Result<Option<FirmwareVersionCheckSummary>> {
-    post_activation_version_check_with_policy(node, targets, cancel, None).await
+    post_activation_version_check_with_policy(node, targets, &[], cancel, None).await
 }
 
+/// Verify activated targets, excluding `pending_activation` from version evidence.
+///
+/// A check that loses a target or destination to that scoping reports `unverified`
+/// with a `coverage_note`; readiness checks run even if only pending targets remain.
 async fn post_activation_version_check_with_policy<N: Node>(
     node: &N,
     targets: &[FirmwareTarget],
+    pending_activation: &[FirmwareTarget],
     cancel: &CancellationToken,
     verification: Option<VerificationPolicy>,
 ) -> Result<Option<FirmwareVersionCheckSummary>> {
@@ -1277,7 +1390,8 @@ async fn post_activation_version_check_with_policy<N: Node>(
         return Ok(None);
     }
 
-    if targets.iter().all(|target| target.firmware_file.is_empty()) {
+    if pending_activation.is_empty() && targets.iter().all(|target| target.firmware_file.is_empty())
+    {
         return Ok(None);
     }
 
@@ -1291,20 +1405,178 @@ async fn post_activation_version_check_with_policy<N: Node>(
         return Err(post_activation_version_check_cancelled_error());
     }
 
-    let summary =
-        verify_firmware_package_versions_after_activation(node, targets, cancel, verification)
-            .await?;
-    if !summary.matched {
-        return Err(RmsError::internal(format!(
-            "post-activation firmware version check failed: {}",
-            version_check_mismatch_summary(&summary.details)
-        )));
+    // With pending work, a target without a package has no version to check and
+    // no coverage to lose.
+    let packaged: Vec<_> = targets
+        .iter()
+        .filter(|target| pending_activation.is_empty() || !target.firmware_file.is_empty())
+        .cloned()
+        .collect();
+
+    let targets = packaged.as_slice();
+
+    // A platform can name the member that a pending target without a destination updates.
+    let pending_activation: Vec<_> = pending_activation
+        .iter()
+        .map(|target| {
+            let mut target = target.clone();
+
+            if let (Some(path), Some(resolved)) = (
+                node.implicit_firmware_inventory(&target),
+                target.resolution.as_mut(),
+            ) {
+                resolved.destination = FirmwareDestination::Redfish(path);
+            }
+
+            target
+        })
+        .collect();
+
+    let scoped_targets;
+
+    let targets_to_check = if pending_activation.is_empty() {
+        targets
+    } else {
+        scoped_targets = scope_post_activation_targets(targets, &pending_activation);
+        &scoped_targets
+    };
+
+    let mut summary = if targets_to_check.is_empty() {
+        None
+    } else {
+        let summary = verify_firmware_package_versions_after_activation(
+            node,
+            targets_to_check,
+            cancel,
+            verification,
+        )
+        .await?;
+
+        if !summary.matched {
+            return Err(RmsError::internal(format!(
+                "post-activation firmware version check failed: {}",
+                version_check_mismatch_summary(&summary.details)
+            )));
+        }
+
+        Some(summary)
+    };
+
+    // Scoping can trim a multipart destination without dropping its target, so
+    // compare resolved destinations as well as the target count.
+    let destination_count = |targets: &[FirmwareTarget]| {
+        targets
+            .iter()
+            .map(|target| firmware_target_paths(target).len())
+            .sum::<usize>()
+    };
+
+    let coverage_note = if targets_to_check.len() < targets.len() {
+        Some("package-wide verification could not isolate a target pending activation")
+    } else if destination_count(targets_to_check) < destination_count(targets) {
+        Some("verification excluded a destination affected by pending activation")
+    } else {
+        None
+    };
+
+    if let Some(coverage_note) = coverage_note {
+        let summary = summary.get_or_insert_with(|| FirmwareVersionCheckSummary {
+            matched: true,
+            details: serde_json::json!({"components": [], "mismatches": []}),
+        });
+
+        for (field, value) in [
+            ("status", serde_json::json!("unverified")),
+            ("all_targets_matched", serde_json::json!(false)),
+            ("coverage_note", serde_json::json!(coverage_note)),
+        ] {
+            insert_json_field(&mut summary.details, field, value);
+        }
     }
 
     wait_for_management_api(|| node.verify_management_api_reachable(), cancel).await?;
     wait_for_system_ready(|| node.verify_system_ready(), cancel, verification).await?;
 
-    Ok(Some(summary))
+    Ok(summary)
+}
+
+/// Resolved device destinations can name inventory members or broader upload scopes.
+fn firmware_target_paths(target: &FirmwareTarget) -> &[RedfishPath] {
+    match target
+        .resolution
+        .as_ref()
+        .map(|resolved| &resolved.destination)
+    {
+        Some(FirmwareDestination::Redfish(path)) => std::slice::from_ref(path),
+        Some(FirmwareDestination::Multipart(paths)) => paths,
+        Some(FirmwareDestination::DriverDefault) | None => &[],
+    }
+}
+
+fn is_firmware_inventory_path(path: &RedfishPath) -> bool {
+    path.as_str()
+        .to_ascii_lowercase()
+        .contains("/updateservice/firmwareinventory/")
+}
+
+fn has_explicit_inventory_scope(target: &FirmwareTarget) -> bool {
+    let paths = firmware_target_paths(target);
+    !paths.is_empty() && paths.iter().all(is_firmware_inventory_path)
+}
+
+/// Exclude pending inventory members before the node derives its verification verdict.
+///
+/// An opaque pending destination cannot be separated from a package-wide check, so
+/// only explicit inventory members remain; their copies carry the pending members.
+fn scope_post_activation_targets(
+    targets: &[FirmwareTarget],
+    pending: &[FirmwareTarget],
+) -> Vec<FirmwareTarget> {
+    let opaque_pending = pending
+        .iter()
+        .any(|target| !has_explicit_inventory_scope(target));
+
+    let excluded: Arc<[_]> = pending
+        .iter()
+        .flat_map(firmware_target_paths)
+        .filter(|path| is_firmware_inventory_path(path))
+        .cloned()
+        .collect();
+
+    let can_verify = |candidate: &RedfishPath| {
+        (!opaque_pending || is_firmware_inventory_path(candidate))
+            && !excluded.iter().any(|pending_path| {
+                candidate
+                    .trim_end_matches('/')
+                    .eq_ignore_ascii_case(pending_path.trim_end_matches('/'))
+            })
+    };
+
+    targets
+        .iter()
+        .filter(|target| !opaque_pending || !firmware_target_paths(target).is_empty())
+        .filter_map(|target| {
+            let mut target = target.clone();
+
+            if let Some(resolved) = target.resolution.as_mut() {
+                match &mut resolved.destination {
+                    FirmwareDestination::Redfish(path) if !can_verify(path) => return None,
+                    FirmwareDestination::Multipart(paths) if !paths.is_empty() => {
+                        paths.retain(can_verify);
+
+                        if paths.is_empty() {
+                            return None;
+                        }
+                    }
+                    _ => {}
+                }
+
+                resolved.post_activation_excluded_inventory = Arc::clone(&excluded);
+            }
+
+            Some(target)
+        })
+        .collect()
 }
 
 /// Attempt count and retry interval of a post-activation poll: the stage's
@@ -1841,7 +2113,7 @@ fn firmware_type_to_int(ft: FirmwareType) -> i32 {
 /// requiring the final canonical path to stay under the RMS firmware directory.
 ///
 /// This is the "bring-your-own-files" path used by the direct firmware RPCs
-/// (`UpdateFirmware`, `BatchUpdateFirmware`, `PushSwitchFirmware`, and direct
+/// (`BatchUpdateFirmware`, `PushSwitchFirmware`, and direct
 /// `ApplySwitchSystemImage`), where the caller stages files into `--firmware-dir`
 /// itself rather than having RMS download them from a firmware manifest.
 ///
@@ -1892,41 +2164,6 @@ pub(crate) fn resolve_firmware_file(
             firmware_dir.display()
         ))
     }
-}
-
-// Resolve firmware paths to canonical files under the RMS firmware directory.
-fn build_firmware_targets(
-    r: &rm::UpdateFirmwareRequest,
-    firmware_dir: &Path,
-    node_type: NodeType,
-) -> std::result::Result<Vec<FirmwareTarget>, String> {
-    let mut targets = Vec::new();
-
-    if !r.firmware_targets.is_empty() {
-        for ft in &r.firmware_targets {
-            validate_firmware_target_entry(ft)?;
-            let path = resolve_firmware_file(&ft.filename, firmware_dir)
-                .map_err(|e| format!("{e} (component: {})", ft.target))?;
-            targets.push(FirmwareTarget {
-                component: firmware_target_component_for_node_type(node_type, &ft.target),
-                firmware_file: path.to_string_lossy().into_owned(),
-                expected_version: None,
-                resolution: None,
-                linkx_policy: None,
-            });
-        }
-    } else if !r.filename.is_empty() {
-        let path = resolve_firmware_file(&r.filename, firmware_dir)?;
-        targets.push(FirmwareTarget {
-            component: firmware_target_component_for_node_type(node_type, &r.target),
-            firmware_file: path.to_string_lossy().into_owned(),
-            expected_version: None,
-            resolution: None,
-            linkx_policy: None,
-        });
-    }
-
-    Ok(targets)
 }
 
 // Build FirmwareTargets from proto entries, resolving relative
@@ -2070,24 +2307,6 @@ pub(crate) struct RecoveryDispatch {
 }
 
 impl RackManagerServiceImpl {
-    async fn prepare_firmware_node_for_job(
-        &self,
-        job: &RmsJobHandle,
-        node: &NodeInstance,
-    ) -> std::result::Result<(), (&'static str, JobFailure)> {
-        self.initialize_nvue_client(node.nvue_client(), None)
-            .await
-            .map_err(|error| {
-                (
-                    "nvue_setup",
-                    JobFailure::new(firmware_update_job_error(&error), error.message),
-                )
-            })?;
-
-        self.admit_firmware_node_for_job(job, node)
-            .map_err(|failure| ("scope_admission", failure))
-    }
-
     /// Reserves configured switch identities before dispatch without device I/O.
     /// The firmware worker adds physical identity when NVUE can report it.
     pub(crate) fn admit_firmware_node_for_job(
@@ -2158,6 +2377,7 @@ pub(crate) fn spawn_firmware_update_job<N: Node + Send + Sync + 'static>(
         recovery,
         None,
         None,
+        NvDebug::default(),
     );
 }
 
@@ -2185,6 +2405,7 @@ pub(crate) fn spawn_firmware_object_update_job<N: Node + Send + Sync + 'static>(
         recovery,
         None,
         None,
+        NvDebug::default(),
     );
 }
 
@@ -2197,6 +2418,7 @@ pub(crate) fn spawn_firmware_object_update_job<N: Node + Send + Sync + 'static>(
 /// (every watched component Health == "OK", or no flash) is a separate
 /// change. Until it lands, non-recovery unhealthy readings enter the
 /// update path unchanged.
+#[allow(clippy::too_many_arguments)] // the flow's six inputs, then the job and nvdebug
 async fn dispatch_compute_oob_recovery(
     node: &dyn Node,
     recovery: &dyn Recoverable,
@@ -2204,8 +2426,19 @@ async fn dispatch_compute_oob_recovery(
     firmware_objects: &dyn FirmwareObjectStore,
     firmware_dir: &Path,
     artifact_require_sha256: bool,
-    cancel: &CancellationToken,
+    job: &RmsJobHandle,
+    nvdebug: &NvDebug,
 ) -> Result<()> {
+    let cancel = job.cancellation_token();
+
+    // A cancel already pending ends the job before the detection read and
+    // the bundle resolution. The flow's own checks start at its first stage.
+    if cancel.is_cancelled() {
+        return Err(RmsError::cancelled(
+            "firmware update job cancelled before recovery detection",
+        ));
+    }
+
     // An unreadable inventory maps to an empty one by policy: detection is
     // fail-open. An empty inventory shows no recovery signature, so the
     // update proceeds as it did before detection existed and fails on its
@@ -2265,7 +2498,20 @@ async fn dispatch_compute_oob_recovery(
             resolved?
         }
     };
-    recovery.recover(&in_recovery, bundles, cancel).await
+
+    let collector = nvdebug.collector_for(job, LogCollectionTrigger::ComponentInRecovery);
+    job.add_log_collection(node.collect_logs(&collector).await);
+
+    // The collection runs for minutes. Same rule as the reads above: the
+    // flow's own checks start at its first stage, and this is the one before.
+    if cancel.is_cancelled() {
+        return Err(RmsError::cancelled(
+            "recovery flow cancelled during log collection",
+        ));
+    }
+    job.progress("Recovering components in recovery state");
+
+    recovery.recover(&in_recovery, bundles, &cancel).await
 }
 
 #[allow(clippy::too_many_arguments)] // the three policy flags are the update request's own shape
@@ -2281,6 +2527,7 @@ fn spawn_firmware_update_job_with_policy<N: Node + Send + Sync + 'static>(
     recovery: RecoveryDispatch,
     profile: Option<Arc<HardwareUpdatePlan>>,
     switch_admission: Option<(RackManagerServiceImpl, nvue_client::SharedClient)>,
+    nvdebug: NvDebug,
 ) {
     let job_handle =
         profile_trace::trace_firmware_job(job_handle, Some(node.node_type()), profile.as_deref());
@@ -2299,7 +2546,7 @@ fn spawn_firmware_update_job_with_policy<N: Node + Send + Sync + 'static>(
     } = recovery;
     let progress_tracker = tracker.clone();
     tracker
-        .spawn_job(job_handle, move |job| async move {
+        .spawn_job(job_handle, move |mut job| async move {
             job.progress("Starting firmware update");
             let job_id = job.id().to_string();
             // Cooperative cancellation token, checked at each workflow boundary
@@ -2356,52 +2603,6 @@ fn spawn_firmware_update_job_with_policy<N: Node + Send + Sync + 'static>(
                 }
             }
 
-            if let Some(recovery) = node.recovery() {
-                // A cancel already pending ends the job before the detection
-                // read and the bundle resolution. The flow's own checks start
-                // at its first stage.
-                if cancel.is_cancelled() {
-                    fail_tracked_firmware_job(
-                        job,
-                        "cancelled",
-                        None,
-                        JobError::Other,
-                        "firmware update job cancelled before recovery detection",
-                    );
-                    return;
-                }
-                if let Err(error) = dispatch_compute_oob_recovery(
-                    node.as_ref(),
-                    recovery,
-                    source,
-                    firmware_objects.as_ref(),
-                    &firmware_dir,
-                    artifact_require_sha256,
-                    &cancel,
-                )
-                .await
-                {
-                    if error.code == ErrorCode::Cancelled {
-                        fail_tracked_firmware_job(
-                            job,
-                            "cancelled",
-                            None,
-                            JobError::Other,
-                            &error.message,
-                        );
-                        return;
-                    }
-                    fail_tracked_firmware_job(
-                        job,
-                        "recovery",
-                        None,
-                        firmware_update_job_error(&error),
-                        &format!("compute OOB recovery: {}", error.message),
-                    );
-                    return;
-                }
-            }
-
             let stages = match firmware_update_stages_with_profile_policy(
                 node.node_type(),
                 &targets,
@@ -2417,6 +2618,55 @@ fn spawn_firmware_update_job_with_policy<N: Node + Send + Sync + 'static>(
                 }
             };
 
+            // Check every selected requirement before recovery can write firmware.
+            if stages.iter().any(|stage| stage.require_host_power_on)
+                && let Err(error) = firmware_host_power_preflight(node.as_ref(), &cancel).await
+            {
+                let (phase, job_error) = match error.code {
+                    ErrorCode::Cancelled => ("cancelled", JobError::Other),
+                    _ => ("preflight", firmware_update_job_error(&error)),
+                };
+
+                fail_tracked_firmware_job(job, phase, None, job_error, &error.message);
+
+                return;
+            }
+
+            if let Some(recovery) = node.recovery()
+                && let Err(error) = dispatch_compute_oob_recovery(
+                    node.as_ref(),
+                    recovery,
+                    source,
+                    firmware_objects.as_ref(),
+                    &firmware_dir,
+                    artifact_require_sha256,
+                    &job,
+                    &nvdebug,
+                )
+                .await
+            {
+                if error.code == ErrorCode::Cancelled {
+                    fail_tracked_firmware_job(
+                        job,
+                        "cancelled",
+                        None,
+                        JobError::Other,
+                        &error.message,
+                    );
+                    return;
+                }
+                let collector = nvdebug.collector_for(&job, LogCollectionTrigger::StepFailed);
+                job.add_log_collection(node.collect_logs(&collector).await);
+                fail_tracked_firmware_job(
+                    job,
+                    "recovery",
+                    None,
+                    firmware_update_job_error(&error),
+                    &format!("compute OOB recovery: {}", error.message),
+                );
+                return;
+            }
+
             let targets: Vec<_> = stages
                 .iter()
                 .flat_map(|stage| stage.targets.iter().cloned())
@@ -2431,6 +2681,8 @@ fn spawn_firmware_update_job_with_policy<N: Node + Send + Sync + 'static>(
             {
                 Ok(summary) => summary,
                 Err(error) => {
+                    let collector = nvdebug.collector_for(&job, LogCollectionTrigger::StepFailed);
+                    job.add_log_collection(node.collect_logs(&collector).await);
                     fail_tracked_firmware_job(
                         job,
                         "pre_update_version_check",
@@ -2445,12 +2697,27 @@ fn spawn_firmware_update_job_with_policy<N: Node + Send + Sync + 'static>(
                 summary.matched && summary.details["all_targets_matched"] == true
             });
 
+            let mut pending_activation = Vec::new();
             let mut skipped = 0usize;
             let mut target_results = Vec::new();
             let mut completed_targets = 0usize;
             let mut activation_count = 0usize;
             let mut post_activation_checks = Vec::new();
             for (stage_index, stage) in stages.iter().enumerate() {
+                // Recovery or a preceding stage may have changed host power.
+                if stage.require_host_power_on
+                    && let Err(error) = firmware_host_power_preflight(node.as_ref(), &cancel).await
+                {
+                    let (phase, job_error) = match error.code {
+                        ErrorCode::Cancelled => ("cancelled", JobError::Other),
+                        _ => ("preflight", firmware_update_job_error(&error)),
+                    };
+
+                    fail_tracked_firmware_job(job, phase, None, job_error, &error.message);
+
+                    return;
+                }
+
                 let mut stage_applied_targets = Vec::new();
                 let groups = firmware_update_groups(node.node_type(), &stage.targets);
                 for group in &groups {
@@ -2479,7 +2746,19 @@ fn spawn_firmware_update_job_with_policy<N: Node + Send + Sync + 'static>(
                             targets.len(),
                             firmware_target_label(target)
                         ));
-                        update_firmware_group_with_bmc_recovery(
+
+                        // Attach external AC work when a write is confirmed, before the
+                        // next await, so every later terminal result carries it.
+                        let mut pending = stage.pending_external_activation(group);
+
+                        let mut record = || {
+                            if !pending.is_empty() {
+                                pending_activation.append(&mut pending);
+                                job.extend_result_metadata(pending_activation_metadata(&pending_activation));
+                            }
+                        };
+
+                        let disposition = update_firmware_group_with_bmc_recovery(
                             node.as_ref(),
                             group,
                             force_update,
@@ -2488,10 +2767,24 @@ fn spawn_firmware_update_job_with_policy<N: Node + Send + Sync + 'static>(
                                 tracker: progress_tracker.as_ref(),
                                 job_id: &job_id,
                                 target,
+                                on_confirmed_write: Some(&mut record),
                             }),
                             &cancel,
                         )
-                        .await
+                        .await;
+
+                        // Direct and recovered outcomes may not have observed a terminal task.
+                        if matches!(
+                            &disposition,
+                            Ok(FirmwareTargetDisposition::Applied {
+                                running_version_confirmed: false,
+                                ..
+                            })
+                        ) {
+                            record();
+                        }
+
+                        disposition
                     };
 
                     match disposition {
@@ -2523,6 +2816,8 @@ fn spawn_firmware_update_job_with_policy<N: Node + Send + Sync + 'static>(
                                 firmware_target_label(target),
                                 e.message
                             );
+                            let collector = nvdebug.collector_for(&job, LogCollectionTrigger::StepFailed);
+                            job.add_log_collection(node.collect_logs(&collector).await);
                             fail_tracked_firmware_job(
                                 job,
                                 "update",
@@ -2538,6 +2833,8 @@ fn spawn_firmware_update_job_with_policy<N: Node + Send + Sync + 'static>(
                                 firmware_target_label(target),
                                 e.message
                             );
+                            let collector = nvdebug.collector_for(&job, LogCollectionTrigger::StepFailed);
+                            job.add_log_collection(node.collect_logs(&collector).await);
                             fail_tracked_firmware_job(
                                 job,
                                 "poll",
@@ -2551,19 +2848,23 @@ fn spawn_firmware_update_job_with_policy<N: Node + Send + Sync + 'static>(
                     completed_targets += group.len();
                 }
 
-                if let Some(activation_mode) = stage.activation.clone()
-                    && !stage_applied_targets.is_empty()
-                {
-                    if cancel.is_cancelled() {
+                // Planning resolved every selected requirement; confirmed writes choose them.
+                let activation_modes = match stage.activation_for_targets(&stage_applied_targets) {
+                    Ok(modes) => modes,
+                    Err(error) => {
                         fail_tracked_firmware_job(
                             job,
-                            "cancelled",
+                            "planning",
                             None,
-                            JobError::Other,
-                            "firmware update job cancelled before activation",
+                            JobError::InvalidArgument,
+                            &error.message,
                         );
+
                         return;
                     }
+                };
+
+                if !activation_modes.is_empty() {
                     if stages.len() == 1 {
                         job.progress("Activating firmware");
                     } else {
@@ -2573,30 +2874,100 @@ fn spawn_firmware_update_job_with_policy<N: Node + Send + Sync + 'static>(
                             stages.len()
                         ));
                     }
-                    if let Err(e) =
-                        activate_firmware_with_mode(node.as_ref(), &cancel, activation_mode).await
-                    {
-                        let message =
-                            format!("Firmware flashed but activation failed: {}", e.message);
-                        fail_tracked_firmware_job(
-                            job,
-                            "activation",
-                            None,
-                            JobError::Other,
-                            &message,
-                        );
-                        return;
+
+                    // A stop between resets leaves the tray partly activated, so a
+                    // sequence names each reset's outcome in profile terms.
+                    let resets = activation_modes
+                        .iter()
+                        .map(|mode| match mode {
+                            FirmwareActivationMode::ResourceReset(FirmwareResetResource::Manager) => {
+                                "bmc_reset"
+                            }
+                            FirmwareActivationMode::ResourceReset(FirmwareResetResource::System) => {
+                                "system_power_cycle"
+                            }
+                            FirmwareActivationMode::FullGb200Compute => "full_compute_power_cycle",
+                            _ => "activation",
+                        })
+                        .collect::<Vec<_>>();
+
+                    let sequence = |position: usize, outcome: &str| {
+                        if resets.len() < 2 {
+                            return String::new();
+                        }
+
+                        let steps = resets
+                            .iter()
+                            .enumerate()
+                            .map(|(index, reset)| match index.cmp(&position) {
+                                Ordering::Less => format!("{reset} completed"),
+                                Ordering::Equal => format!("{reset} {outcome}"),
+                                Ordering::Greater => format!("{reset} not run"),
+                            })
+                            .collect::<Vec<_>>();
+
+                        format!(" (resets: {})", steps.join(", "))
+                    };
+
+                    for (position, activation_mode) in activation_modes.into_iter().enumerate() {
+                        if cancel.is_cancelled() {
+                            let message = format!(
+                                "firmware update job cancelled before activation{}",
+                                sequence(position, "not run")
+                            );
+
+                            fail_tracked_firmware_job(job, "cancelled", None, JobError::Other, &message);
+
+                            return;
+                        }
+
+                        if let Err(error) =
+                            activate_firmware_with_mode(node.as_ref(), &cancel, activation_mode).await
+                        {
+                            // A cancelled reset is not a device failure, so skip log collection.
+                            let (phase, outcome) = if error.code == ErrorCode::Cancelled {
+                                ("cancelled", "cancelled")
+                            } else {
+                                let collector = nvdebug.collector_for(&job, LogCollectionTrigger::StepFailed);
+                                job.add_log_collection(node.collect_logs(&collector).await);
+                                ("activation", "failed")
+                            };
+
+                            let message = format!(
+                                "Firmware flashed but activation failed: {}{}",
+                                error.message,
+                                sequence(position, outcome)
+                            );
+
+                            fail_tracked_firmware_job(job, phase, None, JobError::Other, &message);
+
+                            return;
+                        }
+
+                        activation_count += 1;
                     }
-                    activation_count += 1;
 
                     let Some(verification) = stage.verification else {
                         continue;
                     };
 
-                    job.progress("Verifying activated firmware versions and system readiness");
+                    // Targets awaiting external AC still run their previous firmware.
+                    let verifiable_targets: Vec<_> = stage_applied_targets
+                        .iter()
+                        .filter(|target| !pending_activation.contains(target))
+                        .cloned()
+                        .collect();
+
+                    if verifiable_targets.is_empty() {
+                        job.progress("Waiting for system readiness after automatic activation");
+                    } else {
+                        job.progress("Verifying activated firmware versions and system readiness");
+                    }
+
                     match post_activation_version_check_with_policy(
                         node.as_ref(),
-                        &stage_applied_targets,
+                        &verifiable_targets,
+                        &pending_activation,
                         &cancel,
                         Some(verification),
                     )
@@ -2608,6 +2979,8 @@ fn spawn_firmware_update_job_with_policy<N: Node + Send + Sync + 'static>(
                             }
                         }
                         Err(e) => {
+                            let collector = nvdebug.collector_for(&job, LogCollectionTrigger::StepFailed);
+                            job.add_log_collection(node.collect_logs(&collector).await);
                             fail_tracked_firmware_job(
                                 job,
                                 "post_activation_version_check",
@@ -2621,7 +2994,39 @@ fn spawn_firmware_update_job_with_policy<N: Node + Send + Sync + 'static>(
                 }
             }
 
+            // A stage without a reset has no later cancellation check.
+            if cancel.is_cancelled() {
+                fail_tracked_firmware_job(
+                    job,
+                    "cancelled",
+                    None,
+                    JobError::Other,
+                    "firmware update job cancelled after its final target group",
+                );
+
+                return;
+            }
+
             let all_skipped = skipped == targets.len();
+            // Record incomplete verification once so the parent job uses the same result.
+            // Inventory components not covered by the selected firmware images can also
+            // be marked "unverified"; that alone does not make this update unverified.
+            let post_activation_versions_unverified = post_activation_checks.iter().any(|check| {
+                check.get("status").and_then(serde_json::Value::as_str) == Some("unverified")
+                    || check
+                        .get("package_parse_errors")
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|errors| !errors.is_empty())
+            });
+
+            let description = if !pending_activation.is_empty() {
+                "Completed; external AC activation and running firmware verification remain pending"
+            } else if post_activation_versions_unverified {
+                "Completed; installed firmware versions remain unverified after activation"
+            } else {
+                "Completed"
+            };
+
             let post_activation_check = match post_activation_checks.len() {
                 0 => None,
                 1 => post_activation_checks.pop(),
@@ -2639,7 +3044,10 @@ fn spawn_firmware_update_job_with_policy<N: Node + Send + Sync + 'static>(
                 }),
                 "pre_update_version_check": pre_update_check.map(|summary| summary.details),
                 "post_activation_version_check": post_activation_check,
-                "status": if all_skipped {
+                "post_activation_versions_unverified": post_activation_versions_unverified,
+                "status": if !pending_activation.is_empty() {
+                    "pending_activation".to_owned()
+                } else if all_skipped {
                     "already_up_to_date".to_owned()
                 } else {
                     "completed".to_owned()
@@ -2652,7 +3060,8 @@ fn spawn_firmware_update_job_with_policy<N: Node + Send + Sync + 'static>(
                     serde_json::json!(activation_count),
                 );
             }
-            job.complete("Completed", result.to_string());
+
+            job.complete(description, result.to_string());
         })
         .detach();
 }
@@ -2793,12 +3202,26 @@ fn firmware_update_stages_with_policy(
     Ok(stages)
 }
 
+/// Activation at a stage boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StageActivation {
+    /// One mode, or none, after any confirmed write in the stage.
+    Legacy(Option<FirmwareActivationMode>),
+
+    /// The declared requirements of the targets actually written.
+    PerTarget {
+        policy: ConfiguredFirmwareStage,
+        automatic: bool,
+    },
+}
+
 /// All decisions needed by execution; the executor never reinterprets a profile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ExecutableFirmwareStage {
     targets: Vec<FirmwareTarget>,
-    activation: Option<FirmwareActivationMode>,
+    activation: StageActivation,
     verification: Option<VerificationPolicy>,
+    require_host_power_on: bool,
 }
 
 impl ExecutableFirmwareStage {
@@ -2813,16 +3236,169 @@ impl ExecutableFirmwareStage {
         let activation = activate
             .then(|| activation_mode_for_type_and_strategy(node_type, strategy))
             .transpose()?;
-        let verification = (activation.is_some()
-            && node_type.kind() != NodeKind::Powershelf
-            && verification.enabled())
-        .then_some(verification);
-        Ok(Self {
+
+        Ok(Self::with_activation(
+            node_type,
+            targets,
+            StageActivation::Legacy(activation),
+            verification,
+        ))
+    }
+
+    /// Verify only a stage that activates automatically, as before per-target policy.
+    fn with_activation(
+        node_type: NodeType,
+        targets: Vec<FirmwareTarget>,
+        activation: StageActivation,
+        verification: VerificationPolicy,
+    ) -> Self {
+        let automatic = match &activation {
+            StageActivation::Legacy(mode) => mode.is_some(),
+            StageActivation::PerTarget { automatic, .. } => *automatic,
+        };
+
+        let verification =
+            (automatic && node_type.kind() != NodeKind::Powershelf && verification.enabled())
+                .then_some(verification);
+
+        Self {
             targets,
             activation,
             verification,
-        })
+            require_host_power_on: false,
+        }
     }
+
+    /// Select the activation for confirmed writes in execution order.
+    ///
+    /// A per-target stage runs only the declared requirements of `applied`
+    /// targets; a legacy stage keeps its single mode.
+    fn activation_for_targets(
+        &self,
+        applied: &[FirmwareTarget],
+    ) -> Result<Vec<FirmwareActivationMode>> {
+        if applied.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let policy = match &self.activation {
+            StageActivation::Legacy(mode) => return Ok(mode.clone().into_iter().collect()),
+            StageActivation::PerTarget {
+                automatic: false, ..
+            } => return Ok(Vec::new()),
+            StageActivation::PerTarget {
+                policy,
+                automatic: true,
+            } => policy,
+        };
+
+        let ids = applied
+            .iter()
+            .map(|target| {
+                target
+                    .resolution
+                    .as_ref()
+                    .map(|resolution| resolution.profile_target_id.as_str())
+                    .ok_or_else(|| {
+                        RmsError::invalid_argument(
+                            "component activation requires a resolved profile target",
+                        )
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let requirements = policy
+            .activation_requirements_for_targets(&ids)
+            .map_err(|error| RmsError::invalid_argument(error.to_string()))?
+            .ok_or_else(|| {
+                RmsError::invalid_argument("component activation requirements are missing")
+            })?;
+
+        // External AC is operator work reported with the result, not an RMS reset.
+        Ok(requirements
+            .into_iter()
+            .filter_map(|requirement| match requirement {
+                ActivationStrategy::BmcReset => Some(FirmwareActivationMode::ResourceReset(
+                    FirmwareResetResource::Manager,
+                )),
+                ActivationStrategy::FullComputePowerCycle => {
+                    Some(FirmwareActivationMode::FullGb200Compute)
+                }
+                ActivationStrategy::SystemPowerCycle => Some(
+                    FirmwareActivationMode::ResourceReset(FirmwareResetResource::System),
+                ),
+                ActivationStrategy::ExternalAcCycle => None,
+            })
+            .collect())
+    }
+
+    /// Select written targets that still require an operator's external AC cycle.
+    ///
+    /// This applies even when automatic activation is disabled, because the
+    /// requirement describes the written firmware, not an RMS operation.
+    fn pending_external_activation(&self, applied: &[FirmwareTarget]) -> Vec<FirmwareTarget> {
+        let StageActivation::PerTarget { policy, .. } = &self.activation else {
+            return Vec::new();
+        };
+
+        applied
+            .iter()
+            .filter(|target| {
+                let id = target
+                    .resolution
+                    .as_ref()
+                    .map(|resolution| resolution.profile_target_id.as_str());
+
+                policy.targets().iter().any(|configured| {
+                    Some(configured.id()) == id
+                        && configured
+                            .activation_requirements()
+                            .is_some_and(|requirements| {
+                                requirements.contains(&ActivationStrategy::ExternalAcCycle)
+                            })
+                })
+            })
+            .cloned()
+            .collect()
+    }
+}
+
+/// Describe confirmed writes that await the operator's external AC cycle.
+///
+/// The executor attaches this to the job before its next await, so success,
+/// failure, cancellation, and shutdown results all carry the instructions.
+fn pending_activation_metadata(
+    targets: &[FirmwareTarget],
+) -> serde_json::Map<String, serde_json::Value> {
+    let affected = targets
+        .iter()
+        .map(|target| {
+            serde_json::json!({
+                "component": target.component,
+                "target": firmware_target_label(target),
+                "request_targets": firmware_target_paths(target).iter().map(RedfishPath::as_str).collect::<Vec<_>>(),
+                "firmware_file": target.firmware_file,
+                "requirement": "external_ac_cycle",
+                "activation_status": "pending_external_ac_cycle",
+                "verification_status": "pending_activation",
+            })
+        })
+        .collect::<Vec<_>>();
+
+    serde_json::Map::from_iter([
+        ("activated".to_owned(), serde_json::Value::Bool(false)),
+        (
+            "activation_status".to_owned(),
+            serde_json::json!("pending_external_ac_cycle"),
+        ),
+        ("pending_activation".to_owned(), serde_json::json!(affected)),
+        (
+            "operator_instructions".to_owned(),
+            serde_json::json!(
+                "Perform the platform's documented external AC power-cycle procedure. After restoring power, verify management and host recovery and the affected running firmware versions. Activation and verification remain pending until these steps are completed."
+            ),
+        ),
+    ])
 }
 
 fn default_stage_verification() -> VerificationPolicy {
@@ -2869,7 +3445,15 @@ fn firmware_update_stages_with_profile_policy(
             node_type.as_str()
         )));
     }
-    firmware_update_stages_from_profile(targets, activate, profile)
+
+    let stages = firmware_update_stages_from_profile(targets, activate, profile)?;
+
+    // Resolve every selected requirement before recovery or the first write.
+    for stage in &stages {
+        stage.activation_for_targets(&stage.targets)?;
+    }
+
+    Ok(stages)
 }
 
 /// Build the NIC stage first, profile stages in order, then module-activated LinkX.
@@ -2888,6 +3472,27 @@ fn firmware_update_stages_from_profile(
         .extract_if(.., |target| flint_family_for_target(target).is_some())
         .cloned()
         .collect();
+
+    // The NIC and LINKX stages bypass profile stages, so they cannot honor a
+    // matched target's declared requirements.
+    if let Some(configured) = profile
+        .stages()
+        .iter()
+        .flat_map(ConfiguredFirmwareStage::targets)
+        .find(|configured| {
+            configured.activation_requirements().is_some()
+                && inband
+                    .iter()
+                    .chain(&linkx)
+                    .any(|target| profile_target_matches(configured, target))
+        })
+    {
+        return Err(RmsError::invalid_argument(format!(
+            "hardware profile target {} declares activation_requirements, which raw Flint and LINKX updates do not support",
+            configured.id()
+        )));
+    }
+
     if !inband.is_empty() {
         // NIC updates retain their mandatory activation and verification boundary.
         stages.push(ExecutableFirmwareStage::new(
@@ -2898,8 +3503,13 @@ fn firmware_update_stages_from_profile(
             default_stage_verification(),
         )?);
     }
+
     for configured_stage in profile.stages() {
+        let automatic = activate && configured_stage.activate_after();
+
         let mut stage_targets = Vec::new();
+        let mut require_host_power_on = false;
+
         for configured_target in configured_stage.targets() {
             let resolved = remaining
                 .extract_if(.., |target| {
@@ -2922,16 +3532,46 @@ fn firmware_update_stages_from_profile(
                     )));
                 }
             }
+
+            require_host_power_on |=
+                !resolved.is_empty() && configured_target.require_host_power_on();
+
             stage_targets.extend(resolved);
         }
+
         if !stage_targets.is_empty() {
-            stages.push(ExecutableFirmwareStage::new(
+            let declared = configured_stage
+                .targets()
+                .iter()
+                .any(|target| target.activation_requirements().is_some());
+
+            let activation = if declared {
+                StageActivation::PerTarget {
+                    policy: configured_stage.clone(),
+                    automatic,
+                }
+            } else {
+                StageActivation::Legacy(
+                    automatic
+                        .then(|| {
+                            activation_mode_for_type_and_strategy(
+                                profile.node_type(),
+                                profile.activation(),
+                            )
+                        })
+                        .transpose()?,
+                )
+            };
+
+            let mut stage = ExecutableFirmwareStage::with_activation(
                 profile.node_type(),
                 stage_targets,
-                activate && configured_stage.activate_after(),
-                profile.activation(),
+                activation,
                 profile.verification(),
-            )?);
+            );
+
+            stage.require_host_power_on = require_host_power_on;
+            stages.push(stage);
         }
     }
 
@@ -2971,10 +3611,42 @@ fn profile_target_matches(configured: &FirmwareTargetPlan, target: &FirmwareTarg
         return false;
     }
 
+    // Flint accepts several names for one NIC family, so compare raw Flint
+    // requests by family rather than spelling.
     target.resolution.as_ref().map_or_else(
-        || configured.matches_component(&target.component),
+        || {
+            configured.matches_component(&target.component)
+                || flint_family_for_target(target).is_some_and(|family| {
+                    flint_device_family(configured.component_key()) == Some(family)
+                })
+        },
         |resolved| resolved.profile_target_id == configured.id(),
     )
+}
+
+/// Confirm an explicit host prerequisite before recovery or firmware writes.
+async fn firmware_host_power_preflight<N: Node>(
+    node: &N,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let state = cancel
+        .run_until_cancelled(node.get_power_state())
+        .await
+        .ok_or_else(|| RmsError::cancelled("firmware host-power preflight cancelled"))?
+        .map_err(|error| {
+            RmsError::failed_precondition(format!(
+                "cannot confirm required host power On: {}",
+                error.message
+            ))
+        })?;
+
+    if state != PowerState::On {
+        return Err(RmsError::failed_precondition(format!(
+            "firmware update requires host power On; observed {state:?}. Power on the host before retrying"
+        )));
+    }
+
+    Ok(())
 }
 
 fn fail_tracked_firmware_job(
@@ -2998,41 +3670,6 @@ fn firmware_update_job_error(error: &RmsError) -> JobError {
     } else {
         JobError::ClientError
     }
-}
-
-/// Uses the caller-resolved node type; descriptor-only types have no protobuf enum value.
-fn build_firmware_targets_by_type(
-    r: &rm::BatchUpdateFirmwareByNodeTypeRequest,
-    firmware_dir: &Path,
-    node_type: NodeType,
-) -> std::result::Result<Vec<FirmwareTarget>, String> {
-    let mut targets = Vec::new();
-
-    if !r.firmware_targets.is_empty() {
-        for ft in &r.firmware_targets {
-            validate_firmware_target_entry(ft)?;
-            let path = resolve_firmware_file(&ft.filename, firmware_dir)
-                .map_err(|e| format!("{e} (component: {})", ft.target))?;
-            targets.push(FirmwareTarget {
-                component: firmware_target_component_for_node_type(node_type, &ft.target),
-                firmware_file: path.to_string_lossy().into_owned(),
-                expected_version: None,
-                resolution: None,
-                linkx_policy: None,
-            });
-        }
-    } else if !r.filename.is_empty() {
-        let path = resolve_firmware_file(&r.filename, firmware_dir)?;
-        targets.push(FirmwareTarget {
-            component: firmware_target_component_for_node_type(node_type, &r.target),
-            firmware_file: path.to_string_lossy().into_owned(),
-            expected_version: None,
-            resolution: None,
-            linkx_policy: None,
-        });
-    }
-
-    Ok(targets)
 }
 
 fn firmware_inventory_info_to_proto(info: FirmwareInfo) -> rm::FirmwareInventoryInfo {
@@ -3076,55 +3713,8 @@ impl RackManagerServiceImpl {
             recovery,
             profile,
             switch_admission,
+            self.nvdebug.clone(),
         );
-    }
-
-    pub(crate) async fn handle_get_node_firmware_inventory(
-        &self,
-        req: tonic::Request<rm::GetNodeFirmwareInventoryRequest>,
-    ) -> std::result::Result<tonic::Response<rm::GetNodeFirmwareInventoryResponse>, tonic::Status>
-    {
-        let r = req.into_inner();
-        let mut resp = rm::GetNodeFirmwareInventoryResponse {
-            status: rm::ReturnCode::Failure.into(),
-            firmware_list: Vec::new(),
-        };
-
-        let rack = match find_rack(&self.rack_manager, &r.rack_id) {
-            Ok(r) => r,
-            Err(_) => {
-                tracing::error!(rack = %r.rack_id, "rack not found");
-                return Ok(tonic::Response::new(resp));
-            }
-        };
-        let node = match find_node(rack.as_ref(), &r.node_id) {
-            Ok(n) => n,
-            Err(_) => {
-                tracing::error!(node = %r.node_id, rack = %r.rack_id, "node not found");
-                return Ok(tonic::Response::new(resp));
-            }
-        };
-
-        if node.node_type() != NodeType::SwitchVrnvl72Nvidia
-            && let Err(error) = self.initialize_nvue_client(node.nvue_client(), None).await
-        {
-            tracing::error!(node = %r.node_id, rack = %r.rack_id, error = %error.message, "failed to configure NVUE client");
-            return Ok(tonic::Response::new(resp));
-        }
-
-        match node.get_firmware_inventory().await {
-            Ok(inventory) => {
-                resp.firmware_list = inventory
-                    .into_iter()
-                    .map(firmware_inventory_info_to_proto)
-                    .collect();
-                resp.status = rm::ReturnCode::Success.into();
-            }
-            Err(e) => {
-                tracing::error!(node = %r.node_id, rack = %r.rack_id, error = %e.message, "GetNodeFirmwareInventory failed")
-            }
-        }
-        Ok(tonic::Response::new(resp))
     }
 
     pub(crate) async fn handle_batch_get_firmware_inventory(
@@ -3254,360 +3844,6 @@ impl RackManagerServiceImpl {
         response.response = Some(common);
 
         Ok(tonic::Response::new(response))
-    }
-
-    /// The main handler for the UpdateFirmware RPC.
-    /// Initializes a firmware update on a specific node asynchronously.
-    /// Returns a job ID immediately. Use GetFirmwareJobStatus to track progress.
-    pub(crate) async fn handle_update_firmware(
-        &self,
-        req: tonic::Request<rm::UpdateFirmwareRequest>,
-    ) -> std::result::Result<tonic::Response<rm::UpdateFirmwareResponse>, tonic::Status> {
-        let r = req.into_inner();
-        let mut resp = rm::UpdateFirmwareResponse {
-            status: rm::ReturnCode::Failure.into(),
-            message: String::new(),
-            error_code: 0,
-            job_id: String::new(),
-        };
-
-        let rack = match find_rack(&self.rack_manager, &r.rack_id) {
-            Ok(r) => r,
-            Err(_) => {
-                tracing::error!(rack = %r.rack_id, "rack not found");
-                resp.message = "rack not found".into();
-                return Ok(tonic::Response::new(resp));
-            }
-        };
-        let node = match find_node(rack.as_ref(), &r.node_id) {
-            Ok(n) => n,
-            Err(_) => {
-                tracing::error!(node = %r.node_id, rack = %r.rack_id, "node not found");
-                resp.message = "node not found".into();
-                return Ok(tonic::Response::new(resp));
-            }
-        };
-
-        // Claim the node before touching it: NVUE setup rebuilds the registered
-        // node's shared client transport, which must not happen while another
-        // job still owns the node.
-        //
-        // Every early return below this point must seal `pending` explicitly.
-        // Dropping the handle instead seals the job as "abandoned" with an
-        // internal error code, which buries the real, caller-caused reason.
-        let pending = match self.job_tracker.create_visible_workflow_job_if_node_idle(
-            &r.rack_id,
-            &r.node_id,
-            JobType::FirmwareUpdate,
-        ) {
-            Ok(pending) => pending,
-            Err(failure) => {
-                tracing::warn!(
-                    node = r.node_id,
-                    rack = r.rack_id,
-                    message = %failure.message,
-                    "firmware job rejected"
-                );
-
-                resp.error_code =
-                    rm::FirmwareUpdateError::from(job_error_of(&failure.error)).into();
-                resp.message = failure.message;
-                return Ok(tonic::Response::new(resp));
-            }
-        };
-
-        let pending = self.trace_firmware_job(pending, Some(node.node_type()));
-
-        if let Err((phase, failure)) = self.prepare_firmware_node_for_job(&pending, &node).await {
-            let code = job_error_of(&failure.error);
-
-            tracing::error!(node = %r.node_id, rack = %r.rack_id, phase, error = %failure.message, "firmware preparation failed");
-
-            resp.status = rm::ReturnCode::Failure.into();
-            resp.error_code = rm::FirmwareUpdateError::from(code).into();
-            fail_tracked_firmware_job(pending, phase, None, code, &failure.message);
-
-            resp.message = failure.message;
-            return Ok(tonic::Response::new(resp));
-        }
-
-        let targets = match build_firmware_targets(&r, &self.firmware_dir, node.node_type()) {
-            Ok(t) if t.is_empty() => {
-                tracing::error!(node = %r.node_id, rack = %r.rack_id, "no firmware targets specified");
-                resp.message = "no firmware targets specified".into();
-                fail_tracked_firmware_job(
-                    pending,
-                    "planning",
-                    None,
-                    JobError::InvalidArgument,
-                    &resp.message,
-                );
-                return Ok(tonic::Response::new(resp));
-            }
-            Ok(t) => t,
-            Err(e) => {
-                tracing::error!(node = %r.node_id, rack = %r.rack_id, error = %e, "invalid firmware targets");
-                resp.message = e;
-                resp.error_code = rm::FirmwareUpdateError::FileNotFound.into();
-                fail_tracked_firmware_job(
-                    pending,
-                    "planning",
-                    None,
-                    JobError::FileNotFound,
-                    &resp.message,
-                );
-                return Ok(tonic::Response::new(resp));
-            }
-        };
-        if let Err(error) = validate_firmware_request(node.node_type(), &targets, r.activate) {
-            tracing::error!(node = %r.node_id, rack = %r.rack_id, error = %error.message, "invalid firmware workflow");
-            resp.message = error.message;
-            resp.error_code = rm::FirmwareUpdateError::ClientFailure.into();
-            fail_tracked_firmware_job(
-                pending,
-                "validation",
-                None,
-                JobError::InvalidArgument,
-                &resp.message,
-            );
-            return Ok(tonic::Response::new(resp));
-        }
-
-        let job_id = pending.id().to_string();
-
-        resp.job_id = job_id.clone();
-        resp.status = rm::ReturnCode::Success.into();
-        resp.error_code = rm::FirmwareUpdateError::Success.into();
-        resp.message = format!("Firmware update job created for {}", r.node_id);
-
-        // Spawn background task: upload each target, poll until done, optionally activate
-        self.spawn_profiled_firmware_update_job(
-            pending,
-            node,
-            targets,
-            r.activate,
-            r.force_update,
-            false,
-            self.recovery_dispatch(RecoverySource::Latest),
-        );
-
-        Ok(tonic::Response::new(resp))
-    }
-
-    pub(crate) async fn handle_batch_update_firmware_by_node_type(
-        &self,
-        req: tonic::Request<rm::BatchUpdateFirmwareByNodeTypeRequest>,
-    ) -> std::result::Result<
-        tonic::Response<rm::BatchUpdateFirmwareByNodeTypeResponse>,
-        tonic::Status,
-    > {
-        let r = req.into_inner();
-        let mut batch = rm::NodeBatchResponse {
-            status: rm::ReturnCode::Failure.into(),
-            message: String::new(),
-            node_results: Vec::new(),
-            job_id: String::new(),
-            stats: None,
-        };
-
-        let mut jobs: Vec<rm::NodeFirmwareJobInfo> = Vec::new();
-
-        let target_type = match resolve_node_type(Some(r.node_type), r.node_descriptor.as_ref()) {
-            Ok(node_type) => node_type,
-            Err(error) => {
-                tracing::error!(node_type = r.node_type, "unknown node type");
-                batch.message = error.to_string();
-                return Ok(tonic::Response::new(
-                    batch_update_firmware_by_node_type_response(batch, jobs, 0, 0, 0),
-                ));
-            }
-        };
-
-        let rack = match find_rack(&self.rack_manager, &r.rack_id) {
-            Ok(r) => r,
-            Err(_) => {
-                tracing::error!(rack = %r.rack_id, "rack not found");
-                batch.message = "rack not found".into();
-                return Ok(tonic::Response::new(
-                    batch_update_firmware_by_node_type_response(batch, jobs, 0, 0, 0),
-                ));
-            }
-        };
-
-        let targets = match build_firmware_targets_by_type(&r, &self.firmware_dir, target_type) {
-            Ok(t) if t.is_empty() => {
-                tracing::error!(rack = %r.rack_id, "no firmware targets specified");
-                batch.message = "no firmware targets specified".into();
-                return Ok(tonic::Response::new(
-                    batch_update_firmware_by_node_type_response(batch, jobs, 0, 0, 0),
-                ));
-            }
-            Ok(t) => t,
-            Err(e) => {
-                tracing::error!(rack = %r.rack_id, error = %e, "invalid firmware targets");
-                batch.message = e;
-                return Ok(tonic::Response::new(
-                    batch_update_firmware_by_node_type_response(batch, jobs, 0, 0, 0),
-                ));
-            }
-        };
-        if let Err(error) = validate_firmware_request(target_type, &targets, r.activate) {
-            batch.message = error.message;
-            return Ok(tonic::Response::new(
-                batch_update_firmware_by_node_type_response(batch, jobs, 0, 0, 0),
-            ));
-        }
-
-        let Some(parent_id) = self
-            .job_tracker
-            .create_parent_job(&r.rack_id, JobType::FirmwareUpdate)
-        else {
-            batch.message = "failed to create parent firmware update job".into();
-            return Ok(tonic::Response::new(
-                batch_update_firmware_by_node_type_response(batch, jobs, 0, 0, 0),
-            ));
-        };
-        batch.job_id = parent_id.clone();
-
-        let matching_nodes: Vec<_> = rack
-            .list_nodes()
-            .into_iter()
-            .filter(|node| node.node_type() == target_type)
-            .collect();
-        let matched_nodes = matching_nodes.len() as u32;
-
-        // Admit every matching node before touching any of them, in two steps
-        // that are both load-bearing.
-        //
-        // Claiming a node before its NVUE setup is required because setup
-        // rebuilds the registered node's shared client transport, which must
-        // not happen while another job still owns the node.
-        //
-        // Claiming the *whole* batch before any setup is required because
-        // sealing an admitted child inside the admission loop can leave the
-        // parent momentarily all-terminal (every node admitted so far having
-        // failed setup). The reaper's `refresh_all_parents` sweep would then
-        // seal the parent, and every node still waiting to be admitted would be
-        // refused with an internal "parent is terminal" error instead of being
-        // updated. Admitting up front keeps a non-terminal child in the parent
-        // for as long as admission is open.
-        let (admitted, rejected) = self.job_tracker.create_batch_jobs(
-            &parent_id,
-            JobType::FirmwareUpdate,
-            matching_nodes
-                .into_iter()
-                .map(|node| (r.rack_id.clone(), node.id().to_owned(), node))
-                .collect(),
-            |_| Ok(()),
-        );
-
-        let admitted_nodes = admitted.len();
-        let mut failed_nodes = rejected.len() as u32;
-        batch.node_results.extend(failed_node_results(rejected));
-
-        let mut queued_jobs = Vec::with_capacity(admitted_nodes);
-
-        // Capture every admitted child's provenance before the first setup await.
-        let admitted = admitted
-            .into_iter()
-            .map(|(node, pending, ())| {
-                let pending = self.trace_firmware_job(pending, Some(node.node_type()));
-                (node, pending)
-            })
-            .collect::<Vec<_>>();
-
-        for (node, pending) in admitted {
-            if let Err((phase, failure)) = self.prepare_firmware_node_for_job(&pending, &node).await
-            {
-                tracing::error!(node = %node.id(), rack = %r.rack_id, phase, error = %failure.message, "firmware preparation failed");
-
-                batch.node_results.push(rm::NodeOperationResult {
-                    node_id: node.id().to_owned(),
-                    status: rm::ReturnCode::Failure.into(),
-                    error_message: failure.message.clone(),
-                });
-                failed_nodes += 1;
-                let child_id = JobId::from(pending.id().as_ref());
-                fail_tracked_firmware_job(
-                    pending,
-                    phase,
-                    None,
-                    job_error_of(&failure.error),
-                    &failure.message,
-                );
-                // Sealing a handle directly does not aggregate its parent, so
-                // refresh it here rather than leaving the parent `Running`
-                // until the next reaper sweep.
-                self.job_tracker.refresh_parent_for_child(&child_id);
-                continue;
-            }
-
-            jobs.push(rm::NodeFirmwareJobInfo {
-                node_id: node.id().to_owned(),
-                job_id: pending.id().to_string(),
-            });
-
-            queued_jobs.push((pending, node));
-        }
-
-        if queued_jobs.is_empty() {
-            if matched_nodes == 0 {
-                tracing::error!(rack = %r.rack_id, node_type = %target_type, "no matching nodes found");
-                batch.message = "no matching nodes found".into();
-            } else {
-                batch.message = "no firmware update jobs created".into();
-            }
-            // Admitted children that failed NVUE setup already drove the parent
-            // to a terminal state through child aggregation.
-            if admitted_nodes == 0 {
-                self.job_tracker
-                    .mark_failed_message(&parent_id, &batch.message);
-            }
-
-            return Ok(tonic::Response::new(
-                batch_update_firmware_by_node_type_response(
-                    batch,
-                    jobs,
-                    matched_nodes,
-                    0,
-                    failed_nodes,
-                ),
-            ));
-        }
-
-        for (pending, node) in queued_jobs {
-            self.spawn_profiled_firmware_update_job(
-                pending,
-                node,
-                targets.clone(),
-                r.activate,
-                r.force_update,
-                false,
-                self.recovery_dispatch(RecoverySource::Latest),
-            );
-        }
-
-        batch.status = if failed_nodes == 0 {
-            rm::ReturnCode::Success
-        } else {
-            rm::ReturnCode::Failure
-        }
-        .into();
-        batch.message = format!(
-            "Created {} firmware update jobs for rack {}",
-            jobs.len(),
-            r.rack_id
-        );
-        let jobs_created = jobs.len() as u32;
-        Ok(tonic::Response::new(
-            batch_update_firmware_by_node_type_response(
-                batch,
-                jobs,
-                matched_nodes,
-                jobs_created,
-                failed_nodes,
-            ),
-        ))
     }
 
     pub(crate) async fn handle_batch_update_firmware(
@@ -3748,6 +3984,9 @@ impl RackManagerServiceImpl {
         let activate = r.activate;
         let force_update = r.force_update;
         let mut skipped_nodes = 0u32;
+        // A scope conflict can fail an admitted child before the next node is examined.
+        let admission = self.job_tracker.open_parent_admission(&parent_id);
+        let mut children_by_target = HashMap::new();
         let mut queued_jobs = Vec::new();
 
         for node_info in nodes {
@@ -3892,12 +4131,9 @@ impl RackManagerServiceImpl {
                 }
             };
 
-            // Setup runs before admission here, the opposite of the registered
-            // paths, and that is safe only because `node` is ephemeral: it was
-            // just built from this request, so its NVUE client is private to
-            // this call and rebuilding its transport cannot disturb a job that
-            // owns the node. Do not copy this ordering to a registered node
-            // obtained from the rack; there the client is shared.
+            // NVUE setup is safe before admission because this request owns
+            // the ephemeral node and its client. Rebuilding its transport
+            // cannot disturb another job's client.
             if let Err(e) = self.initialize_nvue_client(node.nvue_client(), None).await {
                 batch.node_results.push(rm::NodeOperationResult {
                     node_id: node_id.clone(),
@@ -3909,12 +4145,21 @@ impl RackManagerServiceImpl {
                 continue;
             }
 
-            let pending = match self.job_tracker.create_child_job(
-                &parent_id,
-                &rack_id,
-                &node_id,
-                JobType::FirmwareUpdate,
-            ) {
+            // A child keeps its place in this batch even if endpoint admission releases the node.
+            let child = match children_by_target.entry((node_info.rack_id, node_info.node_id)) {
+                Entry::Occupied(entry) => {
+                    Err(self
+                        .job_tracker
+                        .duplicate_child_failure(&rack_id, &node_id, entry.get()))
+                }
+                Entry::Vacant(entry) => self
+                    .job_tracker
+                    .create_child_job(&parent_id, &rack_id, &node_id, JobType::FirmwareUpdate)
+                    .inspect(|child| {
+                        entry.insert(child.id().clone());
+                    }),
+            };
+            let pending = match child {
                 Ok(pending) => pending,
                 Err(failure) => {
                     tracing::warn!(
@@ -3945,7 +4190,6 @@ impl RackManagerServiceImpl {
                 });
 
                 skipped_nodes += 1;
-                let child_id = JobId::from(pending.id().as_ref());
 
                 fail_tracked_firmware_job(
                     pending,
@@ -3955,25 +4199,25 @@ impl RackManagerServiceImpl {
                     &failure.message,
                 );
 
-                self.job_tracker.refresh_parent_for_child(&child_id);
                 continue;
             }
 
-            let job_id = pending.id().to_string();
-
             jobs.push(rm::NodeFirmwareJobInfo {
-                node_id: node_id.clone(),
-                job_id: job_id.clone(),
+                node_id,
+                job_id: pending.id().to_string(),
             });
             queued_jobs.push((pending, node, targets));
         }
+        drop(admission);
 
         let jobs_created = jobs.len() as u32;
         if jobs_created == 0 {
             batch.status = rm::ReturnCode::Failure.into();
             batch.message = "No firmware update jobs created".into();
-            self.job_tracker
-                .mark_failed_message(&parent_id, &batch.message);
+            if children_by_target.is_empty() {
+                self.job_tracker
+                    .mark_failed_message(&parent_id, &batch.message);
+            }
             return Ok(tonic::Response::new(batch_update_firmware_response(
                 batch,
                 jobs,
@@ -4003,7 +4247,7 @@ impl RackManagerServiceImpl {
         .into();
         batch.message = format!(
             "Created {jobs_created} firmware update jobs out of {total_nodes} nodes. \
-             Use GetFirmwareJobStatus with job_id to track overall batch status."
+             Use GetJobStatus with job_id to track overall batch status."
         );
         Ok(tonic::Response::new(batch_update_firmware_response(
             batch,
@@ -4012,113 +4256,6 @@ impl RackManagerServiceImpl {
             jobs_created,
             skipped_nodes,
         )))
-    }
-
-    pub(crate) async fn handle_get_rack_firmware_inventory(
-        &self,
-        req: tonic::Request<rm::GetRackFirmwareInventoryRequest>,
-    ) -> std::result::Result<tonic::Response<rm::GetRackFirmwareInventoryResponse>, tonic::Status>
-    {
-        let r = req.into_inner();
-        let mut resp = rm::GetRackFirmwareInventoryResponse {
-            status: rm::ReturnCode::Failure.into(),
-            nodes: Vec::new(),
-        };
-
-        let rack = match find_rack(&self.rack_manager, &r.rack_id) {
-            Ok(r) => r,
-            Err(_) => {
-                tracing::error!(rack = %r.rack_id, "rack not found");
-                return Ok(tonic::Response::new(resp));
-            }
-        };
-
-        let mut failed_nodes = 0usize;
-
-        for node in rack.list_nodes() {
-            if node.node_type() != NodeType::SwitchVrnvl72Nvidia
-                && let Err(error) = self.initialize_nvue_client(node.nvue_client(), None).await
-            {
-                tracing::error!(node = %node.id(), rack = %r.rack_id, error = %error.message, "failed to configure NVUE client");
-                failed_nodes += 1;
-                continue;
-            }
-            let inventory = match node.get_firmware_inventory().await {
-                Ok(inv) => inv,
-                Err(e) => {
-                    tracing::error!(node = %node.id(), rack = %r.rack_id, error = %e.message, "failed to get firmware inventory for node");
-                    failed_nodes += 1;
-                    continue;
-                }
-            };
-            let nfi = rm::NodeFirmwareInventory {
-                node_id: node.id().to_owned(),
-                firmware_list: inventory
-                    .into_iter()
-                    .map(firmware_inventory_info_to_proto)
-                    .collect(),
-            };
-            resp.nodes.push(nfi);
-        }
-
-        if failed_nodes == 0 {
-            resp.status = rm::ReturnCode::Success.into();
-        } else {
-            resp.status = rm::ReturnCode::Failure.into();
-        }
-
-        Ok(tonic::Response::new(resp))
-    }
-
-    pub(crate) async fn handle_get_firmware_job_status(
-        &self,
-        req: tonic::Request<rm::GetFirmwareJobStatusRequest>,
-    ) -> std::result::Result<tonic::Response<rm::GetFirmwareJobStatusResponse>, tonic::Status> {
-        let r = req.into_inner();
-        let mut resp = rm::GetFirmwareJobStatusResponse {
-            status: rm::ReturnCode::Failure.into(),
-            ..Default::default()
-        };
-
-        match self.job_tracker.get_job(&r.job_id) {
-            Some(job) => {
-                resp.status = rm::ReturnCode::Success.into();
-                resp.job_id = job.job_id;
-                resp.job_state = rm::FirmwareJobState::from(job.state).into();
-                resp.state_description = job.state_description;
-                resp.rack_id = job.rack_id;
-                resp.node_id = job.node_id;
-                resp.error_code = rm::FirmwareUpdateError::from(job.error_code).into();
-                resp.error_message = job.error_message;
-                resp.result_json = job.result_json;
-                resp.created_at = Some(timestamp_from_datetime(job.created_at));
-                resp.updated_at = Some(timestamp_from_datetime(job.updated_at));
-            }
-            None => {
-                tracing::error!(job_id = %r.job_id, "job not found");
-                resp.error_message = format!("job {} not found", r.job_id);
-            }
-        }
-        Ok(tonic::Response::new(resp))
-    }
-}
-
-fn batch_update_firmware_by_node_type_response(
-    mut batch: rm::NodeBatchResponse,
-    jobs: Vec<rm::NodeFirmwareJobInfo>,
-    total_nodes: u32,
-    successful_nodes: u32,
-    failed_nodes: u32,
-) -> rm::BatchUpdateFirmwareByNodeTypeResponse {
-    batch.stats = Some(rm::NodeOperationStats {
-        total_nodes,
-        successful_nodes,
-        failed_nodes,
-    });
-
-    rm::BatchUpdateFirmwareByNodeTypeResponse {
-        response: Some(batch),
-        jobs,
     }
 }
 
@@ -4146,23 +4283,19 @@ mod tests {
     mod hardware_profile_startup;
     mod hardware_profiles;
     use super::*;
+    use crate::domain::log_collection::{
+        LogCollection, LogCollectionEntry, LogCollectionNotRun, LogCollectionNotRunReason,
+    };
     use crate::domain::node::{
         FirmwareActivationSummary, FirmwareInfo, FirmwareTaskRejection, FirmwareTaskStatus,
-        NodeKind, NodeType, PowerState, ProductFamily,
+        NodeKind, NodeType, PowerState,
     };
-    use crate::domain::rack::{Endpoint, EndpointConfig, EndpointCredentials, NodeConfig};
     use async_trait::async_trait;
     use std::collections::{HashMap, VecDeque};
-    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use super::super::server::SwitchTlsRoots;
-    use crate::libnmxc::TlsMaterialStore;
     use crate::orchestrator::job_tracker::JobTracker;
-    use crate::orchestrator::rack_manager::RackManager;
-    use crate::persistence::Backends;
-    use crate::racks::ManagedRack;
 
     type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -4197,6 +4330,7 @@ mod tests {
 
     struct SupermicroSequenceNode {
         events: Arc<Mutex<Vec<String>>>,
+        unverified_bios: bool,
     }
 
     /// VR LiteOn PMC whose task vanishes across the PMC restart. Inventory reads
@@ -4351,7 +4485,19 @@ mod tests {
             ));
             Ok(FirmwareVersionCheckSummary {
                 matched: true,
-                details: serde_json::json!({"matched": true}),
+                details: if self.unverified_bios
+                    && targets
+                        .iter()
+                        .any(|target| target.component == SUPERMICRO_BIOS_TARGET)
+                {
+                    serde_json::json!({
+                        "status": "unverified",
+                        "all_targets_matched": false,
+                        "reason": "no parseable package version metadata was available",
+                    })
+                } else {
+                    serde_json::json!({"status": "matched", "all_targets_matched": true})
+                },
             })
         }
     }
@@ -4515,113 +4661,11 @@ mod tests {
         fail_refetch: bool,
     }
 
-    struct InventoryNode {
-        id: &'static str,
-        node_type: NodeType,
-        result: Mutex<Option<Result<Vec<FirmwareInfo>>>>,
-    }
-
-    #[async_trait]
-    impl Node for InventoryNode {
-        fn id(&self) -> &str {
-            self.id
-        }
-
-        fn rack_id(&self) -> &str {
-            "rack-01"
-        }
-
-        fn node_type(&self) -> NodeType {
-            self.node_type
-        }
-
-        fn get_info(&self) -> HashMap<String, String> {
-            HashMap::new()
-        }
-
-        async fn get_firmware_inventory(&self) -> Result<Vec<FirmwareInfo>> {
-            self.result
-                .lock()
-                .unwrap()
-                .take()
-                .expect("get_firmware_inventory called more times than expected")
-        }
-    }
-
-    fn test_service(rack_manager: Arc<RackManager>) -> RackManagerServiceImpl {
-        RackManagerServiceImpl {
-            rack_manager,
-            job_tracker: Arc::new(JobTracker::new()),
-            firmware_download_cancellations: Arc::new(Mutex::new(HashMap::new())),
-            backends: Backends::memory(),
-            firmware_dir: PathBuf::from("firmware"),
-            artifact_require_sha256: false,
-            insecure_bmc: true,
-            artifact_download_policy:
-                crate::api::grpc::artifact_download::ArtifactDownloadPolicy::default(),
-            switch_tls_roots: SwitchTlsRoots::default(),
-            sftp_upload_options: crate::transport::ssh::SshUploadOptions::default(),
-            nmx_gateway_id: crate::libnmxc::DEFAULT_NMX_C_GATEWAY_ID.to_owned(),
-            expected_inventory_catalog: crate::config::ExpectedInventoryCatalog::default(),
-            workflow_timings: crate::config::WorkflowTimings::default(),
-            recovery_profiles: crate::config::RecoveryProfiles::default(),
-            fabric_layout_catalog: std::sync::Arc::new(
-                crate::config::fabric_layout::FabricLayoutCatalog::default(),
-            ),
-            hardware_profiles: Arc::new(
-                crate::config::hardware_profiles::HardwareProfileCatalog::built_in().unwrap(),
-            ),
-            fabric_operations: std::sync::Arc::new(Default::default()),
-        }
-    }
-
-    fn rack_manager_with_rack() -> TestResult<(Arc<RackManager>, Arc<ManagedRack>)> {
-        let rack_manager = Arc::new(RackManager::new());
-        rack_manager.create_rack("rack-01", ProductFamily::Gb200.rack_type())?;
-        let Some(rack) = rack_manager.find_rack("rack-01") else {
-            return Err("rack not found".into());
-        };
-
-        Ok((rack_manager, rack))
-    }
-
-    fn inventory_node(id: &'static str, result: Result<Vec<FirmwareInfo>>) -> NodeInstance {
-        NodeInstance::from_test_node(InventoryNode {
-            id,
-            node_type: NodeType::ComputeGb200Nvidia,
-            result: Mutex::new(Some(result)),
-        })
-    }
-
-    fn switch_node_with_nvue_client() -> Result<NodeInstance> {
-        NodeInstance::from_config(
-            &NodeConfig {
-                id: "switch-01".to_owned(),
-                node_type: NodeType::SwitchGb200Nvidia,
-                bmc_endpoint: None,
-                host_endpoint: Some(EndpointConfig::with_credentials(
-                    Endpoint {
-                        ip_address: "10.0.0.11".to_owned(),
-                        mac_address: String::new(),
-                        port: 443,
-                        host_name: Some("switch.example.com".to_owned()),
-                    },
-                    Some(EndpointCredentials::new("admin", "password")),
-                    false,
-                )),
-                expected_inventory: None,
-                recovery: None,
-                runtime_config: None,
-            },
-            "rack-01",
-        )
-    }
-
     #[tokio::test]
     async fn batch_update_rejects_unresolved_inventory_profiles_before_creating_jobs() {
         let firmware_dir = tempfile::tempdir().unwrap();
         std::fs::write(firmware_dir.path().join("bmc.fwpkg"), b"test").unwrap();
-        let mut service = test_service(Arc::new(RackManager::new()));
+        let mut service = RackManagerServiceImpl::new_for_test();
         service.firmware_dir = firmware_dir.path().to_owned();
 
         let endpoint = rm::Endpoint {
@@ -4638,6 +4682,7 @@ mod tests {
                 })),
             }),
         };
+
         let unknown_node = rm::NodeInfo {
             node_id: "compute-1".to_owned(),
             rack_id: "rack-1".to_owned(),
@@ -4651,6 +4696,7 @@ mod tests {
             bmc_endpoint: Some(endpoint.clone()),
             ..Default::default()
         };
+
         let empty_node = rm::NodeInfo {
             node_id: "compute-2".to_owned(),
             rack_id: "rack-1".to_owned(),
@@ -4687,313 +4733,36 @@ mod tests {
 
         assert!(response.jobs.is_empty());
         let batch = response.response.unwrap();
+
         assert!(!batch.job_id.is_empty());
         assert_eq!(batch.node_results.len(), 2);
+
         assert!(
             batch.node_results[0]
                 .error_message
                 .contains("unknown inventory_profile")
         );
+
         assert!(
             batch.node_results[1]
                 .error_message
                 .contains("inventory_profile must not be empty")
         );
+
         assert_eq!(batch.stats.unwrap().failed_nodes, 2);
+
         assert_eq!(
             service.job_tracker.get_job(&batch.job_id).unwrap().state,
             crate::orchestrator::job_lifecycle::JobState::Failed
         );
     }
 
-    #[tokio::test]
-    async fn update_firmware_reports_failure_when_nvue_tls_initialization_fails() -> TestResult {
-        let client_root = tempfile::tempdir()?;
-        let (rack_manager, rack) = rack_manager_with_rack()?;
-
-        rack.add_node("switch-01", Arc::new(switch_node_with_nvue_client()?))?;
-
-        let mut service = test_service(rack_manager);
-
-        service.switch_tls_roots = SwitchTlsRoots {
-            client_tls: Some(TlsMaterialStore::new(client_root.path())),
-            ..SwitchTlsRoots::default()
-        };
-
-        let response = service
-            .handle_update_firmware(tonic::Request::new(rm::UpdateFirmwareRequest {
-                rack_id: "rack-01".to_owned(),
-                node_id: "switch-01".to_owned(),
-                ..Default::default()
-            }))
-            .await?
-            .into_inner();
-
-        assert_eq!(response.status, rm::ReturnCode::Failure as i32);
-
-        assert_eq!(
-            response.error_code,
-            rm::FirmwareUpdateError::ClientFailure as i32
-        );
-
-        assert!(response.message.contains("default_switch_domain"));
-
-        Ok(())
-    }
-
-    /// The node is claimed before NVUE setup, so a setup failure has to seal the
-    /// claimed job with the real reason. Letting the handle drop instead seals it
-    /// as "abandoned" with an `internal` error code, which hides a caller-caused
-    /// failure behind what looks like an RMS bug.
-    #[tokio::test]
-    async fn update_firmware_seals_the_claimed_job_when_nvue_setup_fails() -> TestResult {
-        let client_root = tempfile::tempdir()?;
-        let (rack_manager, rack) = rack_manager_with_rack()?;
-        rack.add_node("switch-01", Arc::new(switch_node_with_nvue_client()?))?;
-
-        let registry = prometheus::Registry::new_custom(Some("rms".to_owned()), None)?;
-        let mut service = test_service(rack_manager);
-        service.job_tracker = Arc::new(JobTracker::builder().metrics(&registry).build()?);
-        service.switch_tls_roots = SwitchTlsRoots {
-            client_tls: Some(TlsMaterialStore::new(client_root.path())),
-            ..SwitchTlsRoots::default()
-        };
-
-        let response = service
-            .handle_update_firmware(tonic::Request::new(rm::UpdateFirmwareRequest {
-                rack_id: "rack-01".to_owned(),
-                node_id: "switch-01".to_owned(),
-                ..Default::default()
-            }))
-            .await?
-            .into_inner();
-
-        assert_eq!(response.status, rm::ReturnCode::Failure as i32);
-
-        let body = prometheus::TextEncoder::new().encode_to_string(&registry.gather())?;
-        let failed_samples: Vec<&str> = body
-            .lines()
-            .filter(|line| {
-                line.starts_with("rms_workflows_counts_total{")
-                    && line.contains(r#"workflow_state="failed""#)
-            })
-            .collect();
-
-        assert_eq!(
-            failed_samples.len(),
-            1,
-            "expected exactly one failed workflow sample, got: {failed_samples:?}"
-        );
-        assert!(
-            !failed_samples[0].contains(r#"error_code="internal""#),
-            "the job was abandoned instead of sealed with the setup failure: {}",
-            failed_samples[0]
-        );
-
-        // The node must not be left occupied by the failed attempt.
-        assert!(
-            service
-                .job_tracker
-                .create_visible_workflow_job_if_node_idle(
-                    "rack-01",
-                    "switch-01",
-                    JobType::FirmwareUpdate,
-                )
-                .is_ok(),
-            "a sealed job must release the node"
-        );
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn batch_update_firmware_by_node_type_preserves_descriptor_selection() -> TestResult {
-        use crate::api::grpc::conversions::domain_node_type_to_proto;
-        use crate::api::grpc::node_type_resolver::domain_node_type_to_descriptor;
-
-        use librms::protos::rack_manager::rack_manager_server::RackManager as RackManagerRpc;
-
-        let firmware_dir = tempfile::tempdir()?;
-        std::fs::write(firmware_dir.path().join("hmc.fwpkg"), b"firmware")?;
-
-        for (node_type, other_type) in [
-            (NodeType::ComputeGb200Nvidia, NodeType::ComputeGb200Wiwynn),
-            (NodeType::ComputeGb200Wiwynn, NodeType::ComputeGb200Dell),
-            (NodeType::ComputeGb200Dell, NodeType::ComputeGb200Wiwynn),
-            (
-                NodeType::ComputeGb300Supermicro,
-                NodeType::ComputeGb300Nvidia,
-            ),
-            (
-                NodeType::PowershelfVrnvl72Liteon,
-                NodeType::PowershelfVrnvl72Delta,
-            ),
-            (
-                NodeType::PowershelfVrnvl72Delta,
-                NodeType::PowershelfVrnvl72Liteon,
-            ),
-        ] {
-            let rack_manager = Arc::new(RackManager::new());
-            rack_manager.create_rack("rack-01", node_type.product_family().rack_type())?;
-
-            let rack = rack_manager.find_rack("rack-01").ok_or("rack not found")?;
-
-            for (id, node_type) in [("selected-node", node_type), ("other-node", other_type)] {
-                rack.add_node(
-                    id,
-                    Arc::new(NodeInstance::from_test_node(InventoryNode {
-                        id,
-                        node_type,
-                        result: Mutex::new(None),
-                    })),
-                )?;
-            }
-
-            let mut service = test_service(rack_manager);
-            service.firmware_dir = firmware_dir.path().to_owned();
-
-            // Keep both nodes busy to test type selection without preparing devices.
-            let busy = service
-                .job_tracker
-                .create_job("rack-01", "selected-node", JobType::FirmwareUpdate)
-                .expect("occupy selected node");
-
-            let _other_busy = service
-                .job_tracker
-                .create_job("rack-01", "other-node", JobType::FirmwareUpdate)
-                .expect("occupy other node");
-
-            let proto_type = domain_node_type_to_proto(node_type);
-
-            let descriptor_type = if proto_type == rm::NodeType::Unspecified {
-                node_type
-            } else {
-                other_type
-            };
-
-            for multi_target in [false, true] {
-                let request = rm::BatchUpdateFirmwareByNodeTypeRequest {
-                    rack_id: "rack-01".into(),
-                    node_type: proto_type as i32,
-                    node_descriptor: Some(domain_node_type_to_descriptor(descriptor_type)),
-                    filename: "hmc.fwpkg".into(),
-                    target: "HMC".into(),
-                    firmware_targets: if multi_target {
-                        vec![rm::FirmwareTarget {
-                            filename: "hmc.fwpkg".into(),
-                            target: "HMC".into(),
-                        }]
-                    } else {
-                        Vec::new()
-                    },
-                    ..Default::default()
-                };
-
-                let response = RackManagerRpc::batch_update_firmware_by_node_type(
-                    &service,
-                    tonic::Request::new(request),
-                )
-                .await?
-                .into_inner();
-
-                let batch = response.response.ok_or("missing batch response")?;
-
-                assert_eq!(
-                    batch.node_results.len(),
-                    1,
-                    "{node_type}, multi_target={multi_target}: {batch:?}"
-                );
-
-                assert_eq!(batch.status, rm::ReturnCode::Failure as i32);
-                assert!(!batch.job_id.is_empty());
-                assert_eq!(batch.node_results[0].node_id, "selected-node");
-                assert_eq!(batch.node_results[0].status, rm::ReturnCode::Failure as i32);
-
-                assert!(
-                    batch.node_results[0]
-                        .error_message
-                        .contains(busy.id().as_ref())
-                );
-
-                assert!(response.jobs.is_empty());
-
-                let stats = batch.stats.ok_or("missing batch stats")?;
-
-                assert_eq!(stats.total_nodes, 1);
-                assert_eq!(stats.failed_nodes, 1);
-                assert_eq!(stats.successful_nodes, 0);
-            }
-        }
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn batch_update_firmware_by_node_type_refuses_busy_node_before_nvue_setup() -> TestResult
-    {
-        let client_root = tempfile::tempdir()?;
-        let firmware_dir = tempfile::tempdir()?;
-        std::fs::write(firmware_dir.path().join("switch.fwpkg"), b"test")?;
-
-        let (rack_manager, rack) = rack_manager_with_rack()?;
-        rack.add_node("switch-01", Arc::new(switch_node_with_nvue_client()?))?;
-
-        let mut service = test_service(rack_manager);
-        service.firmware_dir = firmware_dir.path().to_owned();
-
-        // An empty client TLS store makes NVUE setup fail, so a TLS error in the
-        // node result would mean the switch was reconfigured before admission.
-        service.switch_tls_roots = SwitchTlsRoots {
-            client_tls: Some(TlsMaterialStore::new(client_root.path())),
-            ..SwitchTlsRoots::default()
-        };
-
-        let busy = service
-            .job_tracker
-            .create_job("rack-01", "switch-01", JobType::FirmwareUpdate)
-            .expect("occupy the switch");
-
-        let response = service
-            .handle_batch_update_firmware_by_node_type(tonic::Request::new(
-                rm::BatchUpdateFirmwareByNodeTypeRequest {
-                    rack_id: "rack-01".to_owned(),
-                    node_type: rm::NodeType::SwitchGb200Nvidia as i32,
-                    filename: "switch.fwpkg".to_owned(),
-                    ..Default::default()
-                },
-            ))
-            .await?
-            .into_inner();
-
-        assert!(response.jobs.is_empty());
-        let batch = response.response.ok_or("missing batch response")?;
-        assert_eq!(batch.node_results.len(), 1);
-        assert_eq!(batch.node_results[0].node_id, "switch-01");
-        assert!(
-            batch.node_results[0]
-                .error_message
-                .contains(busy.id().as_ref()),
-            "expected the node-busy refusal naming the active job, got: {}",
-            batch.node_results[0].error_message
-        );
-        assert_eq!(
-            batch.stats.ok_or("missing batch stats")?.failed_nodes,
-            1,
-            "the refused switch must be counted as failed"
-        );
-
-        Ok(())
-    }
-
-    /// A repeated `(rack_id, node_id)` in one batch must produce exactly one
-    /// job. Node-idle admission is what deduplicates here: the first occurrence
-    /// claims the node, so the second is refused as busy. Without this, a node
-    /// named twice would run two concurrent firmware updates against itself.
+    /// A duplicate of a queued child reports the existing job as busy.
     #[tokio::test]
     async fn batch_update_firmware_creates_one_job_for_a_node_named_twice() {
         let firmware_dir = tempfile::tempdir().unwrap();
         std::fs::write(firmware_dir.path().join("bmc.fwpkg"), b"test").unwrap();
-        let mut service = test_service(Arc::new(RackManager::new()));
+        let mut service = RackManagerServiceImpl::new_for_test();
         service.firmware_dir = firmware_dir.path().to_owned();
 
         let node = rm::NodeInfo {
@@ -5065,48 +4834,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rack_firmware_inventory_reports_failure_when_a_node_fails() -> TestResult {
-        let (rack_manager, rack) = rack_manager_with_rack()?;
-        rack.add_node(
-            "ok",
-            Arc::new(inventory_node(
-                "ok",
-                Ok(vec![FirmwareInfo {
-                    name: "bmc".to_owned(),
-                    version: "1.0.0".to_owned(),
-                    firmware_type: FirmwareType::BMC,
-                    updateable: true,
-                    target: "bmc".to_owned(),
-                    health: "OK".to_owned(),
-                    state: "Enabled".to_owned(),
-                    sku: String::new(),
-                }]),
-            )),
-        )?;
-        rack.add_node(
-            "bad",
-            Arc::new(inventory_node("bad", Err(RmsError::internal("boom")))),
-        )?;
-        let service = test_service(rack_manager);
+    async fn generic_job_status_reports_switch_image_failure() -> TestResult {
+        let service = RackManagerServiceImpl::new_for_test();
 
-        let resp = service
-            .handle_get_rack_firmware_inventory(tonic::Request::new(
-                rm::GetRackFirmwareInventoryRequest {
-                    rack_id: "rack-01".to_owned(),
-                },
-            ))
-            .await?
-            .into_inner();
-
-        assert_eq!(resp.status, rm::ReturnCode::Failure as i32);
-        assert_eq!(resp.nodes.len(), 1);
-        assert_eq!(resp.nodes[0].node_id, "ok");
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn firmware_job_status_bridges_switch_image_jobs() -> TestResult {
-        let service = test_service(Arc::new(RackManager::new()));
         let job_handle = service
             .job_tracker
             .create_job("rack-01", "switch-01", JobType::SwitchSystemImageUpdate)
@@ -5118,21 +4848,28 @@ mod tests {
             "switch image update failed",
         ));
 
-        let response = service
-            .handle_get_firmware_job_status(tonic::Request::new(rm::GetFirmwareJobStatusRequest {
+        let response = rm::rack_manager_server::RackManager::get_job_status(
+            &service,
+            tonic::Request::new(rm::GetJobStatusRequest {
                 job_id: job_id.clone(),
-            }))
-            .await?
-            .into_inner();
+                include_child_job_states: false,
+            }),
+        )
+        .await?
+        .into_inner();
 
-        assert_eq!(response.status, rm::ReturnCode::Success as i32);
+        assert_eq!(response.job_states.len(), 1);
+
+        let response = response.job_states.first().expect("requested job status");
+
         assert_eq!(response.job_id, job_id);
-        assert_eq!(response.job_state, rm::FirmwareJobState::Failed as i32);
 
         assert_eq!(
-            response.error_code,
-            rm::FirmwareUpdateError::TaskFailed as i32
+            response.execution_state,
+            rm::JobExecutionState::Failed as i32
         );
+
+        assert_eq!(response.error_code, rm::JobError::Other as i32);
 
         assert_eq!(response.error_message, "switch image update failed");
 
@@ -5156,6 +4893,7 @@ mod tests {
                     status: "OK".to_owned(),
                     message: "done".to_owned(),
                     rejection: None,
+                    version_match_skipped: false,
                 },
                 poll_calls: AtomicUsize::new(0),
             }
@@ -5193,12 +4931,7 @@ mod tests {
                 .contains("HGX_FW_GPU_0")
         );
 
-        // Both protobuf error enums predate failed-precondition. Keep their
-        // lossy compatibility mapping while result_json carries the exact code.
-        assert_eq!(
-            rm::FirmwareUpdateError::from(job_error),
-            rm::FirmwareUpdateError::ClientFailure
-        );
+        // The protobuf enum has no failed-precondition value; result_json carries the exact code.
         assert_eq!(rm::JobError::from(job_error), rm::JobError::ClientError);
     }
 
@@ -5327,7 +5060,8 @@ mod tests {
                 | NodeType::ComputeGb300Nvidia
                 | NodeType::ComputeGb300Lenovo
                 | NodeType::ComputeGb300Supermicro
-                | NodeType::ComputeVrnvl72Nvidia => FirmwareActivationMode::FullGb200Compute,
+                | NodeType::ComputeVrnvl72Nvidia
+                | NodeType::ComputeLp30Nvidia => FirmwareActivationMode::FullGb200Compute,
                 NodeType::SwitchGb200Nvidia
                 | NodeType::SwitchGb300Nvidia
                 | NodeType::SwitchVrnvl72Nvidia => FirmwareActivationMode::SwitchPowerCycle,
@@ -5636,6 +5370,7 @@ mod tests {
         let events = Arc::new(Mutex::new(Vec::new()));
         let node = Arc::new(SupermicroSequenceNode {
             events: Arc::clone(&events),
+            unverified_bios: false,
         });
         let targets = vec![
             supermicro_target("", "NvOBMC_GBNVL72_70.02.01.05.bin"),
@@ -5676,6 +5411,107 @@ mod tests {
         );
         let result: serde_json::Value = serde_json::from_str(&job.result_json).unwrap();
         assert_eq!(result["activation_count"], 2);
+    }
+
+    #[tokio::test]
+    async fn completed_bios_job_status_describes_unverified_activation() -> TestResult {
+        for (unverified_bios, activate, multi_stage) in [
+            (true, true, false),
+            (true, true, true),
+            (false, true, false),
+            (true, false, false),
+        ] {
+            let service = RackManagerServiceImpl::new_for_test();
+            let tracker = &service.job_tracker;
+
+            let node = Arc::new(SupermicroSequenceNode {
+                events: Arc::new(Mutex::new(Vec::new())),
+                unverified_bios,
+            });
+
+            let pending = tracker
+                .create_job(node.rack_id(), node.id(), JobType::FirmwareUpdate)
+                .expect("firmware job should be created");
+
+            let job_id = pending.id().to_string();
+            let bios = supermicro_target(SUPERMICRO_BIOS_TARGET, "BIOS_GPU-NVGB300_2.3b.bin");
+
+            let targets = if multi_stage {
+                vec![
+                    supermicro_target(SUPERMICRO_HGX_TARGET, "compute_nosbios.fwpkg"),
+                    bios,
+                ]
+            } else {
+                vec![bios]
+            };
+
+            spawn_firmware_update_job(
+                tracker.clone(),
+                pending,
+                node,
+                targets,
+                activate,
+                false,
+                FirmwareTaskPollOptions::default(),
+                recovery_disarmed(),
+            );
+
+            wait_for_firmware_job_terminal(tracker, &job_id).await;
+
+            let response = rm::rack_manager_server::RackManager::get_job_status(
+                &service,
+                tonic::Request::new(rm::GetJobStatusRequest {
+                    job_id,
+                    include_child_job_states: false,
+                }),
+            )
+            .await?
+            .into_inner();
+
+            assert_eq!(response.job_states.len(), 1);
+
+            let response = response.job_states.first().expect("requested firmware job");
+
+            let expected_description = if unverified_bios && activate {
+                "Completed; installed firmware versions remain unverified after activation"
+            } else {
+                "Completed"
+            };
+
+            assert_eq!(
+                response.execution_state,
+                rm::JobExecutionState::Completed as i32
+            );
+
+            assert_eq!(response.state_description, expected_description);
+
+            assert_eq!(response.error_code, rm::JobError::Unspecified as i32);
+
+            assert!(response.error_message.is_empty());
+
+            let result: serde_json::Value = serde_json::from_str(&response.result_json)?;
+
+            assert_eq!(result["status"], "completed");
+            assert_eq!(result["targets"][0]["status"], "completed");
+
+            if unverified_bios && activate {
+                let check = if multi_stage {
+                    &result["post_activation_version_check"]["stages"][1]
+                } else {
+                    &result["post_activation_version_check"]
+                };
+
+                assert_eq!(check["status"], "unverified");
+                assert_eq!(check["all_targets_matched"], false);
+
+                assert_eq!(
+                    check["reason"],
+                    "no parseable package version metadata was available"
+                );
+            }
+        }
+
+        Ok(())
     }
 
     fn completed_update_outcome() -> FirmwareUpdateOutcome {
@@ -5780,9 +5616,18 @@ mod tests {
                 None,
             )
             .unwrap();
+
             assert!(!stages.is_empty());
+
             for stage in stages {
-                assert!(stage.activation.is_some(), "{node_type:?} activates");
+                assert!(
+                    !stage
+                        .activation_for_targets(&stage.targets)
+                        .unwrap()
+                        .is_empty(),
+                    "{node_type:?} activates"
+                );
+
                 assert_eq!(
                     stage.verification, None,
                     "{node_type:?} must not verify versions"
@@ -5838,6 +5683,7 @@ mod tests {
 
     struct FirmwarePreflightNode {
         node_type: NodeType,
+        expected_targets: Vec<FirmwareTarget>,
         first_check: Mutex<Option<Result<FirmwareVersionCheckSummary>>>,
         events: Mutex<Vec<String>>,
         cancel_on_check: Option<CancellationToken>,
@@ -5847,6 +5693,7 @@ mod tests {
         fn new(node_type: NodeType, summary: Result<FirmwareVersionCheckSummary>) -> Self {
             Self {
                 node_type,
+                expected_targets: switch_preflight_targets(),
                 first_check: Mutex::new(Some(summary)),
                 events: Mutex::new(Vec::new()),
                 cancel_on_check: None,
@@ -5872,7 +5719,7 @@ mod tests {
             &self,
             targets: &[FirmwareTarget],
         ) -> Result<FirmwareVersionCheckSummary> {
-            assert_eq!(targets, switch_preflight_targets());
+            assert_eq!(targets, self.expected_targets);
             self.events.lock().unwrap().push("compare".to_owned());
             if let Some(cancel) = &self.cancel_on_check {
                 cancel.cancel();
@@ -5948,6 +5795,7 @@ mod tests {
             recovery_disarmed(),
             None,
             None,
+            NvDebug::default(),
         );
         wait_for_firmware_job_terminal(&tracker, &job_id).await
     }
@@ -6393,6 +6241,141 @@ mod tests {
         assert_eq!(result["status"], "completed");
     }
 
+    #[tokio::test]
+    async fn completed_firmware_batch_reports_unverified_versions() -> TestResult {
+        for include_raw_image in [false, true] {
+            let mut targets = vec![inband_target("HMC", "/firmware/hmc.fwpkg")];
+
+            if include_raw_image {
+                targets.push(inband_target("BMC", "/firmware/bmc.ima"));
+            }
+
+            // The installed FW_TEST version matches the HMC package's metadata.
+            // That package does not cover the host BMC. Selecting the raw BMC image
+            // adds a parse error because it contains no comparable package metadata.
+            let mut details = serde_json::json!({
+                "status": "matched", "all_targets_matched": false,
+                "comparable_components": 1, "package_parse_errors": [],
+                "components": [
+                    {"name": "FW_TEST", "status": "matched"},
+                    {"name": "BMC", "status": "unverified"}
+                ],
+                "mismatches": []
+            });
+
+            if include_raw_image {
+                details["package_parse_errors"] = serde_json::json!([{
+                    "firmware_file": "/firmware/bmc.ima",
+                    "message": "Not a valid PLDM package"
+                }]);
+            }
+
+            let mut node = FirmwarePreflightNode::new(
+                NodeType::ComputeGb300Lenovo,
+                Ok(FirmwareVersionCheckSummary {
+                    matched: true,
+                    details,
+                }),
+            );
+
+            node.expected_targets = targets.clone();
+
+            let node = Arc::new(node);
+            let tracker = Arc::new(JobTracker::new());
+
+            let parent_id = tracker
+                .create_parent_job(node.rack_id(), JobType::FirmwareUpdate)
+                .unwrap();
+
+            let pending = tracker
+                .create_child_job(
+                    &parent_id,
+                    node.rack_id(),
+                    node.id(),
+                    JobType::FirmwareUpdate,
+                )
+                .unwrap();
+
+            let child_id = pending.id().to_string();
+
+            spawn_firmware_update_job(
+                tracker.clone(),
+                pending,
+                node.clone(),
+                targets,
+                true,
+                true,
+                FirmwareTaskPollOptions::default(),
+                recovery_disarmed(),
+            );
+
+            let child = wait_for_firmware_job_terminal(&tracker, &child_id).await;
+            let parent = wait_for_firmware_job_terminal(&tracker, &parent_id).await;
+            let leaf_result: serde_json::Value = serde_json::from_str(&child.result_json)?;
+            let check = &leaf_result["post_activation_version_check"];
+
+            assert_eq!(check["status"], "matched");
+
+            assert_eq!(
+                check["package_parse_errors"].as_array().unwrap().len(),
+                usize::from(include_raw_image)
+            );
+
+            assert_eq!(
+                node.events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|event| *event == "compare")
+                    .count(),
+                1
+            );
+
+            for job in [&child, &parent] {
+                assert_eq!(
+                    job.state,
+                    crate::orchestrator::job_lifecycle::JobState::Completed
+                );
+
+                assert_eq!(job.error_code, JobError::Unspecified);
+                assert!(job.error_message.is_empty());
+            }
+
+            let parent_result: serde_json::Value = if parent.result_json.is_empty() {
+                serde_json::json!({})
+            } else {
+                serde_json::from_str(&parent.result_json)?
+            };
+
+            assert_eq!(
+                child.state_description.contains("unverified"),
+                include_raw_image,
+                "child: {}",
+                child.state_description
+            );
+
+            assert_eq!(
+                parent.state_description.contains("unverified"),
+                include_raw_image,
+                "parent: {}",
+                parent.state_description
+            );
+
+            if include_raw_image {
+                assert_eq!(
+                    parent_result["unverified_nodes"],
+                    serde_json::json!([{
+                        "rack_id": node.rack_id(), "node_id": node.id(), "job_id": child_id
+                    }])
+                );
+            } else {
+                assert!(parent_result.get("unverified_nodes").is_none());
+            }
+        }
+
+        Ok(())
+    }
+
     /// Recovery dispatch inputs for a node without a roster: an empty object store.
     fn recovery_disarmed() -> RecoveryDispatch {
         RecoveryDispatch {
@@ -6425,6 +6408,9 @@ mod tests {
         /// Token fired from inside `get_firmware_inventory`, so a test can
         /// land a cancel in the detection read.
         cancel_in_inventory: Mutex<Option<CancellationToken>>,
+        /// Token fired from inside `collect_logs`, so a test can land a
+        /// cancel in the collection before the recovery.
+        cancel_in_collect_logs: Mutex<Option<CancellationToken>>,
         /// The node's recovery watch set, as its roster would supply it.
         watched: Vec<String>,
     }
@@ -6442,12 +6428,18 @@ mod tests {
                 recovery_ops: Mutex::new(Vec::new()),
                 recover_error: Mutex::new(None),
                 cancel_in_inventory: Mutex::new(None),
+                cancel_in_collect_logs: Mutex::new(None),
                 watched: vec!["HGX_FW_FPGA_0".to_owned()],
             }
         }
 
         fn cancelling_in_inventory(self, cancel: CancellationToken) -> Self {
             *self.cancel_in_inventory.lock().unwrap() = Some(cancel);
+            self
+        }
+
+        fn cancelling_in_collect_logs(self, cancel: CancellationToken) -> Self {
+            *self.cancel_in_collect_logs.lock().unwrap() = Some(cancel);
             self
         }
 
@@ -6502,6 +6494,15 @@ mod tests {
         ) -> Result<FirmwareUpdateOutcome> {
             self.update_calls.fetch_add(1, Ordering::SeqCst);
             Ok(completed_update_outcome())
+        }
+        async fn collect_logs(
+            &self,
+            collector: &dyn crate::domain::node::LogCollector,
+        ) -> crate::domain::log_collection::LogCollectionAttempt {
+            if let Some(cancel) = self.cancel_in_collect_logs.lock().unwrap().take() {
+                cancel.cancel();
+            }
+            collector.collect(self.node_type(), None).await
         }
     }
 
@@ -6563,7 +6564,8 @@ mod tests {
             "Critical",
             "StandbyOffline",
         )]));
-        let service = test_service(Arc::new(RackManager::new()));
+
+        let service = RackManagerServiceImpl::new_for_test();
 
         // Via the object entry point on purpose: detection is shared code,
         // and this pins the object flow's wiring of the detection params.
@@ -6619,7 +6621,7 @@ mod tests {
             }))
             .unwrap();
 
-        let mut service = test_service(Arc::new(RackManager::new()));
+        let mut service = RackManagerServiceImpl::new_for_test();
         service.firmware_dir = firmware_dir.path().to_owned();
         crate::api::grpc::firmware_object_handlers::store_prepared_manifest(
             &service,
@@ -6641,7 +6643,18 @@ mod tests {
             vec![watched_entry("OK", "Enabled")],
         ]));
 
-        spawn_firmware_update_job(
+        // Collection is switched on: the job uses the nvdebug it is given.
+        let nvdebug = NvDebug::new(&crate::config::RmsLogCollectionConfig {
+            enabled: true,
+            nvdebug_path: Some(
+                std::path::PathBuf::from("/opt/nvdebug/nvdebug")
+                    .try_into()
+                    .unwrap(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+        spawn_firmware_update_job_with_policy(
             tracker.clone(),
             pending,
             node.clone(),
@@ -6649,7 +6662,11 @@ mod tests {
             false,
             false,
             FirmwareTaskPollOptions::default(),
+            false,
             service.recovery_dispatch(RecoverySource::Latest),
+            None,
+            None,
+            nvdebug,
         );
 
         let job = wait_for_firmware_job_terminal(tracker.as_ref(), &job_id).await;
@@ -6673,6 +6690,15 @@ mod tests {
             "ops: {ops:?}"
         );
         assert_eq!(node.update_calls.load(Ordering::SeqCst), 1);
+        // Collection is on, so the job collects before the recovery. The
+        // mock node offers no BMC endpoint, so that collection does not run.
+        assert_eq!(
+            job.log_collection,
+            LogCollection::Enabled(vec![LogCollectionEntry::NotRun(LogCollectionNotRun::new(
+                LogCollectionTrigger::ComponentInRecovery,
+                LogCollectionNotRunReason::Unavailable,
+            ))])
+        );
     }
 
     #[tokio::test]
@@ -6745,7 +6771,8 @@ mod tests {
             "Critical",
             "StandbyOffline",
         )]));
-        let service = test_service(Arc::new(RackManager::new()));
+
+        let service = RackManagerServiceImpl::new_for_test();
 
         spawn_firmware_update_job(
             tracker.clone(),
@@ -6812,7 +6839,8 @@ mod tests {
             )])
             .cancelling_in_inventory(pending.cancellation_token()),
         );
-        let service = test_service(Arc::new(RackManager::new()));
+
+        let service = RackManagerServiceImpl::new_for_test();
 
         spawn_firmware_update_job(
             tracker.clone(),
@@ -6833,6 +6861,46 @@ mod tests {
         assert_eq!(node.update_calls.load(Ordering::SeqCst), 0);
     }
 
+    #[tokio::test]
+    async fn recovery_dispatch_stops_after_a_cancel_in_the_log_collection() {
+        // The cancel lands while the logs before the recovery are collected.
+        // The recovery must not start.
+        let tracker = Arc::new(JobTracker::new());
+        let pending = tracker
+            .create_job("recovery-rack", "recovery-node", JobType::FirmwareUpdate)
+            .unwrap();
+        let job_id = pending.id().to_string();
+        let node = Arc::new(
+            RecoveryDetectMockNode::with_inventory(vec![watched_entry(
+                "Critical",
+                "StandbyOffline",
+            )])
+            .cancelling_in_collect_logs(pending.cancellation_token()),
+        );
+        let bundles = crate::domain::node::RecoveryBundles {
+            regular: "regular.fwpkg".to_owned(),
+            recovery: "recovery.fwpkg".to_owned(),
+        };
+        let service = RackManagerServiceImpl::new_for_test();
+
+        spawn_firmware_update_job(
+            tracker.clone(),
+            pending,
+            node.clone(),
+            vec![firmware_target()],
+            false,
+            false,
+            FirmwareTaskPollOptions::default(),
+            service.recovery_dispatch(RecoverySource::Prepared(bundles)),
+        );
+
+        let job = wait_for_firmware_job_terminal(tracker.as_ref(), &job_id).await;
+        let result: serde_json::Value = serde_json::from_str(&job.result_json).unwrap();
+        assert_eq!(result["phase"], "cancelled");
+        assert!(node.recovery_ops.lock().unwrap().is_empty());
+        assert_eq!(node.update_calls.load(Ordering::SeqCst), 0);
+    }
+
     /// Drives one update job through recovery detection and returns the terminal job.
     async fn run_detection_job(
         node: Arc<RecoveryDetectMockNode>,
@@ -6842,8 +6910,9 @@ mod tests {
         let pending = tracker
             .create_job("recovery-rack", "recovery-node", JobType::FirmwareUpdate)
             .unwrap();
+
         let job_id = pending.id().to_string();
-        let service = test_service(Arc::new(RackManager::new()));
+        let service = RackManagerServiceImpl::new_for_test();
 
         spawn_firmware_update_job(
             tracker.clone(),
@@ -7037,6 +7106,7 @@ mod tests {
                     }]
                 }),
             }),
+            running_version_confirmed: false,
         };
 
         let result = firmware_target_result_json(&firmware_target(), &disposition);
@@ -7073,7 +7143,10 @@ mod tests {
 
         assert!(matches!(
             disposition,
-            FirmwareTargetDisposition::Applied { summary: Some(_) }
+            FirmwareTargetDisposition::Applied {
+                summary: Some(_),
+                ..
+            }
         ));
         assert_eq!(node.poll_calls.load(Ordering::SeqCst), 0);
     }
@@ -7086,12 +7159,26 @@ mod tests {
             status: FirmwareTaskStatus,
             fail_cleanup: bool,
             calls: AtomicUsize,
+            cancel_on_finish: Option<CancellationToken>,
         }
         #[async_trait]
         impl FirmwareTaskCleanup for CleanupNode {
-            async fn finish(&self, task_id: &str) -> Result<()> {
+            async fn poll_before_cleanup(&self, task_id: &str) -> Result<FirmwareTaskStatus> {
+                self.poll_firmware_task(task_id).await
+            }
+
+            async fn finish(
+                &self,
+                task_id: &str,
+                _: Option<FirmwareTaskObserver<'_>>,
+            ) -> Result<()> {
                 assert_eq!(task_id, "force-task");
                 self.calls.fetch_add(1, Ordering::SeqCst);
+
+                if let Some(cancel) = &self.cancel_on_finish {
+                    cancel.cancel();
+                }
+
                 if self.fail_cleanup {
                     return Err(RmsError::failed_precondition("ForceUpdate cleanup pending"));
                 }
@@ -7120,22 +7207,32 @@ mod tests {
             }
         }
 
-        for (state, cancelled) in [("Completed", false), ("Failed", false), ("Running", true)] {
+        for (state, skipped, cancelled) in [
+            ("Completed", false, false),
+            ("Failed", false, false),
+            ("Running", false, true),
+            ("Completed", true, true),
+        ] {
             for fail_cleanup in [false, true] {
+                let cancel = CancellationToken::new();
+
                 let node = CleanupNode {
                     status: FirmwareTaskStatus {
                         state: state.to_owned(),
                         status: if state == "Failed" { "Critical" } else { "OK" }.to_owned(),
                         completed: state != "Running",
+                        version_match_skipped: skipped,
                         ..Default::default()
                     },
                     fail_cleanup,
                     calls: AtomicUsize::new(0),
+                    cancel_on_finish: (skipped && cancelled).then(|| cancel.clone()),
                 };
-                let cancel = CancellationToken::new();
-                if cancelled {
+
+                if cancelled && !skipped {
                     cancel.cancel();
                 }
+
                 let result = firmware_update_outcome_until_done(
                     &node,
                     &firmware_target(),
@@ -7148,8 +7245,10 @@ mod tests {
                     &cancel,
                 )
                 .await;
+
                 assert_eq!(node.calls.load(Ordering::SeqCst), 1);
-                if state == "Completed" {
+
+                if state == "Completed" && !cancelled {
                     // A cleanup failure must not fail a task whose firmware was applied.
                     assert!(result.is_ok(), "{fail_cleanup}: {result:?}");
                 } else {
@@ -7162,10 +7261,240 @@ mod tests {
                     if state == "Failed" {
                         assert!(error.message.contains("ended unsuccessfully"));
                     }
-                    if fail_cleanup {
+
+                    if fail_cleanup && state != "Completed" {
                         assert!(error.message.contains("ForceUpdate cleanup pending"));
                     }
                 }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn confirmed_writes_are_recorded_only_from_successful_terminal_evidence() {
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+
+        use crate::domain::node::{FirmwareTaskCleanup, FirmwareTaskHandle};
+
+        struct ObservedNode {
+            polls: Mutex<VecDeque<FirmwareTaskStatus>>,
+            cleanup_status: Option<FirmwareTaskStatus>,
+            fail_cleanup: bool,
+        }
+
+        #[async_trait]
+        impl FirmwareTaskCleanup for ObservedNode {
+            async fn poll_before_cleanup(&self, task_id: &str) -> Result<FirmwareTaskStatus> {
+                self.poll_firmware_task(task_id).await
+            }
+
+            async fn finish(
+                &self,
+                _: &str,
+                observer: Option<FirmwareTaskObserver<'_>>,
+            ) -> Result<()> {
+                // Report what cleanup read before its restore can fail.
+                if let (Some(status), Some(observer)) = (&self.cleanup_status, observer) {
+                    observer(status);
+                }
+
+                if self.fail_cleanup {
+                    return Err(RmsError::failed_precondition("ForceUpdate cleanup pending"));
+                }
+
+                Ok(())
+            }
+        }
+
+        #[async_trait]
+        impl Node for ObservedNode {
+            fn id(&self) -> &str {
+                "observed-node"
+            }
+
+            fn rack_id(&self) -> &str {
+                "rack"
+            }
+
+            fn node_type(&self) -> NodeType {
+                NodeType::ComputeGb200Dell
+            }
+
+            fn get_info(&self) -> HashMap<String, String> {
+                HashMap::new()
+            }
+
+            fn firmware_task_cleanup(&self) -> Option<&dyn FirmwareTaskCleanup> {
+                Some(self)
+            }
+
+            async fn poll_firmware_task(&self, _: &str) -> Result<FirmwareTaskStatus> {
+                let mut polls = self.polls.lock().unwrap();
+
+                // Repeat the final response once the scripted reads are exhausted.
+                Ok(if polls.len() > 1 {
+                    polls.pop_front().unwrap()
+                } else {
+                    polls.front().cloned().unwrap()
+                })
+            }
+        }
+
+        let status = |state: &str, health: &str, skipped: bool| FirmwareTaskStatus {
+            state: state.to_owned(),
+            status: health.to_owned(),
+            completed: state != "Running",
+            version_match_skipped: skipped,
+            ..Default::default()
+        };
+
+        let completed = status("Completed", "OK", false);
+        let failed = status("Exception", "Critical", false);
+        let running = status("Running", "OK", false);
+
+        for (case, polls, cleanup_status, fail_cleanup, cancelled, outcome, recorded) in [
+            (
+                "completed",
+                vec![completed.clone()],
+                None,
+                false,
+                false,
+                "applied",
+                1,
+            ),
+            (
+                "completed with a failed restore",
+                vec![completed.clone()],
+                None,
+                true,
+                false,
+                "applied",
+                1,
+            ),
+            (
+                "failed",
+                vec![failed.clone()],
+                None,
+                false,
+                false,
+                "error",
+                0,
+            ),
+            (
+                "refetch confirms a write after an initial failure",
+                vec![failed.clone(), completed.clone()],
+                None,
+                false,
+                false,
+                "error",
+                1,
+            ),
+            (
+                "installed versions already match",
+                vec![status("Completed", "OK", true)],
+                None,
+                false,
+                false,
+                "skipped",
+                0,
+            ),
+            (
+                "cleanup observes completion after cancellation",
+                vec![running.clone()],
+                Some(completed.clone()),
+                true,
+                true,
+                "error",
+                1,
+            ),
+            (
+                "cleanup observes a failed task after cancellation",
+                vec![running.clone()],
+                Some(failed.clone()),
+                false,
+                true,
+                "error",
+                0,
+            ),
+            (
+                "unresolved task",
+                vec![running.clone()],
+                None,
+                false,
+                true,
+                "error",
+                0,
+            ),
+        ] {
+            let node = ObservedNode {
+                polls: Mutex::new(polls.into()),
+                cleanup_status,
+                fail_cleanup,
+            };
+
+            let tracker = JobTracker::new();
+
+            let job_id = tracker
+                .create_job("rack-1", "node-1", JobType::FirmwareUpdate)
+                .unwrap()
+                .id()
+                .to_string();
+
+            let target = firmware_target();
+            let cancel = CancellationToken::new();
+
+            if cancelled {
+                cancel.cancel();
+            }
+
+            let mut confirmed = 0;
+            let mut record = || confirmed += 1;
+
+            let result = firmware_update_outcome_until_done(
+                &node,
+                &target,
+                FirmwareUpdateOutcome::Started(FirmwareTaskHandle {
+                    task_id: "task-1".to_owned(),
+                }),
+                true,
+                poll_options(Duration::from_secs(1), Duration::ZERO),
+                Some(&mut FirmwareTaskProgress {
+                    tracker: &tracker,
+                    job_id: &job_id,
+                    target: &target,
+                    on_confirmed_write: Some(&mut record),
+                }),
+                &cancel,
+            )
+            .await;
+
+            match (outcome, &result) {
+                ("applied", Ok(FirmwareTargetDisposition::Applied { .. }))
+                | ("skipped", Ok(FirmwareTargetDisposition::Skipped { .. }))
+                | ("error", Err(FirmwareTargetUpdateError::Poll(_))) => {}
+                _ => panic!("{case}: {result:?}"),
+            }
+
+            assert_eq!(confirmed, recorded, "{case}");
+
+            // A cancelled poll is unverified only when cleanup did not confirm the write.
+            if let (true, Err(FirmwareTargetUpdateError::Poll(error))) = (cancelled, &result) {
+                assert_eq!(error.code, ErrorCode::Cancelled, "{case}");
+
+                assert_eq!(
+                    error.message.contains("write outcome remains unverified"),
+                    recorded == 0,
+                    "{case}: {}",
+                    error.message
+                );
+
+                assert_eq!(
+                    error.message.contains("firmware task cleanup failed"),
+                    fail_cleanup,
+                    "{case}: {}",
+                    error.message
+                );
             }
         }
     }
@@ -7227,7 +7556,10 @@ mod tests {
 
             assert!(matches!(
                 disposition,
-                FirmwareTargetDisposition::Applied { summary: Some(_) }
+                FirmwareTargetDisposition::Applied {
+                    summary: Some(_),
+                    ..
+                }
             ));
             assert_eq!(node.poll_calls.load(Ordering::SeqCst), 0);
         }
@@ -7256,7 +7588,10 @@ mod tests {
 
             assert!(matches!(
                 disposition,
-                FirmwareTargetDisposition::Applied { summary: Some(_) }
+                FirmwareTargetDisposition::Applied {
+                    summary: Some(_),
+                    ..
+                }
             ));
             let options = node.update_options.lock().unwrap();
             assert_eq!(options.len(), 1);
@@ -7271,6 +7606,7 @@ mod tests {
             NodeType::ComputeGb300Nvidia,
             NodeType::ComputeGb300Lenovo,
             NodeType::ComputeVrnvl72Nvidia,
+            NodeType::ComputeLp30Nvidia,
             NodeType::SwitchGb200Nvidia,
             NodeType::SwitchGb300Nvidia,
         ] {
@@ -7287,7 +7623,10 @@ mod tests {
 
             assert!(matches!(
                 disposition,
-                FirmwareTargetDisposition::Applied { summary: Some(_) }
+                FirmwareTargetDisposition::Applied {
+                    summary: Some(_),
+                    ..
+                }
             ));
             let options = node.update_options.lock().unwrap();
             assert_eq!(options.len(), 1);
@@ -7297,26 +7636,106 @@ mod tests {
 
     #[tokio::test]
     async fn update_target_outcome_started_polls_until_complete() {
-        let node = OutcomeNode::new(FirmwareUpdateOutcome::Started(
-            crate::domain::node::FirmwareTaskHandle {
-                task_id: "Task-1".to_owned(),
-            },
-        ));
+        for native_status in ["OK", "Skipped"] {
+            let mut node = OutcomeNode::new(FirmwareUpdateOutcome::Started(
+                crate::domain::node::FirmwareTaskHandle {
+                    task_id: "Task-1".to_owned(),
+                },
+            ));
 
-        let disposition = update_firmware_target_until_done(
-            &node,
-            &firmware_target(),
-            false,
-            FirmwareTaskPollOptions::default(),
-        )
-        .await
-        .expect("started outcome should poll and succeed");
+            node.poll_status.status = native_status.to_owned();
 
-        assert_eq!(
-            disposition,
-            FirmwareTargetDisposition::Applied { summary: None }
-        );
-        assert_eq!(node.poll_calls.load(Ordering::SeqCst), 1);
+            let disposition = update_firmware_target_until_done(
+                &node,
+                &firmware_target(),
+                false,
+                FirmwareTaskPollOptions::default(),
+            )
+            .await
+            .expect("started outcome should poll and succeed");
+
+            assert_eq!(
+                disposition,
+                FirmwareTargetDisposition::Applied {
+                    summary: None,
+                    running_version_confirmed: false,
+                },
+                "{native_status}"
+            );
+
+            assert_eq!(node.poll_calls.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn successful_version_match_skips_finish_without_activation_even_when_forced() {
+        for force_update in [false, true] {
+            let mut node = OutcomeNode::new(FirmwareUpdateOutcome::Started(
+                crate::domain::node::FirmwareTaskHandle {
+                    task_id: "version-match-task".to_owned(),
+                },
+            ));
+
+            node.poll_status =
+                crate::nodes::nvfwupd_adapter::to_task_status(nvfwupd::workflow::TaskStatus {
+                    task_id: "version-match-task".to_owned(),
+                    state: nvfwupd::workflow::TaskState::Completed,
+                    progress_percent: Some(100),
+                    message: Some("Task completed".to_owned()),
+                    details: serde_json::json!({
+                        "TaskStatus": "OK",
+                        "Messages": [
+                            {"MessageId": "Update.1.0.TransferringToComponent",
+                             "Severity": "OK"},
+                            {"MessageId": "UpdateManager.1.0.FirmwareUpdateSkippedVersionMatch",
+                             "MessageArgs": ["TEST_COMPONENT_0"]},
+                            {"MessageId": "Update.1.0.UpdateSuccessful",
+                             "MessageArgs": ["TEST_COMPONENT_0", "1.2.3", "unused metadata"]}
+                        ]
+                    }),
+                });
+
+            let tracker = Arc::new(JobTracker::new());
+
+            let pending = tracker
+                .create_job("rack-1", "node-1", JobType::FirmwareUpdate)
+                .unwrap();
+
+            let job_id = pending.id().to_string();
+            let node = Arc::new(node);
+
+            // This existing node mock rejects activation; completion proves it was omitted.
+            spawn_firmware_update_job(
+                tracker.clone(),
+                pending,
+                node.clone(),
+                vec![firmware_target()],
+                true,
+                force_update,
+                poll_options(Duration::from_secs(1), Duration::ZERO),
+                recovery_disarmed(),
+            );
+
+            let job = wait_for_firmware_job_terminal(&tracker, &job_id).await;
+
+            assert_eq!(
+                job.state,
+                crate::orchestrator::job_lifecycle::JobState::Completed
+            );
+
+            let result: serde_json::Value = serde_json::from_str(&job.result_json).unwrap();
+
+            assert_eq!(result["status"], "already_up_to_date");
+            assert_eq!(result["activated"], false);
+            assert_eq!(result["targets"][0]["status"], "skipped");
+
+            assert_eq!(
+                result["targets"][0]["reason"],
+                "Firmware already current: installed versions match the requested firmware"
+            );
+
+            assert_eq!(node.poll_calls.load(Ordering::SeqCst), 1);
+        }
     }
 
     #[tokio::test]
@@ -7356,6 +7775,7 @@ mod tests {
                                 serde_json::Value::Bool(true),
                             )])),
                             oem_parameters: None,
+                            post_activation_excluded_inventory: Default::default(),
                         });
                 }
 
@@ -7418,6 +7838,7 @@ mod tests {
             poll_options(Duration::from_secs(1), Duration::ZERO),
             true,
             &CancellationToken::new(),
+            None,
         )
         .await
         .expect("confirmed identical-image rejection should be returned for skip handling");
@@ -7460,6 +7881,7 @@ mod tests {
             poll_options(Duration::from_secs(1), Duration::ZERO),
             true,
             &CancellationToken::new(),
+            None,
         )
         .await
         .expect_err("later mixed failure must remain failed");
@@ -7499,6 +7921,7 @@ mod tests {
                 poll_options(Duration::from_secs(1), Duration::ZERO),
                 true,
                 &CancellationToken::new(),
+                None,
             )
             .await
             .expect_err("a nonterminal critical refetch must not confirm a skip");
@@ -7538,6 +7961,7 @@ mod tests {
             poll_options(Duration::from_secs(1), Duration::ZERO),
             true,
             &CancellationToken::new(),
+            None,
         )
         .await
         .expect_err("a later success response must not turn the initial failure into a skip");
@@ -7567,6 +7991,7 @@ mod tests {
             poll_options(Duration::from_secs(1), Duration::ZERO),
             true,
             &CancellationToken::new(),
+            None,
         )
         .await
         .expect_err("an unconfirmed rejection must remain a task failure");
@@ -7643,6 +8068,7 @@ mod tests {
             poll_options(Duration::from_secs(60), Duration::from_secs(60)),
             true,
             &cancel,
+            None,
         );
 
         tokio::pin!(poll);
@@ -7716,6 +8142,7 @@ mod tests {
 
         let FirmwareTargetDisposition::Applied {
             summary: Some(summary),
+            running_version_confirmed: true,
         } = disposition
         else {
             panic!("task-loss recovery should return an applied summary");
@@ -7743,7 +8170,10 @@ mod tests {
                 .expect("versions that differ only by case or padding should match");
         assert!(matches!(
             disposition,
-            FirmwareTargetDisposition::Applied { summary: Some(_) }
+            FirmwareTargetDisposition::Applied {
+                summary: Some(_),
+                ..
+            }
         ));
     }
 
@@ -8186,6 +8616,7 @@ mod tests {
 
         let FirmwareTargetDisposition::Applied {
             summary: Some(summary),
+            running_version_confirmed: true,
         } = disposition
         else {
             panic!("task-loss recovery should return an applied summary");
@@ -8263,10 +8694,11 @@ mod tests {
             &target,
             false,
             FirmwareTaskPollOptions::default(),
-            Some(FirmwareTaskProgress {
+            Some(&mut FirmwareTaskProgress {
                 tracker: &tracker,
                 job_id: &job_id,
                 target: &target,
+                on_confirmed_write: None,
             }),
             &CancellationToken::new(),
         )
@@ -8275,7 +8707,10 @@ mod tests {
 
         assert_eq!(
             disposition,
-            FirmwareTargetDisposition::Applied { summary: None }
+            FirmwareTargetDisposition::Applied {
+                summary: None,
+                running_version_confirmed: false,
+            }
         );
         assert_eq!(node.poll_calls.load(Ordering::SeqCst), 1);
         let job = tracker.get_job(&job_id).expect("job should exist");
@@ -8301,10 +8736,11 @@ mod tests {
             &target,
             false,
             FirmwareTaskPollOptions::default(),
-            Some(FirmwareTaskProgress {
+            Some(&mut FirmwareTaskProgress {
                 tracker: &tracker,
                 job_id: &job_id,
                 target: &target,
+                on_confirmed_write: None,
             }),
             &CancellationToken::new(),
         )
@@ -8313,7 +8749,10 @@ mod tests {
 
         assert!(matches!(
             disposition,
-            FirmwareTargetDisposition::Applied { summary: Some(_) }
+            FirmwareTargetDisposition::Applied {
+                summary: Some(_),
+                ..
+            }
         ));
         assert_eq!(node.poll_calls.load(Ordering::SeqCst), 0);
         let job = tracker.get_job(&job_id).expect("job should exist");
@@ -8330,6 +8769,7 @@ mod tests {
             NodeType::ComputeGb300Nvidia,
             NodeType::ComputeGb300Lenovo,
             NodeType::ComputeVrnvl72Nvidia,
+            NodeType::ComputeLp30Nvidia,
             NodeType::SwitchGb200Nvidia,
             NodeType::SwitchGb300Nvidia,
             NodeType::PowershelfGb200Liteon,
@@ -8428,6 +8868,212 @@ mod tests {
             node.calls.load(Ordering::SeqCst),
             POST_ACTIVATION_VERSION_CHECK_ATTEMPTS
         );
+    }
+
+    #[tokio::test]
+    async fn post_activation_scoping_excludes_pending_members_and_reports_partial_coverage() {
+        use std::sync::Mutex;
+
+        use crate::domain::firmware_target::FirmwareTargetResolution;
+
+        /// Record each verified destination set and its pending exclusions.
+        #[derive(Default)]
+        struct ScopedNode {
+            checked: Mutex<Vec<(Vec<String>, Vec<String>)>>,
+            readiness_checks: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl Node for ScopedNode {
+            fn id(&self) -> &str {
+                "scoped-node"
+            }
+
+            fn rack_id(&self) -> &str {
+                "rack"
+            }
+
+            fn node_type(&self) -> NodeType {
+                NodeType::ComputeGb200Nvidia
+            }
+
+            fn get_info(&self) -> HashMap<String, String> {
+                HashMap::new()
+            }
+
+            async fn verify_firmware_package_versions(
+                &self,
+                targets: &[FirmwareTarget],
+            ) -> Result<FirmwareVersionCheckSummary> {
+                let destinations = targets
+                    .iter()
+                    .flat_map(firmware_target_paths)
+                    .map(ToString::to_string)
+                    .collect();
+
+                let excluded = targets
+                    .first()
+                    .and_then(|target| target.resolution.as_ref())
+                    .map(|resolved| {
+                        resolved
+                            .post_activation_excluded_inventory
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                self.checked.lock().unwrap().push((destinations, excluded));
+
+                Ok(FirmwareVersionCheckSummary {
+                    matched: true,
+                    details: serde_json::json!({"status": "matched", "all_targets_matched": true}),
+                })
+            }
+
+            async fn verify_system_ready(&self) -> Result<()> {
+                self.readiness_checks.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+
+            // Like Dell's host BMC, the "implicit" target updates FIRST without naming it.
+            fn implicit_firmware_inventory(&self, target: &FirmwareTarget) -> Option<RedfishPath> {
+                target
+                    .resolution
+                    .as_ref()
+                    .filter(|resolved| resolved.profile_target_id == "implicit")
+                    .map(|_| FIRST.parse().unwrap())
+            }
+        }
+
+        const FIRST: &str = "/redfish/v1/UpdateService/FirmwareInventory/FW_FIRST";
+        const SECOND: &str = "/redfish/v1/UpdateService/FirmwareInventory/FW_SECOND";
+
+        let target = |id: &str, destination: FirmwareDestination| FirmwareTarget {
+            component: id.to_owned(),
+            firmware_file: format!("/tmp/{id}.fwpkg"),
+            resolution: Some(FirmwareTargetResolution {
+                profile_target_id: id.to_owned(),
+                destination,
+                update_parameters: None,
+                oem_parameters: None,
+                post_activation_excluded_inventory: Default::default(),
+            }),
+            ..firmware_target()
+        };
+
+        let multipart = |paths: &[&str]| {
+            FirmwareDestination::Multipart(paths.iter().map(|path| path.parse().unwrap()).collect())
+        };
+
+        let both = target("both", multipart(&[FIRST, SECOND]));
+        let first = target("first", multipart(&[&format!("{FIRST}/")]));
+        let package = target("package", FirmwareDestination::DriverDefault);
+        let implicit = target("implicit", multipart(&[]));
+
+        for (case, targets, pending, checked, note) in [
+            (
+                "no pending targets",
+                vec![both.clone()],
+                vec![],
+                vec![(vec![FIRST, SECOND], vec![])],
+                None,
+            ),
+            (
+                "trimmed destination",
+                vec![both.clone()],
+                vec![first.clone()],
+                vec![(vec![SECOND], vec![&*format!("{FIRST}/")])],
+                Some("verification excluded a destination affected by pending activation"),
+            ),
+            (
+                "package-wide pending target",
+                vec![first.clone(), package.clone()],
+                vec![package.clone()],
+                vec![(vec![&*format!("{FIRST}/")], vec![])],
+                Some("package-wide verification could not isolate a target pending activation"),
+            ),
+            (
+                "mixed multipart beside a package-wide pending target",
+                vec![target(
+                    "mixed",
+                    multipart(&[FIRST, "/redfish/v1/Chassis/HGX"]),
+                )],
+                vec![package.clone()],
+                vec![(vec![FIRST], vec![])],
+                Some("verification excluded a destination affected by pending activation"),
+            ),
+            (
+                "pending target with an implicit member",
+                vec![both.clone()],
+                vec![implicit.clone()],
+                vec![(vec![SECOND], vec![FIRST])],
+                Some("verification excluded a destination affected by pending activation"),
+            ),
+            (
+                "only pending targets",
+                vec![],
+                vec![first.clone()],
+                vec![],
+                None,
+            ),
+            (
+                "active target without a package",
+                vec![FirmwareTarget {
+                    firmware_file: String::new(),
+                    ..both.clone()
+                }],
+                vec![first.clone()],
+                vec![],
+                None,
+            ),
+        ] {
+            let node = ScopedNode::default();
+
+            let summary = post_activation_version_check_with_policy(
+                &node,
+                &targets,
+                &pending,
+                &CancellationToken::new(),
+                Some(VerificationPolicy::required(
+                    Duration::ZERO,
+                    std::num::NonZeroU32::MIN,
+                    Duration::ZERO,
+                )),
+            )
+            .await
+            .unwrap();
+
+            let expected: Vec<(Vec<String>, Vec<String>)> = checked
+                .into_iter()
+                .map(|(destinations, excluded)| {
+                    (
+                        destinations.into_iter().map(str::to_owned).collect(),
+                        excluded.into_iter().map(str::to_owned).collect(),
+                    )
+                })
+                .collect();
+
+            assert_eq!(*node.checked.lock().unwrap(), expected, "{case}");
+
+            // Readiness still settles after activation when no version can be checked.
+            assert_eq!(node.readiness_checks.load(Ordering::SeqCst), 1, "{case}");
+
+            let details = summary.map(|summary| summary.details);
+            let status = details.as_ref().map(|details| details["status"].clone());
+
+            match note {
+                Some(note) => {
+                    let details = details.unwrap();
+
+                    assert_eq!(details["status"], "unverified", "{case}");
+                    assert_eq!(details["all_targets_matched"], false, "{case}");
+                    assert_eq!(details["coverage_note"], note, "{case}");
+                }
+                None if expected.is_empty() => assert_eq!(status, None, "{case}"),
+                None => assert_eq!(status, Some("matched".into()), "{case}"),
+            }
+        }
     }
 
     #[tokio::test]
@@ -8931,14 +9577,10 @@ mod tests {
     }
 
     #[test]
-    fn build_firmware_targets_by_type_preserves_resolved_types() -> TestResult {
-        use crate::api::grpc::conversions::domain_node_type_to_proto;
-        use crate::api::grpc::node_type_resolver::domain_node_type_to_descriptor;
-
+    fn build_firmware_targets_from_list_preserves_resolved_types() -> TestResult {
         let firmware_dir = tempfile::tempdir()?;
         std::fs::write(firmware_dir.path().join("hmc.fwpkg"), b"hmc")?;
         std::fs::write(firmware_dir.path().join("bmc.fwpkg"), b"bmc")?;
-
         let hmc_path = firmware_dir.path().join("hmc.fwpkg").canonicalize()?;
         let bmc_path = firmware_dir.path().join("bmc.fwpkg").canonicalize()?;
         let hmc_path = hmc_path.to_string_lossy();
@@ -8953,35 +9595,25 @@ mod tests {
             (NodeType::PowershelfVrnvl72Delta, ["", ""]),
         ] {
             for multi_target in [false, true] {
-                let request = rm::BatchUpdateFirmwareByNodeTypeRequest {
-                    node_type: domain_node_type_to_proto(node_type) as i32,
-                    node_descriptor: Some(domain_node_type_to_descriptor(node_type)),
-                    filename: if multi_target {
-                        "missing.fwpkg"
-                    } else {
-                        "hmc.fwpkg"
-                    }
-                    .into(),
+                let mut requested = vec![rm::FirmwareTarget {
+                    filename: "hmc.fwpkg".into(),
                     target: "HMC".into(),
-                    firmware_targets: if multi_target {
-                        vec![
-                            rm::FirmwareTarget {
-                                filename: "hmc.fwpkg".into(),
-                                target: "HMC".into(),
-                            },
-                            rm::FirmwareTarget {
-                                filename: "bmc.fwpkg".into(),
-                                target: "BMC".into(),
-                            },
-                        ]
-                    } else {
-                        Vec::new()
-                    },
-                    ..Default::default()
-                };
+                }];
 
-                let resolved =
-                    resolve_node_type(Some(request.node_type), request.node_descriptor.as_ref())?;
+                if multi_target {
+                    requested.push(rm::FirmwareTarget {
+                        filename: "bmc.fwpkg".into(),
+                        target: "BMC".into(),
+                    });
+                }
+
+                let targets =
+                    build_firmware_targets_from_list(node_type, &requested, firmware_dir.path())?;
+
+                let actual: Vec<_> = targets
+                    .iter()
+                    .map(|target| (target.component.as_str(), target.firmware_file.as_str()))
+                    .collect();
 
                 let expected = if multi_target {
                     vec![
@@ -8991,14 +9623,6 @@ mod tests {
                 } else {
                     vec![(components[0], hmc_path.as_ref())]
                 };
-
-                let targets =
-                    build_firmware_targets_by_type(&request, firmware_dir.path(), resolved)?;
-
-                let actual: Vec<_> = targets
-                    .iter()
-                    .map(|target| (target.component.as_str(), target.firmware_file.as_str()))
-                    .collect();
 
                 assert_eq!(actual, expected, "{node_type}, multi_target={multi_target}");
             }
@@ -9024,6 +9648,7 @@ mod tests {
             NodeType::ComputeGb300Nvidia,
             NodeType::ComputeGb300Lenovo,
             NodeType::ComputeVrnvl72Nvidia,
+            NodeType::ComputeLp30Nvidia,
             NodeType::SwitchGb200Nvidia,
             NodeType::SwitchGb300Nvidia,
             NodeType::PowershelfGb200Liteon,
@@ -9218,6 +9843,7 @@ mod tests {
             poll_options(Duration::from_secs(3 * 60 * 60), Duration::from_secs(5)),
             false,
             &cancel,
+            None,
         )
         .await
         .expect_err("expected cancellation error");
@@ -9254,6 +9880,7 @@ mod tests {
                 ),
                 false,
                 &poll_cancel,
+                None,
             )
             .await
         });
@@ -9336,6 +9963,7 @@ mod tests {
                 status: "bad image".to_owned(),
                 message: "bad image".to_owned(),
                 rejection: None,
+                version_match_skipped: false,
             },
             FirmwareTaskStatus {
                 completed: true,
@@ -9344,6 +9972,7 @@ mod tests {
                 status: "Warning".to_owned(),
                 message: "The resource property Firmware Update Service has detected errors of type 'No Matching Devices'. Resolution: Verify the FW package has devices that are listed in the Redfish FW Inventory".to_owned(),
                 rejection: None,
+                version_match_skipped: false,
             },
         ] {
             let node = StaticPollNode { status };
@@ -9451,6 +10080,7 @@ mod tests {
                 status: "rebooting to install image".to_owned(),
                 message: "Installing image after reboot".to_owned(),
                 rejection: None,
+                version_match_skipped: false,
             },
         };
 
@@ -9473,6 +10103,7 @@ mod tests {
                 status: "OK".to_owned(),
                 message: "3 components updated; 2 skipped due to failed pre-checks".to_owned(),
                 rejection: None,
+                version_match_skipped: false,
             },
         };
 
@@ -9695,12 +10326,6 @@ mod tests {
 
         let firmware_dir = tempfile::tempdir()?;
         std::fs::write(firmware_dir.path().join("bmc.bin"), b"test")?;
-        let rack_manager = Arc::new(RackManager::new());
-        rack_manager.create_rack("recovery-mock-rack", ProductFamily::Gb200.rack_type())?;
-
-        let rack = rack_manager
-            .find_rack("recovery-mock-rack")
-            .ok_or("missing rack")?;
 
         let mock = RecoveryMockNode::switch_with_updates([
             Err(RmsError::connection_refused("NVOS unreachable")),
@@ -9710,12 +10335,8 @@ mod tests {
         let updates = Arc::clone(&mock.update_calls);
         let powercycles = Arc::clone(&mock.powercycle_calls);
 
-        rack.add_node(
-            "recovery-mock-node",
-            Arc::new(NodeInstance::from_test_node(mock)),
-        )?;
-
-        let mut service = test_service(rack_manager);
+        let node = Arc::new(NodeInstance::from_test_node(mock));
+        let mut service = RackManagerServiceImpl::new_for_test();
         service.firmware_dir = firmware_dir.path().to_owned();
         service.switch_tls_roots.insecure_switch = true;
         let keys = fabric_scope_keys(&[JobScope::endpoint("192.0.2.11", 443)])?;
@@ -9747,27 +10368,37 @@ mod tests {
 
         service.fabric_operations.finish("completed-layout")?;
 
-        let response = service
-            .handle_update_firmware(tonic::Request::new(rm::UpdateFirmwareRequest {
-                rack_id: "recovery-mock-rack".to_owned(),
-                node_id: "recovery-mock-node".to_owned(),
-                filename: "bmc.bin".to_owned(),
-                target: "bmc".to_owned(),
-                force_update: true,
-                ..Default::default()
-            }))
-            .await?
-            .into_inner();
+        let pending = service
+            .job_tracker
+            .create_job(node.rack_id(), node.id(), JobType::FirmwareUpdate)
+            .map_err(|failure| failure.message)?;
 
-        assert_eq!(
-            response.status,
-            rm::ReturnCode::Success as i32,
-            "{}",
-            response.message
+        service
+            .admit_firmware_node_for_job(&pending, &node)
+            .map_err(|failure| failure.message)?;
+
+        let job_id = pending.id().to_string();
+
+        let target = FirmwareTarget {
+            firmware_file: firmware_dir
+                .path()
+                .join("bmc.bin")
+                .to_string_lossy()
+                .into_owned(),
+            ..dummy_target()
+        };
+
+        service.spawn_profiled_firmware_update_job(
+            pending,
+            node,
+            vec![target],
+            false,
+            true,
+            false,
+            service.recovery_dispatch(RecoverySource::Latest),
         );
 
-        let completed =
-            wait_for_firmware_job_terminal(&service.job_tracker, &response.job_id).await;
+        let completed = wait_for_firmware_job_terminal(&service.job_tracker, &job_id).await;
 
         assert_eq!(
             completed.state,
@@ -9809,7 +10440,7 @@ mod tests {
 
             let switch = SwitchGb200Nvidia::for_test(&server.uri());
             let client = switch.optional_nvue_client().unwrap().clone();
-            let service = test_service(Arc::new(RackManager::new()));
+            let service = RackManagerServiceImpl::new_for_test();
 
             let node = RecoveryMockNode::switch_with_updates([
                 Err(RmsError::connection_refused("NVOS unreachable")),
@@ -9839,6 +10470,7 @@ mod tests {
                 recovery,
                 None,
                 Some((service.clone(), client)),
+                NvDebug::default(),
             );
 
             let completed = wait_for_firmware_job_terminal(&service.job_tracker, &job_id).await;
@@ -9884,7 +10516,7 @@ mod tests {
                 &server.uri(),
             )));
 
-            let service = test_service(Arc::new(RackManager::new()));
+            let service = RackManagerServiceImpl::new_for_test();
 
             let scopes = vec![JobScope::PhysicalSwitch {
                 chassis_serial_number: "chassis-a".to_owned(),
@@ -9962,177 +10594,181 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn firmware_requests_dispatch_before_slow_identity_discovery() -> TestResult {
-        use crate::api::grpc::switch_handlers::tests::factory_reset_test_target;
+    async fn batch_firmware_dispatches_before_slow_identity_discovery() -> TestResult {
+        use crate::api::grpc::switch_handlers::tests::WiremockHttpsProxy;
         use crate::orchestrator::job_lifecycle::{JobScope, JobState};
 
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        for batch in [false, true] {
-            let server = MockServer::start().await;
-            let (_proxy, node) = factory_reset_test_target(&server).await;
-            let rack_id = node.rack_id().to_owned();
-            let node_id = node.id().to_owned();
+        let server = MockServer::start().await;
+        let proxy = WiremockHttpsProxy::start(*server.address()).await;
+        let discovery_started = Arc::new(tokio::sync::Notify::new());
+        let started = Arc::clone(&discovery_started);
 
-            let discovery_started = Arc::new(tokio::sync::Notify::new());
-            let started = Arc::clone(&discovery_started);
+        Mock::given(method("GET"))
+            .and(path("/nvue_v1/platform/chassis-location"))
+            .respond_with(move |_: &wiremock::Request| {
+                started.notify_one();
 
-            Mock::given(method("GET"))
-                .and(path("/nvue_v1/platform/chassis-location"))
-                .respond_with(move |_: &wiremock::Request| {
-                    started.notify_one();
-
-                    ResponseTemplate::new(200)
-                        .set_body_json(
-                            serde_json::json!({"chassis-sn": "chassis-a", "tray-index": "2"}),
-                        )
-                        .set_delay(Duration::from_secs(30))
-                })
-                .expect(1)
-                .mount(&server)
-                .await;
-
-            let firmware_dir = tempfile::tempdir()?;
-            std::fs::write(firmware_dir.path().join("bmc.bin"), b"test")?;
-            let rack_manager = Arc::new(RackManager::new());
-            rack_manager.create_rack(&rack_id, ProductFamily::Gb200.rack_type())?;
-
-            rack_manager
-                .find_rack(&rack_id)
-                .ok_or("missing rack")?
-                .add_node(&node_id, Arc::new(node))?;
-
-            let mut service = test_service(rack_manager);
-            service.firmware_dir = firmware_dir.path().to_owned();
-            service.switch_tls_roots.insecure_switch = true;
-
-            let dispatch = async {
-                if batch {
-                    let response = service
-                        .handle_batch_update_firmware_by_node_type(tonic::Request::new(
-                            rm::BatchUpdateFirmwareByNodeTypeRequest {
-                                rack_id: rack_id.clone(),
-                                node_type: rm::NodeType::SwitchGb200Nvidia as i32,
-                                filename: "bmc.bin".into(),
-                                target: "bmc".into(),
-                                force_update: true,
-                                ..Default::default()
-                            },
-                        ))
-                        .await?
-                        .into_inner();
-
-                    Ok::<_, Box<dyn std::error::Error>>(
-                        response
-                            .jobs
-                            .into_iter()
-                            .next()
-                            .ok_or("missing job")?
-                            .job_id,
+                ResponseTemplate::new(200)
+                    .set_body_json(
+                        serde_json::json!({"chassis-sn": "chassis-a", "tray-index": "2"}),
                     )
-                } else {
-                    let response = service
-                        .handle_update_firmware(tonic::Request::new(rm::UpdateFirmwareRequest {
-                            rack_id: rack_id.clone(),
-                            node_id: node_id.clone(),
-                            filename: "bmc.bin".into(),
-                            target: "bmc".into(),
-                            force_update: true,
+                    .set_delay(Duration::from_secs(30))
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let firmware_dir = tempfile::tempdir()?;
+        std::fs::write(firmware_dir.path().join("bmc.bin"), b"test")?;
+        let mut service = RackManagerServiceImpl::new_for_test();
+        service.firmware_dir = firmware_dir.path().to_owned();
+        service.switch_tls_roots.insecure_switch = true;
+
+        let request = rm::BatchUpdateFirmwareRequest {
+            nodes: Some(rm::NodeSet {
+                nodes: vec![rm::NodeInfo {
+                    rack_id: "rack-01".to_owned(),
+                    node_id: "switch-01".to_owned(),
+                    r#type: Some(rm::NodeType::SwitchGb200Nvidia as i32),
+                    host_endpoint: Some(rm::Endpoint {
+                        interface: Some(rm::NetworkInterface {
+                            ip_address: "127.0.0.1".to_owned(),
                             ..Default::default()
-                        }))
-                        .await?
-                        .into_inner();
+                        }),
+                        port: proxy.port.into(),
+                        credentials: Some(rm::Credentials {
+                            auth: Some(rm::credentials::Auth::UserPass(rm::UsernamePassword {
+                                username: "admin".to_owned(),
+                                password: "password".to_owned(),
+                            })),
+                        }),
+                    }),
+                    ..Default::default()
+                }],
+            }),
+            firmware_targets: HashMap::from([(
+                rm::NodeType::SwitchGb200Nvidia as i32,
+                rm::FirmwareTargetList {
+                    targets: vec![rm::FirmwareTarget {
+                        target: "BMC".to_owned(),
+                        filename: "bmc.bin".to_owned(),
+                    }],
+                },
+            )]),
+            force_update: true,
+            ..Default::default()
+        };
 
-                    assert_eq!(
-                        response.status,
-                        rm::ReturnCode::Success as i32,
-                        "{}",
-                        response.message
-                    );
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            service.handle_batch_update_firmware(tonic::Request::new(request)),
+        )
+        .await??
+        .into_inner();
 
-                    Ok(response.job_id)
-                }
-            };
+        let job_id = response
+            .jobs
+            .into_iter()
+            .next()
+            .ok_or("missing job")?
+            .job_id;
 
-            let job_id = tokio::time::timeout(Duration::from_secs(5), dispatch).await??;
-            tokio::time::timeout(Duration::from_secs(5), discovery_started.notified()).await?;
+        tokio::time::timeout(Duration::from_secs(5), discovery_started.notified()).await?;
 
-            assert!(
-                service
-                    .job_tracker
-                    .reserve_mutation(vec![JobScope::endpoint("127.0.0.1", 22)])
-                    .is_err()
-            );
-
+        assert!(
             service
                 .job_tracker
-                .shutdown_and_await_terminal(Duration::from_secs(2))
-                .await;
+                .reserve_mutation(vec![JobScope::endpoint("127.0.0.1", 22)])
+                .is_err()
+        );
 
-            let job = service
+        service
+            .job_tracker
+            .shutdown_and_await_terminal(Duration::from_secs(2))
+            .await;
+
+        let job = service
+            .job_tracker
+            .get_job(&job_id)
+            .ok_or("missing firmware job")?;
+
+        assert_eq!(job.state, JobState::Failed);
+        assert_eq!(job.error_code, JobError::Other);
+
+        assert!(
+            job.error_message
+                .contains("cancelled during switch identity discovery")
+        );
+
+        assert!(
+            server
+                .received_requests()
+                .await
+                .ok_or("missing requests")?
+                .iter()
+                .all(|request| request.method == wiremock::http::Method::Get)
+        );
+
+        assert!(
+            service
                 .job_tracker
-                .get_job(&job_id)
-                .ok_or("missing firmware job")?;
-
-            assert_eq!(job.state, JobState::Failed);
-            assert_eq!(job.error_code, JobError::Other);
-
-            assert!(
-                job.error_message
-                    .contains("cancelled during switch identity discovery")
-            );
-
-            assert!(
-                server
-                    .received_requests()
-                    .await
-                    .unwrap()
-                    .iter()
-                    .all(|request| request.method == wiremock::http::Method::Get)
-            );
-
-            assert!(
-                service
-                    .job_tracker
-                    .registry()
-                    .non_terminal_job_ids()
-                    .is_empty()
-            );
-        }
+                .registry()
+                .non_terminal_job_ids()
+                .is_empty()
+        );
 
         Ok(())
     }
 
     #[tokio::test]
-    async fn firmware_admission_rejects_active_and_unresolved_fabric_aliases() -> TestResult {
+    async fn batch_firmware_admits_next_switch_after_a_fabric_alias_conflict() -> TestResult {
+        use crate::api::grpc::switch_handlers::tests::WiremockHttpsProxy;
         use crate::api::grpc::switch_scope::fabric_scope_keys;
         use crate::orchestrator::fabric_operation::FabricOperationIntent;
-        use crate::orchestrator::job_lifecycle::{JobFailure, JobScope};
+        use crate::orchestrator::job_lifecycle::{JobFailure, JobScope, JobState};
+
+        use wiremock::MockServer;
 
         for active in [true, false] {
+            let server = MockServer::start().await;
+            let proxy = WiremockHttpsProxy::start(*server.address()).await;
+            let duplicate_proxy = WiremockHttpsProxy::start(*server.address()).await;
+            let other_server = MockServer::start().await;
+            let other_proxy = WiremockHttpsProxy::start(*other_server.address()).await;
             let firmware_dir = tempfile::tempdir()?;
+
             std::fs::write(firmware_dir.path().join("bmc.bin"), b"test")?;
-            let rack_manager = Arc::new(RackManager::new());
-            rack_manager.create_rack("recovery-mock-rack", ProductFamily::Gb200.rack_type())?;
-
-            let rack = rack_manager
-                .find_rack("recovery-mock-rack")
-                .ok_or("missing rack")?;
-
-            let mock = RecoveryMockNode::switch_with_updates([]);
-            let updates = Arc::clone(&mock.update_calls);
-            let powercycles = Arc::clone(&mock.powercycle_calls);
-
-            rack.add_node(
-                "recovery-mock-node",
-                Arc::new(NodeInstance::from_test_node(mock)),
-            )?;
-
-            let mut service = test_service(rack_manager);
+            let mut service = RackManagerServiceImpl::new_for_test();
             service.firmware_dir = firmware_dir.path().to_owned();
             service.switch_tls_roots.insecure_switch = true;
-            let scopes = vec![JobScope::endpoint("192.0.2.11", 443)];
+            let scopes = vec![JobScope::endpoint("127.0.0.1", proxy.port)];
+
+            // Pause each RPC at the first child's terminal transition. A status
+            // reader refreshes the parent before the handler can attach a sibling.
+            let refreshes = Arc::new(AtomicUsize::new(0));
+            let observed = refreshes.clone();
+            service.job_tracker = Arc::new_cyclic(|weak: &std::sync::Weak<JobTracker>| {
+                let reader = weak.clone();
+                let mut tracker = JobTracker::new();
+                tracker.set_terminal_observer_for_test(move |child| {
+                    if child.node_id == "switch-01" {
+                        let parent_id = child.parent_job_id.as_ref().unwrap();
+                        let tracker = reader.upgrade().unwrap();
+                        std::thread::scope(|threads| {
+                            threads.spawn(|| {
+                                let parent = tracker.get_job(parent_id.as_ref()).unwrap();
+                                assert_eq!(parent.state, JobState::Running);
+                                assert_eq!(parent.child_job_ids, [child.job_id.to_string()]);
+                            });
+                        });
+                        observed.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+                tracker
+            });
 
             let owner = service
                 .job_tracker
@@ -10160,27 +10796,107 @@ mod tests {
                 ));
             }
 
+            let switch = |node_id: &str, port: u16| rm::NodeInfo {
+                rack_id: "rack-01".to_owned(),
+                node_id: node_id.to_owned(),
+                r#type: Some(rm::NodeType::SwitchGb200Nvidia as i32),
+                host_endpoint: Some(rm::Endpoint {
+                    interface: Some(rm::NetworkInterface {
+                        ip_address: "127.0.0.1".to_owned(),
+                        ..Default::default()
+                    }),
+                    port: port.into(),
+                    credentials: Some(rm::Credentials {
+                        auth: Some(rm::credentials::Auth::UserPass(rm::UsernamePassword {
+                            username: "admin".to_owned(),
+                            password: "password".to_owned(),
+                        })),
+                    }),
+                }),
+                ..Default::default()
+            };
+            let request = |nodes| rm::BatchUpdateFirmwareRequest {
+                nodes: Some(rm::NodeSet { nodes }),
+                firmware_targets: HashMap::from([(
+                    rm::NodeType::SwitchGb200Nvidia as i32,
+                    rm::FirmwareTargetList {
+                        targets: vec![rm::FirmwareTarget {
+                            target: "BMC".to_owned(),
+                            filename: "bmc.bin".to_owned(),
+                        }],
+                    },
+                )]),
+                force_update: true,
+                ..Default::default()
+            };
+
+            let blocked = request(vec![switch("switch-01", proxy.port)]);
+            let all_conflicts = service
+                .handle_batch_update_firmware(tonic::Request::new(blocked))
+                .await?
+                .into_inner();
+            assert!(all_conflicts.jobs.is_empty());
+            let batch = all_conflicts.response.ok_or("missing batch response")?;
+            let parent = service
+                .job_tracker
+                .get_job(&batch.job_id)
+                .ok_or("missing parent job")?;
+            let result: serde_json::Value = serde_json::from_str(&parent.result_json)?;
+            assert_eq!(result["failed"], 1);
+            assert_eq!(result["failed_jobs"][0]["node_id"], "switch-01");
+            assert_eq!(result["failed_jobs"][0]["error_code"], "UpdateInProgress");
+
+            let mixed = request(vec![
+                switch("switch-01", proxy.port),
+                switch("switch-01", duplicate_proxy.port),
+                switch("switch-02", other_proxy.port),
+            ]);
             let response = service
-                .handle_update_firmware(tonic::Request::new(rm::UpdateFirmwareRequest {
-                    rack_id: "recovery-mock-rack".to_owned(),
-                    node_id: "recovery-mock-node".to_owned(),
-                    filename: "bmc.bin".to_owned(),
-                    target: "bmc".to_owned(),
-                    force_update: true,
-                    ..Default::default()
-                }))
+                .handle_batch_update_firmware(tonic::Request::new(mixed))
                 .await?
                 .into_inner();
 
-            assert_eq!(response.status, rm::ReturnCode::Failure as i32);
+            let batch = response.response.ok_or("missing batch response")?;
 
-            assert_eq!(
-                response.error_code,
-                rm::FirmwareUpdateError::UpdateInProgress as i32
+            assert_eq!(batch.status, rm::ReturnCode::Failure as i32);
+            assert_eq!(response.jobs.len(), 1);
+            assert_eq!(response.jobs[0].node_id, "switch-02");
+            let stats = batch.stats.ok_or("missing batch stats")?;
+            assert_eq!(stats.total_nodes, 3);
+            assert_eq!(stats.successful_nodes, 1);
+            assert_eq!(stats.failed_nodes, 2);
+            assert_eq!(batch.node_results.len(), 2);
+            let duplicate = &batch.node_results[1];
+            assert_eq!(duplicate.node_id, "switch-01");
+            assert_eq!(duplicate.status, rm::ReturnCode::Failure as i32);
+            assert!(duplicate.error_message.contains("duplicate target"));
+
+            let parent = service
+                .job_tracker
+                .get_job(&batch.job_id)
+                .ok_or("missing parent job")?;
+
+            assert_eq!(parent.child_job_ids.len(), 2);
+            assert!(parent.child_job_ids.contains(&response.jobs[0].job_id));
+            let child_id = parent.child_job_ids.first().ok_or("missing child job")?;
+
+            let failure = service
+                .job_tracker
+                .get_job(child_id)
+                .ok_or("missing child job")?;
+
+            assert_eq!(failure.error_code, JobError::UpdateInProgress);
+            assert!(failure.result_json.contains("scope_admission"));
+            assert!(duplicate.error_message.contains(child_id));
+            assert_eq!(refreshes.load(Ordering::Relaxed), 2);
+
+            assert!(
+                server
+                    .received_requests()
+                    .await
+                    .ok_or("missing requests")?
+                    .is_empty()
             );
-
-            assert_eq!(updates.load(Ordering::SeqCst), 0);
-            assert_eq!(powercycles.load(Ordering::SeqCst), 0);
         }
 
         Ok(())

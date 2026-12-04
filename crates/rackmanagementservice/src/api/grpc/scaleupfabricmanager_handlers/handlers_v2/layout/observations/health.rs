@@ -100,11 +100,11 @@ impl From<&ObservedPlacement> for ObservedIdentity {
 /// inventory. Missing GPUs are allowed here so switch control planes can converge
 /// before GPU software is installed; data-plane health still reports missing GPUs.
 fn live_membership_matches(
-    topology: &crate::libnmxc::nmxc_model::NmxFmTopologyInfo,
+    topology: &crate::libnmxc::nmxc_model::FmTopologyInfo,
     expected_switches: &[ObservedPlacement],
     expected_computes: &[ObservedPlacement],
 ) -> bool {
-    use crate::libnmxc::nmxc_model::nmx_device_topo_info::Device;
+    use crate::libnmxc::nmxc_model::device_topo_info::Device;
 
     let switches: std::collections::BTreeSet<_> = expected_switches
         .iter()

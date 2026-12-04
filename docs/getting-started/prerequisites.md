@@ -26,8 +26,9 @@ For a local (non-Docker) build:
   runner used by the [`Justfile`](https://github.com/dsx-ai-factory/nv-rms/blob/main/Justfile)
   build and Docker helpers. Install via `cargo install just` or `brew install just`.
 
-For a **Docker-based build**, **Docker 24+** is needed; all toolchain
-dependencies are installed inside the builder image.
+For a **Docker-based build**, **Docker 24+** with Buildx installed and BuildKit
+enabled is needed. All toolchain dependencies are installed inside the builder
+image.
 
 On Debian/Ubuntu, the full system dependency set is:
 

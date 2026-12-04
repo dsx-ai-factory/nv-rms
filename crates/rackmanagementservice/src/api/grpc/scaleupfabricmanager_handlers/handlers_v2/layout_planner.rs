@@ -9,7 +9,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::config::fabric_layout::{
     FabricLayoutProfile, FabricLinkState, FabricPosition, FabricStaticConfigAction,
-    validate_static_config_key, validate_static_config_value,
 };
 
 use librms::protos::{rack_manager as rm, rack_manager_v2 as rm_v2};
@@ -575,26 +574,20 @@ fn resolve_controller_config(
                 },
             )
             .collect(),
+        ha_config: None,
     };
 
     Ok((config, absent))
 }
 
-/// Normalizes caller settings and checks the same literal rules used by the catalog.
+/// Normalizes caller settings using the rules every request arm shares.
+///
+/// Planning reports failures as plain strings, so the shared validator's status
+/// is reduced to its message here.
 fn validate_managed_config(
     config: rm_v2::ScaleUpFabricConfig,
 ) -> Result<rm_v2::ScaleUpFabricConfig, String> {
-    let config = super::validate_scale_up_fabric_config(config)
-        .map_err(|error| error.message().to_owned())?;
-
-    validate_static_config_value(&config.topology_type)?;
-
-    for entry in &config.extra_static_configs {
-        validate_static_config_key(&entry.config_file_name, &entry.key)?;
-        validate_static_config_value(&entry.value)?;
-    }
-
-    Ok(config)
+    super::validate_scale_up_fabric_config(config).map_err(|error| error.message().to_owned())
 }
 
 #[cfg(test)]

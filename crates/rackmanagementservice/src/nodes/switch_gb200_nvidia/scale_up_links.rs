@@ -146,29 +146,39 @@ impl SwitchGb200Nvidia {
     }
 
     async fn read_scale_up_link_config(&self, endpoint: &str) -> Result<InterfaceCollection> {
-        let response = self
+        let mut response = self
             .nvue_http_get(endpoint, HttpClient::DEFAULT_TIMEOUT)
             .await?;
 
-        if !response.is_object() {
+        let Some(root) = response.as_object_mut() else {
             return Err(RmsError::internal(
                 "invalid NVUE interface response: expected an object",
             ));
-        }
+        };
 
         // The interface endpoint fills defaults even with filled=false. Only
         // root configuration reads distinguish absent overrides from explicit UP.
-        let interfaces: InterfaceCollection = if endpoint == INTERFACE_APPLIED_ENDPOINT {
+        let effective = endpoint == INTERFACE_APPLIED_ENDPOINT;
+
+        let interfaces = if effective {
+            Some(root)
+        } else {
+            root.get_mut("interface")
+                .and_then(|value| value.as_object_mut())
+        };
+
+        // Fields on unrelated interfaces need not match the fabric-link schema.
+        if let Some(interfaces) = interfaces {
+            interfaces.retain(|id, _| is_scale_up_interface(id));
+        }
+
+        if effective {
             serde_json::from_value(response)
         } else {
             serde_json::from_value::<InterfaceRootConfig>(response).map(|root| root.interface)
         }
-        .map_err(|error| RmsError::internal(format!("invalid NVUE interface response: {error}")))?;
-
-        Ok(interfaces
-            .into_iter()
-            .filter(|(interface_id, _)| is_scale_up_interface(interface_id))
-            .collect())
+        // Serde type errors can include raw values from the switch response.
+        .map_err(|_| RmsError::internal("invalid NVUE fabric link configuration"))
     }
 }
 
@@ -489,7 +499,7 @@ mod tests {
                         "acp1": {"link": {"state": {"up": {}}}},
                         "acp2": {"link": {"state": {"down": {}}}},
                         "fnm1": {"type": "fnm"},
-                        "eth0": {"link": {"state": {"up": {}}}}
+                        "eth0": {"link": null}
                     }
                 })))
                 .expect(1)

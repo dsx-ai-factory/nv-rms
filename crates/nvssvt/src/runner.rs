@@ -28,7 +28,7 @@ use crate::error::NvssvtError;
 
 /// Fields needed to launch an NVSSVT run, mirroring the subset of
 /// `nvssvt_server.py`'s `LaunchRequest` that RMS drives (itself a mapping of
-/// NVSSVT CLI flags, see `src/nvssvt_cli_help.py` in the NVSSVT repo).
+/// NVSSVT CLI flags).
 /// Everything not listed here falls back to NVSSVT's own CLI defaults.
 #[derive(Clone, Default)]
 pub struct StartScanFields {
@@ -40,8 +40,6 @@ pub struct StartScanFields {
     pub host_pwd: Option<String>,
     /// NVSSVT qualification level(s) to run.
     pub quallevel: Vec<String>,
-    /// NVSSVT's `--config-override`, passed through untouched.
-    pub config_override: Option<String>,
 }
 
 impl std::fmt::Debug for StartScanFields {
@@ -56,7 +54,6 @@ impl std::fmt::Debug for StartScanFields {
             host_user,
             host_pwd,
             quallevel,
-            config_override,
         } = self;
         f.debug_struct("StartScanFields")
             .field("bmc_ip", bmc_ip)
@@ -66,7 +63,6 @@ impl std::fmt::Debug for StartScanFields {
             .field("host_user", host_user)
             .field("host_pwd", &redacted(host_pwd))
             .field("quallevel", quallevel)
-            .field("config_override", config_override)
             .finish()
     }
 }
@@ -82,7 +78,6 @@ impl From<StartScanFields> for LaunchRequestBody {
             host_user: fields.host_user,
             host_pwd: fields.host_pwd,
             quallevel: fields.quallevel,
-            config_override: fields.config_override,
         }
     }
 }
@@ -267,10 +262,8 @@ mod tests {
 
         assert_eq!(json["bmc_ip"], "10.0.0.5");
         assert_eq!(json["quallevel"][0], "NICo");
-        // An unset run id is omitted, leaving the launcher to generate one;
-        // likewise an unset config override, leaving NVSSVT's own default.
+        // An unset run id is omitted, leaving the launcher to generate one.
         assert!(json.get("run_id").is_none());
-        assert!(json.get("config_override").is_none());
         // Unset optionals are omitted so the launcher applies its own CLI
         // defaults rather than receiving explicit nulls.
         assert!(json.get("bmc_user").is_none());

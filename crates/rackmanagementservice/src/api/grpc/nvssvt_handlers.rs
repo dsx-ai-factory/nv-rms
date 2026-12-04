@@ -80,7 +80,6 @@ pub(crate) const SYSTEM_VALIDATION_QUALLEVEL: &str = "NICo";
 fn node_scan_fields(
     node: &rm::NodeInfo,
     insecure_bmc: bool,
-    config_override: &str,
 ) -> std::result::Result<StartScanFields, String> {
     let flat = flatten_node_info(node).map_err(|e| e.message)?;
     let bmc = flat.bmc_endpoint(insecure_bmc).map_err(|e| e.message)?;
@@ -97,16 +96,7 @@ fn node_scan_fields(
     }
     let host = flat.optional_host_endpoint().map_err(|e| e.message)?;
 
-    // Passed through verbatim: RMS does not interpret NVSSVT's config
-    // overrides, and an empty string means "not set" rather than "override
-    // with nothing".
-    let config_override = (!config_override.is_empty()).then(|| config_override.to_owned());
-
-    Ok(scan_fields_for_endpoints(
-        &bmc,
-        host.as_ref(),
-        config_override,
-    ))
+    Ok(scan_fields_for_endpoints(&bmc, host.as_ref()))
 }
 
 /// Builds NVSSVT launch fields from a node's BMC (required) and host OS
@@ -119,7 +109,6 @@ fn node_scan_fields(
 fn scan_fields_for_endpoints(
     bmc: &EndpointConfig,
     host: Option<&EndpointConfig>,
-    config_override: Option<String>,
 ) -> StartScanFields {
     let (bmc_user, bmc_pwd) = endpoint_user_pass(bmc);
     let (host_ip, host_user, host_pwd) = match host {
@@ -138,7 +127,6 @@ fn scan_fields_for_endpoints(
         host_user,
         host_pwd,
         quallevel: vec![SYSTEM_VALIDATION_QUALLEVEL.to_string()],
-        config_override,
     }
 }
 
@@ -367,6 +355,22 @@ async fn start_system_validation(
     insecure_bmc: bool,
     request: rm_v2::StartSystemValidationRequest,
 ) -> rm_v2::StartSystemValidationResponse {
+    // Scans run at the fixed NICo profile. The field is still part of the
+    // request message, so refuse a value rather than silently scan with
+    // different settings than the caller asked for.
+    if !request.config_override.is_empty() {
+        return rm_v2::StartSystemValidationResponse {
+            response: Some(batch_response(
+                String::new(),
+                0,
+                0,
+                Vec::new(),
+                "config_override is not supported: system validation runs the fixed NICo profile",
+            )),
+            jobs: Vec::new(),
+        };
+    }
+
     let devices: Vec<rm::NodeInfo> = request.nodes.map(|nodes| nodes.nodes).unwrap_or_default();
 
     if devices.is_empty() {
@@ -391,7 +395,7 @@ async fn start_system_validation(
 
     for device in devices {
         let node_id = device.node_id.clone();
-        match node_scan_fields(&device, insecure_bmc, &request.config_override) {
+        match node_scan_fields(&device, insecure_bmc) {
             Ok(fields) => {
                 let scan_key = scan_node_id(&fields).to_owned();
 
@@ -1209,32 +1213,34 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn the_config_override_is_forwarded_to_nvssvt() {
+    async fn a_config_override_is_refused_and_nothing_is_launched() {
         let server = mock_launcher(completed_status()).await;
         let service = test_service(runner_for(&server));
 
         let mut request = scan_request("10.0.0.5");
         request.config_override = "power_limit=500".to_owned();
 
-        service.start(request).await;
+        let response = service.start(request).await;
 
-        assert_eq!(
-            launch_body(&server).await["config_override"],
-            "power_limit=500"
+        assert!(response.jobs.is_empty());
+        assert_eq!(launch_count(&server).await, 0);
+        let batch = response.response.expect("batch response");
+        assert!(
+            batch.message.contains("config_override is not supported"),
+            "{batch:?}"
         );
     }
 
     #[tokio::test]
-    async fn an_empty_config_override_is_omitted_rather_than_sent_blank() {
+    async fn the_launch_body_carries_only_the_nico_profile_fields() {
         let server = mock_launcher(completed_status()).await;
         let service = test_service(runner_for(&server));
 
         service.start(scan_request("10.0.0.5")).await;
 
-        // proto3 has no unset string, so an empty one must not reach NVSSVT as
-        // an explicit empty --config-override.
         let body = launch_body(&server).await;
         assert!(body.get("config_override").is_none(), "{body}");
+        assert_eq!(body["quallevel"], serde_json::json!(["NICo"]));
     }
 
     #[tokio::test]

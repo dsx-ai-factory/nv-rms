@@ -16,7 +16,6 @@
  */
 
 //! Scale benchmarks — measures Rust service performance at 100–10k node scale
-//! using an in-process Redfish simulator. Large benchmark cases share a
 //! using an in-process Redfish simulator. Each node is backed by its own
 //! dedicated OS-assigned listener; large benchmark cases therefore require an
 //! elevated file-descriptor limit (see `ulimit` note below).
@@ -28,25 +27,28 @@
 //! ulimit -n 100000
 //! ```
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use librms::protos::rack_manager;
-use librms::protos::rack_manager::rack_manager_client::RackManagerClient;
-use rack_manager::*;
 use rackmanagementservice::api::grpc::server::{GrpcServer, TlsMode};
 use rackmanagementservice::metrics::{self, MetricsInfo};
 use rackmanagementservice::orchestrator::job_tracker::JobTracker;
 use rackmanagementservice::orchestrator::rack_manager::RackManager;
 use rackmanagementservice::persistence::Backends;
+
 use redfish_test_support::{RedfishFixture, RedfishSimulator};
+
+use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use librms::protos::rack_manager;
+use librms::protos::rack_manager::rack_manager_client::RackManagerClient;
+use rack_manager::*;
 
 const COMPUTE_HOST: &str = "127.0.0.1";
 
 /// Job-tracker capacity for benchmarks that never create tracked jobs
-/// (node registration, power-state, firmware inventory). Mirrors the
+/// (power-state and firmware inventory). Mirrors the
 /// production default so those paths exercise the real configuration.
 const DEFAULT_BENCH_MAX_TRACKED_JOBS: usize = 10_000;
 
@@ -149,7 +151,11 @@ fn make_node(id: usize, port: u16) -> NodeInfo {
 // larger bound.
 async fn start_grpc_server(
     max_tracked_jobs: usize,
-) -> (GrpcServer, RackManagerClient<tonic::transport::Channel>) {
+) -> (
+    GrpcServer,
+    RackManagerClient<tonic::transport::Channel>,
+    Arc<RackManager>,
+) {
     let _metrics_registry = metrics::init(&MetricsInfo {
         grpc_port: 0,
         firmware_dir: String::new(),
@@ -164,8 +170,10 @@ async fn start_grpc_server(
             .build()
             .unwrap(),
     );
+
     let tmp_fw_dir = std::env::temp_dir();
-    let mut server = GrpcServer::new(0, rm, jt, Backends::memory())
+
+    let mut server = GrpcServer::new(0, rm.clone(), jt, Backends::memory())
         .with_firmware_dir(tmp_fw_dir)
         .with_insecure_listener();
 
@@ -179,7 +187,7 @@ async fn start_grpc_server(
 
     let addr = format!("http://127.0.0.1:{port}");
     let client = RackManagerClient::connect(addr).await.unwrap();
-    (server, client)
+    (server, client, rm)
 }
 
 // Start the Redfish simulator with N logical node ports.
@@ -200,94 +208,52 @@ async fn start_mockup_with_task_delay(n: usize, task_delay_seconds: f32) -> Redf
         .await
 }
 
-// Register N nodes via gRPC in batches of 500, using actual mockup ports
-async fn add_n_nodes(
-    client: &mut RackManagerClient<tonic::transport::Channel>,
-    n: usize,
-    ports: &[u16],
-) {
-    let batch_size = 500;
-    for start in (0..n).step_by(batch_size) {
-        let end = (start + batch_size).min(n);
-        let nodes: Vec<_> = (start..end).map(|i| make_node(i, ports[i])).collect();
-        let resp = client
-            .create_nodes(CreateNodesRequest {
-                nodes: Some(NodeSet { nodes }),
-            })
-            .await
-            .unwrap()
-            .into_inner();
-        let response = resp.response.expect("CreateNodesResponse missing response");
-        assert_eq!(
-            response.status,
-            ReturnCode::Success as i32,
-            "CreateNodes failed: {}",
-            response.message
-        );
-    }
-}
-
-// ── Benchmark 1: Node registration throughput ──
-// Measures: gRPC overhead + rack/node creation in memory (no Redfish calls)
-// Production scenario: initial rack provisioning
-// No mockup needed — CreateNodes stores node config but never contacts the BMC.
-
-fn bench_add_nodes(c: &mut Criterion) {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let mut group = c.benchmark_group("add_nodes");
-    group.sample_size(10);
-
-    for n in [100, 1_000, 10_000] {
-        group.throughput(Throughput::Elements(n as u64));
-        group.bench_with_input(BenchmarkId::from_parameter(n), &n, |b, &n| {
-            b.to_async(&rt).iter(|| async {
-                // Each iteration: fresh server → register all nodes → tear down
-                let (mut server, mut client) =
-                    start_grpc_server(DEFAULT_BENCH_MAX_TRACKED_JOBS).await;
-                let dummy_ports: Vec<u16> = (0..n).map(|_| 443).collect();
-                add_n_nodes(&mut client, n, &dummy_ports).await;
-                server.stop_without_awaiting_terminal();
-            });
-        });
-    }
-
-    group.finish();
-}
-
-// ── Benchmark 2: Concurrent GetPowerState ──
+// ── Benchmark 2: Concurrent BatchGetPowerState ──
 // Measures: N parallel gRPC calls, each triggering an HTTPS GET to a BMC endpoint
 // Production scenario: monitoring dashboard polling power state of all nodes
 
 fn bench_concurrent_power_state(c: &mut Criterion) {
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let mut group = c.benchmark_group("concurrent_power_state");
+    let mut group = c.benchmark_group("concurrent_batch_power_state");
+
     group.sample_size(10);
     group.measurement_time(Duration::from_secs(30));
 
     for n in [100, 1_000, 10_000] {
-        // Setup: start mockup + gRPC server, pre-register all nodes (not measured)
-        let (mut server, client, mockup) = rt.block_on(async {
+        // Prepare the simulator, server, and caller-supplied node endpoints.
+        let (mut server, client, mockup, nodes) = rt.block_on(async {
             let mockup = start_mockup(n).await;
-            let (server, mut client) = start_grpc_server(DEFAULT_BENCH_MAX_TRACKED_JOBS).await;
-            add_n_nodes(&mut client, n, mockup.ports()).await;
-            (server, client, mockup)
+
+            let (server, client, _) = start_grpc_server(DEFAULT_BENCH_MAX_TRACKED_JOBS).await;
+
+            let nodes = mockup
+                .ports()
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(index, port)| make_node(index, port))
+                .collect::<Vec<_>>();
+
+            (server, client, mockup, nodes)
         });
 
         group.throughput(Throughput::Elements(n as u64));
-        group.bench_with_input(BenchmarkId::from_parameter(n), &n, |b, &n| {
+        group.bench_with_input(BenchmarkId::from_parameter(n), &n, |b, _| {
             b.to_async(&rt).iter(|| {
                 let client = client.clone();
+                let nodes = nodes.clone();
+
                 async move {
-                    // Fire N concurrent GetPowerState RPCs (one per node)
-                    let handles: Vec<_> = (0..n)
-                        .map(|i| {
+                    // Fire N concurrent BatchGetPowerState RPCs (one per node)
+                    let handles: Vec<_> = nodes
+                        .into_iter()
+                        .map(|node| {
                             let mut c = client.clone();
                             tokio::spawn(async move {
                                 // Each call: gRPC → handler → HTTPS GET to BMC → parse JSON →
                                 // return
-                                c.get_power_state(GetPowerStateRequest {
-                                    node_id: format!("c-{i:05}"),
-                                    rack_id: "rack-bench".into(),
+                                c.batch_get_power_state(BatchGetPowerStateRequest {
+                                    nodes: Some(NodeSet { nodes: vec![node] }),
                                 })
                                 .await
                                 .unwrap()
@@ -295,8 +261,21 @@ fn bench_concurrent_power_state(c: &mut Criterion) {
                             })
                         })
                         .collect();
-                    // Wait for all N power state queries to complete
-                    futures::future::join_all(handles).await
+
+                    // Reject failed queries before accepting the measurement.
+                    let responses = futures::future::join_all(handles).await;
+
+                    for response in responses {
+                        let response = response.unwrap();
+                        let common = response.response.unwrap();
+
+                        assert_eq!(
+                            common.status,
+                            ReturnCode::Success as i32,
+                            "power-state query failed: {}",
+                            common.message
+                        );
+                    }
                 }
             });
         });
@@ -310,40 +289,52 @@ fn bench_concurrent_power_state(c: &mut Criterion) {
     group.finish();
 }
 
-// ── Benchmark 3: Concurrent GetNodeFirmwareInventory ──
+// ── Benchmark 3: Concurrent BatchGetFirmwareInventory ──
 // Measures: N parallel gRPC calls, each triggering ~20 sequential HTTPS GETs per node
 // Production scenario: pre-update audit of firmware versions across the fleet
 
 fn bench_concurrent_firmware_inventory(c: &mut Criterion) {
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let mut group = c.benchmark_group("concurrent_firmware_inventory");
+    let mut group = c.benchmark_group("concurrent_batch_firmware_inventory");
+
     group.sample_size(10);
     group.measurement_time(Duration::from_secs(60));
 
     for n in [100, 1_000, 10_000] {
-        // Setup: start mockup + gRPC server, pre-register all nodes (not measured)
-        let (mut server, client, mockup) = rt.block_on(async {
+        // Prepare the simulator, server, and caller-supplied node endpoints.
+        let (mut server, client, mockup, nodes) = rt.block_on(async {
             let mockup = start_mockup(n).await;
-            let (server, mut client) = start_grpc_server(DEFAULT_BENCH_MAX_TRACKED_JOBS).await;
-            add_n_nodes(&mut client, n, mockup.ports()).await;
-            (server, client, mockup)
+
+            let (server, client, _) = start_grpc_server(DEFAULT_BENCH_MAX_TRACKED_JOBS).await;
+
+            let nodes = mockup
+                .ports()
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(index, port)| make_node(index, port))
+                .collect::<Vec<_>>();
+
+            (server, client, mockup, nodes)
         });
 
         group.throughput(Throughput::Elements(n as u64));
-        group.bench_with_input(BenchmarkId::from_parameter(n), &n, |b, &n| {
+        group.bench_with_input(BenchmarkId::from_parameter(n), &n, |b, _| {
             b.to_async(&rt).iter(|| {
                 let client = client.clone();
+                let nodes = nodes.clone();
+
                 async move {
                     // Fire N concurrent firmware inventory queries
-                    let handles: Vec<_> = (0..n)
-                        .map(|i| {
+                    let handles: Vec<_> = nodes
+                        .into_iter()
+                        .map(|node| {
                             let mut c = client.clone();
                             tokio::spawn(async move {
                                 // Each call: gRPC → handler → GET collection + GET each member →
                                 // aggregate
-                                c.get_node_firmware_inventory(GetNodeFirmwareInventoryRequest {
-                                    node_id: format!("c-{i:05}"),
-                                    rack_id: "rack-bench".into(),
+                                c.batch_get_firmware_inventory(BatchGetFirmwareInventoryRequest {
+                                    nodes: Some(NodeSet { nodes: vec![node] }),
                                 })
                                 .await
                                 .unwrap()
@@ -351,8 +342,21 @@ fn bench_concurrent_firmware_inventory(c: &mut Criterion) {
                             })
                         })
                         .collect();
-                    // Wait for all N inventory queries to complete
-                    futures::future::join_all(handles).await
+
+                    // Reject failed queries before accepting the measurement.
+                    let responses = futures::future::join_all(handles).await;
+
+                    for response in responses {
+                        let response = response.unwrap();
+                        let common = response.response.unwrap();
+
+                        assert_eq!(
+                            common.status,
+                            ReturnCode::Success as i32,
+                            "firmware-inventory query failed: {}",
+                            common.message
+                        );
+                    }
                 }
             });
         });
@@ -372,7 +376,8 @@ fn bench_concurrent_firmware_inventory(c: &mut Criterion) {
 
 fn bench_parallel_firmware_updates(c: &mut Criterion) {
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let mut group = c.benchmark_group("parallel_firmware_updates");
+    let mut group = c.benchmark_group("parallel_batch_firmware_updates");
+
     group.sample_size(10);
     group.measurement_time(Duration::from_secs(30));
 
@@ -383,37 +388,53 @@ fn bench_parallel_firmware_updates(c: &mut Criterion) {
     let fw_path = tmp.to_str().unwrap().to_owned();
 
     for n in [100, 1_000, 10_000] {
-        // Setup: start mockup with fast task completion (0.1s), pre-register nodes
-        let (mut server, client, mockup) = rt.block_on(async {
+        // Prepare the server and simulator with fast task completion (0.1s).
+        let (mut server, client, mockup, nodes) = rt.block_on(async {
             let mockup = start_mockup_with_task_delay(n, 0.1).await;
-            let (server, mut client) = start_grpc_server(UNBOUNDED_BENCH_MAX_TRACKED_JOBS).await;
-            add_n_nodes(&mut client, n, mockup.ports()).await;
-            (server, client, mockup)
+
+            let (server, client, _) = start_grpc_server(UNBOUNDED_BENCH_MAX_TRACKED_JOBS).await;
+
+            let nodes = mockup
+                .ports()
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(index, port)| make_node(index, port))
+                .collect::<Vec<_>>();
+
+            (server, client, mockup, nodes)
         });
 
         group.throughput(Throughput::Elements(n as u64));
-        group.bench_with_input(BenchmarkId::from_parameter(n), &n, |b, &n| {
+        group.bench_with_input(BenchmarkId::from_parameter(n), &n, |b, _| {
             let fw = fw_path.clone();
             b.to_async(&rt).iter(|| {
                 let mut client = client.clone();
                 let fw = fw.clone();
+                let nodes = nodes.clone();
+
                 async move {
                     // Phase 1: fire N concurrent async firmware update requests
-                    let handles: Vec<_> = (0..n)
-                        .map(|i| {
+                    let handles: Vec<_> = nodes
+                        .into_iter()
+                        .map(|node| {
                             let mut c = client.clone();
                             let fw = fw.clone();
                             tokio::spawn(async move {
                                 // Returns immediately with a job ID; actual upload runs in
                                 // background
-                                c.update_firmware(UpdateFirmwareRequest {
-                                    node_id: format!("c-{i:05}"),
-                                    rack_id: "rack-bench".into(),
-                                    filename: fw,
-                                    target: "HMC".into(),
-                                    activate: false,
-                                    force_update: false,
-                                    firmware_targets: vec![],
+                                c.batch_update_firmware(BatchUpdateFirmwareRequest {
+                                    nodes: Some(NodeSet { nodes: vec![node] }),
+                                    firmware_targets: HashMap::from([(
+                                        NodeType::ComputeGb200Nvidia as i32,
+                                        FirmwareTargetList {
+                                            targets: vec![FirmwareTarget {
+                                                target: "HMC".to_owned(),
+                                                filename: fw,
+                                            }],
+                                        },
+                                    )]),
+                                    ..Default::default()
                                 })
                                 .await
                                 .unwrap()
@@ -427,15 +448,19 @@ fn bench_parallel_firmware_updates(c: &mut Criterion) {
                         .into_iter()
                         .map(|r| {
                             let r = r.unwrap();
+                            let common = r.response.unwrap();
+
                             assert_eq!(
-                                r.status,
+                                common.status,
                                 ReturnCode::Success as i32,
-                                "UpdateNodeFirmwareAsync failed: code={} msg={}",
-                                r.error_code,
-                                r.message
+                                "firmware update failed: {}",
+                                common.message
                             );
-                            assert!(!r.job_id.is_empty(), "empty job_id with success status");
-                            r.job_id
+
+                            let job = r.jobs.into_iter().next().unwrap();
+
+                            assert!(!job.job_id.is_empty(), "empty job_id with success status");
+                            job.job_id
                         })
                         .collect();
 
@@ -444,27 +469,31 @@ fn bench_parallel_firmware_updates(c: &mut Criterion) {
                     loop {
                         tokio::time::sleep(Duration::from_millis(200)).await;
                         let mut all_done = true;
+
                         for jid in &job_ids {
-                            let job = client
-                                .get_firmware_job_status(GetFirmwareJobStatusRequest {
+                            let response = client
+                                .get_job_status(GetJobStatusRequest {
                                     job_id: jid.clone(),
+                                    include_child_job_states: false,
                                 })
                                 .await
                                 .unwrap()
                                 .into_inner();
-                            // Check if job reached a terminal state (completed or failed)
-                            let terminal = job.job_state == FirmwareJobState::Completed as i32
-                                || job.job_state == FirmwareJobState::Failed as i32;
-                            if !terminal {
-                                all_done = false;
-                                break;
-                            } else {
-                                assert!(
-                                    job.job_state == FirmwareJobState::Completed as i32,
-                                    "Failed firmware update for job {jid} with error: {}",
-                                    job.error_message
-                                );
-                            }
+
+                            assert_eq!(response.job_states.len(), 1);
+
+                            let job = response.job_states.into_iter().next().unwrap();
+
+                            assert_eq!(&job.job_id, jid);
+
+                            assert_ne!(
+                                job.execution_state,
+                                JobExecutionState::Failed as i32,
+                                "Failed firmware update for job {jid} with error: {}",
+                                job.error_message
+                            );
+
+                            all_done &= job.execution_state == JobExecutionState::Completed as i32;
                         }
                         if all_done {
                             break;
@@ -486,7 +515,6 @@ fn bench_parallel_firmware_updates(c: &mut Criterion) {
 
 criterion_group!(
     benches,
-    bench_add_nodes,
     bench_concurrent_power_state,
     bench_concurrent_firmware_inventory,
     bench_parallel_firmware_updates,

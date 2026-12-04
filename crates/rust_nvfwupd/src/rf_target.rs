@@ -363,7 +363,7 @@ fn message_id_has_failure_marker(message_id: &str) -> bool {
 ///
 /// This intentionally uses severity and message id, not free-form message text,
 /// to avoid treating successful diagnostic text as a failure.
-fn message_has_structured_failure(message: &Value) -> bool {
+pub(crate) fn message_has_structured_failure(message: &Value) -> bool {
     let severity = message
         .get("Severity")
         .or_else(|| message.get("MessageSeverity"))
@@ -2904,6 +2904,52 @@ mod tests {
         let requests = server.received_requests().await.unwrap();
         let body = String::from_utf8_lossy(&requests[1].body);
         assert!(body.contains("\"ResetToDefaultsType\":\"ResetAll\""));
+    }
+
+    #[tokio::test]
+    async fn pushuri_rejected_parameter_patch_stops_before_upload() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("PATCH"))
+            .and(path("/update"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("Bad Request"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/update"))
+            .respond_with(ResponseTemplate::new(202).set_body_json(json!({
+                "@odata.id": "/redfish/v1/TaskService/Tasks/1"
+            })))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let update_file = tmp.path().join("firmware.fwpkg");
+
+        tokio::fs::write(&update_file, b"firmware").await.unwrap();
+
+        let mut target = FailingPreconditionTarget::with_access(BmcAccess::mock_with_base_url(
+            server.uri(),
+            "mock",
+        ));
+
+        let task_id = target
+            .update_component_pushuri(
+                Some(&json!({"Targets": []})),
+                "/update",
+                update_file.to_str().unwrap(),
+                30,
+                None,
+                true,
+            )
+            .await;
+
+        assert!(task_id.is_none());
     }
 
     #[tokio::test]

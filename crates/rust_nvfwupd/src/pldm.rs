@@ -1449,6 +1449,83 @@ impl PldmParsedData {
 // PLDM struct
 // ---------------------------------------------------------------------------
 
+/// A GPU payload version and the raw APSKU identifier it applies to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuPackageVersion {
+    /// Raw APSKU bytes in Redfish-compatible hexadecimal order, not the
+    /// unpack command's transformed display value.
+    pub sku_id: String,
+    pub version: String,
+}
+
+/// Read GPU applicability records without extracting or executing payloads.
+///
+/// # Errors
+/// Returns an error for invalid PLDM metadata or GPU records without a usable
+/// SKU, version, or applicable component. Nested packages are not extracted.
+///
+/// # Examples
+/// ```no_run
+/// # async fn example() -> Result<(), String> {
+/// let versions = nvfwupd::pldm::gpu_package_versions("hgx.fwpkg").await?;
+/// assert!(versions.iter().all(|entry| !entry.sku_id.is_empty()));
+/// # Ok(()) }
+/// ```
+pub async fn gpu_package_versions(path: &str) -> Result<Vec<GpuPackageVersion>, String> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let parsed = PldmParsedData::parse(&path, false, "")?;
+        parsed.gpu_versions()
+    })
+    .await
+    .map_err(|error| format!("GPU package parser task failed: {error}"))?
+}
+
+impl PldmParsedData {
+    fn gpu_versions(&self) -> Result<Vec<GpuPackageVersion>, String> {
+        let mut versions = Vec::new();
+        for record in &self.device_records {
+            if !record
+                .component_image_set_version_string
+                .split(':')
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case("GPU"))
+            {
+                continue;
+            }
+            let sku_id = PLDM::get_ap_sku_from_descriptors(&record.descriptors, "GPU");
+            if self.component_images.len() < u64::BITS as usize
+                && record.applicable_components >> self.component_images.len() != 0
+            {
+                return Err("GPU package record references a missing component image".to_owned());
+            }
+            let indices = Self::get_applicable_indices(
+                record.applicable_components,
+                self.component_images.len().min(u64::BITS as usize),
+            );
+            if sku_id.is_empty() || indices.is_empty() {
+                return Err("GPU package record is missing applicability metadata".to_owned());
+            }
+            for index in indices {
+                let version = self.component_images[index].version_string.trim();
+                if version.is_empty() {
+                    return Err("GPU package record is missing its version".to_owned());
+                }
+                versions.push(GpuPackageVersion {
+                    sku_id: sku_id.clone(),
+                    version: version.to_owned(),
+                });
+            }
+        }
+        if versions.is_empty() {
+            return Err(
+                "package contains no directly readable GPU applicability records".to_owned(),
+            );
+        }
+        Ok(versions)
+    }
+}
+
 /// Parses PLDM firmware packages using a native binary parser.
 pub struct PLDM {
     pub m_pldm_dict: HashMap<String, Value>,
@@ -2491,6 +2568,56 @@ mod tests {
                 .map(String::as_str),
             Some("00.04.0066.0000_n05")
         );
+    }
+
+    #[test]
+    fn gpu_applicability_keeps_every_device_record_and_raw_sku_order() {
+        let mut parsed = PldmParsedData {
+            header: pldm_header(1),
+            device_records: vec![
+                DeviceIdRecord {
+                    descriptors: vec![vendor_descriptor("APSKU", &[0xa2, 0x02, 0, 0])],
+                    ..device_record_for_image_name("GPU:variant-a:")
+                },
+                DeviceIdRecord {
+                    applicable_components: 2,
+                    descriptors: vec![vendor_descriptor("APSKU", &[0xa1, 0x01, 0, 0])],
+                    ..device_record_for_image_name("GPU:variant-b:")
+                },
+                DeviceIdRecord {
+                    descriptors: vec![vendor_descriptor("APSKU", &[0xa3, 0x03, 0, 0])],
+                    ..device_record_for_image_name("GPU:variant-a:")
+                },
+            ],
+            component_images: vec![
+                component_image_for_version("1F"),
+                component_image_for_version("1E"),
+            ],
+        };
+        assert_eq!(
+            parsed.gpu_versions().unwrap(),
+            vec![
+                GpuPackageVersion {
+                    sku_id: "0xa2020000".into(),
+                    version: "1F".into()
+                },
+                GpuPackageVersion {
+                    sku_id: "0xa1010000".into(),
+                    version: "1E".into()
+                },
+                GpuPackageVersion {
+                    sku_id: "0xa3030000".into(),
+                    version: "1F".into()
+                },
+            ]
+        );
+        parsed.device_records[0].applicable_components = 5;
+        assert!(parsed.gpu_versions().is_err());
+        parsed.device_records[0].applicable_components = 1;
+        parsed.device_records[0].descriptors.clear();
+        assert!(parsed.gpu_versions().is_err());
+        parsed.device_records.clear();
+        assert!(parsed.gpu_versions().is_err());
     }
 
     #[test]

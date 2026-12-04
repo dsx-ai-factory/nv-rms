@@ -44,6 +44,12 @@ pub(super) struct ArtifactCatalog {
     pub(super) ready_artifacts: HashSet<String>,
 }
 
+/// Snapshot of a prepared object's cache, validated against its manifest.
+pub(super) struct ComparisonCache {
+    pub(super) root: PathBuf,
+    pub(super) ready_artifacts: HashSet<String>,
+}
+
 impl ArtifactCatalog {
     pub(super) fn preparing(manifest: &FirmwareManifest) -> Result<Self, String> {
         Ok(Self {
@@ -113,6 +119,40 @@ impl Artifact {
             self.transport.trim().to_ascii_lowercase().as_str(),
             "http" | "https" | "artifactory" | "jfrog"
         )
+    }
+
+    /// Reuse stored bytes for comparison only with a matching manifest digest.
+    /// No basename search or unverified cache fallback is permitted.
+    pub(super) async fn verified_comparison_cache(&self, cache: &Path) -> Option<PathBuf> {
+        let expected = self
+            .sha256
+            .as_deref()
+            .filter(|value| is_valid_sha256_hex(value))?;
+        let path = self.cache_path(cache).ok()?;
+        let actual = hash_cached_file(&path).await.ok()?;
+        actual.eq_ignore_ascii_case(expected).then_some(path)
+    }
+
+    /// Reuse an exact prepared artifact, not a filename-based cache guess.
+    /// Supplied hashes are always checked; the deployment's HTTP digest policy
+    /// also applies when the stored object predates that policy.
+    pub(super) async fn prepared_comparison_cache(
+        &self,
+        cache: &ComparisonCache,
+        require_sha256: bool,
+    ) -> Option<PathBuf> {
+        if self.sha256.is_some() {
+            return self.verified_comparison_cache(&cache.root).await;
+        }
+        if (require_sha256 && self.is_http()) || !cache.ready_artifacts.contains(&self.id) {
+            return None;
+        }
+        let path = self.cache_path(&cache.root).ok()?;
+        tokio::fs::metadata(&path)
+            .await
+            .ok()
+            .filter(|metadata| metadata.is_file())
+            .map(|_| path)
     }
 
     /// When SHA-256 is required, refuse HTTP(S) artifacts with no catalog digest
@@ -192,8 +232,10 @@ pub(super) fn has_download_location(location: &manifest::Location) -> bool {
 }
 
 /// Deduplicate references before starting I/O and bound the number of in-flight
-/// downloads. Only successful artifacts are returned; optional failures cannot
-/// accidentally become executable targets.
+/// downloads. Publish one ID per successful unique artifact through the optional
+/// channel without awaiting storage updates. The channel must have capacity for
+/// every unique input ID; reporting errors are logged without failing downloads.
+/// Optional failures cannot accidentally become executable targets.
 pub(super) async fn materialize(
     artifacts: &[Artifact],
     cache: &Path,
@@ -201,6 +243,7 @@ pub(super) async fn materialize(
     require_sha256: bool,
     policy: &ArtifactDownloadPolicy,
     cancel: &CancellationToken,
+    progress: Option<tokio::sync::mpsc::Sender<String>>,
 ) -> Result<HashSet<String>, ArtifactError> {
     let client = build_artifact_http_client(policy.clone())?;
     let unique: BTreeMap<_, _> = artifacts
@@ -241,6 +284,12 @@ pub(super) async fn materialize(
         match result {
             Ok(()) => {
                 ready.insert(artifact.id.clone());
+
+                if let Some(progress) = &progress
+                    && let Err(error) = progress.try_send(artifact.id)
+                {
+                    tracing::warn!(context = artifact.context, %error, "cannot report artifact preparation progress");
+                }
             }
             Err(error) if artifact.required => {
                 tracing::error!(context = artifact.context, %error, "required artifact unavailable");

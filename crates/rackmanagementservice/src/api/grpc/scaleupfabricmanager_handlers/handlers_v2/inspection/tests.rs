@@ -5,6 +5,8 @@
 
 //! Live inspection regression tests.
 
+mod device_observations;
+
 use std::collections::VecDeque;
 
 use super::*;
@@ -122,7 +124,7 @@ fn hardware_samples(
     health: i32,
     computes: &[(&str, u64)],
 ) -> FabricSamples {
-    let location = nmx::NmxLocationInfo {
+    let location = nmx::LocationInfo {
         chassis_serial_number: serial.into(),
         tray_index: tray,
         location: None,
@@ -130,8 +132,8 @@ fn hardware_samples(
 
     let gpus = computes
         .iter()
-        .map(|(serial, tray)| nmx::NmxGpuTopoInfo {
-            loc: Some(nmx::NmxLocationInfo {
+        .map(|(serial, tray)| nmx::GpuTopoInfo {
+            loc: Some(nmx::LocationInfo {
                 chassis_serial_number: (*serial).into(),
                 tray_index: *tray,
                 location: None,
@@ -160,21 +162,27 @@ fn unidentified_node_faults_require_positive_counts_and_keep_resolved_members() 
             let mut samples = hardware_samples("rack-A", 5, 1, &[("rack-A", 1)]);
 
             if is_switch {
-                samples.switch_nodes.as_mut().unwrap().node_info_list.push(
-                    nmx::NmxSwitchNodeInfo {
+                samples
+                    .switch_nodes
+                    .as_mut()
+                    .unwrap()
+                    .node_info_list
+                    .push(nmx::SwitchNodeInfo {
                         num_switches: count,
                         node_health: nmx::SwitchNodeHealth::NmxSwitchNodeHealthUnhealthy as i32,
                         ..Default::default()
-                    },
-                );
+                    });
             } else {
-                samples.compute_nodes.as_mut().unwrap().node_info_list.push(
-                    nmx::NmxComputeNodeInfo {
+                samples
+                    .compute_nodes
+                    .as_mut()
+                    .unwrap()
+                    .node_info_list
+                    .push(nmx::ComputeNodeInfo {
                         num_gpus: count,
                         node_health: nmx::ComputeNodeHealth::NmxComputeNodeHealthUnhealthy as i32,
                         ..Default::default()
-                    },
-                );
+                    });
             }
 
             let switches = vec![switch_observation("s1", Some(true), 5)];
@@ -230,7 +238,7 @@ fn unidentified_node_faults_require_positive_counts_and_keep_resolved_members() 
 
 #[test]
 fn port_shortfalls_report_unknown_without_hiding_observed_link_faults() {
-    use nmx::nmx_device_topo_info::Device;
+    use nmx::device_topo_info::Device;
     use rm::ScaleUpFabricReportedStatus as Status;
 
     let cases = [
@@ -255,7 +263,7 @@ fn port_shortfalls_report_unknown_without_hiding_observed_link_faults() {
                 Device::GpuTopoInfo(device) => &mut device.port_topo_info,
             };
 
-            *ports = vec![nmx::NmxPortTopoInfo {
+            *ports = vec![nmx::PortTopoInfo {
                 port_type: nmx::PortType::NmxPortTypeGpu as i32,
                 port_admin_state: nmx::AdminState::NmxAdminStateUp as i32,
                 physical_state: nmx::PhysicalPortState::NmxPortPhysStateLinkup as i32,
@@ -594,20 +602,13 @@ fn unresolved_physical_identities_retain_partial_membership_and_errors() {
 fn configured_does_not_imply_healthy_when_evidence_is_missing() {
     use rm::ScaleUpFabricReportedStatus as Health;
 
-    for missing in [
-        "compute-inventory",
-        "gpu-topology",
-        "topology",
-        "controller",
-        "device-kind",
-    ] {
+    for missing in ["gpu-topology", "topology", "controller", "device-kind"] {
         let switches = vec![switch_observation("s1", Some(true), 5)];
 
-        let mut computes = vec![compute_observation("c1", 1)];
+        let computes = vec![compute_observation("c1", 1)];
         let mut samples = hardware_samples("rack-A", 5, 1, &[("rack-A", 1)]);
 
         match missing {
-            "compute-inventory" => computes.clear(),
             "gpu-topology" => samples = hardware_samples("rack-A", 5, 1, &[]),
             "topology" => samples.topology = Err("topology unavailable".into()),
             "controller" => samples.domain = Err("controller unavailable".into()),
@@ -616,7 +617,7 @@ fn configured_does_not_imply_healthy_when_evidence_is_missing() {
                 .as_mut()
                 .unwrap()
                 .device_topo_info
-                .push(nmx::NmxDeviceTopoInfo { device: None }),
+                .push(nmx::DeviceTopoInfo { device: None }),
             _ => unreachable!(),
         }
 
@@ -669,7 +670,7 @@ fn compute_ids_are_observed_deduplicated_and_never_inferred_from_inventory() {
     );
 
     assert!(observed.observation.compute_node_ids.is_empty());
-    assert!(!observed.reads["topology"].errors.is_empty());
+    assert!(observed.reads["topology"].errors.is_empty());
 }
 
 #[test]
@@ -727,7 +728,7 @@ fn unknown_controller_and_link_states_remain_observable() {
     samples.domain.as_mut().unwrap().control_plane_state = 901;
     samples.domain.as_mut().unwrap().nmx_controller_health = 902;
 
-    let Some(nmx::nmx_device_topo_info::Device::SwitchTopoInfo(switch_topology)) =
+    let Some(nmx::device_topo_info::Device::SwitchTopoInfo(switch_topology)) =
         samples.topology.as_mut().unwrap().device_topo_info[0]
             .device
             .as_mut()
@@ -932,6 +933,78 @@ fn malformed_ascii_and_multibyte_deadlines_return_errors_without_panicking() {
             result.unwrap_err().code(),
             tonic::Code::InvalidArgument,
             "{value:?}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn identity_deadline_preserves_completed_controller_samples() {
+    for stalled in [false, true] {
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(10);
+
+        let controller = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+
+            let mut observed = switch_observation("s1", Some(true), 5);
+            observed.location = None;
+
+            (observed, Some(hardware_samples("rack-A", 5, 2, &[])))
+        };
+
+        let identity = async {
+            if stalled {
+                std::future::pending().await
+            } else {
+                Ok(serde_json::from_value(serde_json::json!({
+                    "chassis-sn": "rack-A", "tray-index": "5", "slot-number": "1"
+                }))
+                .unwrap())
+            }
+        };
+
+        let (observed, samples) =
+            collection::collect_switch_reads(controller, identity, deadline).await;
+
+        assert_eq!(observed.enabled, Some(true));
+        assert_eq!(observed.reads["identity"].collected, !stalled);
+        assert_eq!(observed.location.is_none(), stalled);
+
+        assert_eq!(
+            Instant::now() - started,
+            Duration::from_secs(if stalled { 10 } else { 1 })
+        );
+
+        if stalled {
+            assert!(
+                observed.reads["identity"]
+                    .errors
+                    .iter()
+                    .any(|error| error.contains("deadline"))
+            );
+        }
+
+        let mut fabric = controller_observation("s1");
+
+        apply_samples(
+            &mut fabric,
+            &samples.expect("identity collection must not discard completed controller samples"),
+            std::iter::once(&observed),
+            &[],
+        );
+
+        let mut response = rm::InspectScaleUpFabricsResponse::default();
+
+        projection::project_observation(&mut response, vec![fabric], vec![observed], Vec::new());
+
+        assert_eq!(
+            response.fabrics[0].control_plane_state,
+            rm::ScaleUpFabricControlPlaneState::Configured as i32
+        );
+
+        assert_eq!(
+            response.fabrics[0].status,
+            rm::ScaleUpFabricReportedStatus::Abnormal as i32
         );
     }
 }

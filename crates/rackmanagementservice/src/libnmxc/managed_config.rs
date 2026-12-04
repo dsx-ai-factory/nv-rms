@@ -12,8 +12,63 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-use super::{Nmxc, nmxc_model};
+use super::{NMX_C_FM_CONFIG_FILE, NMX_C_TOPOLOGY_KEY, Nmxc, nmxc_model};
 use crate::utilities::filename::validate_non_hidden_basename;
+
+/// A controller static-configuration write that has passed RMS's name and
+/// literal-syntax rules.
+///
+/// [`Nmxc::set_static_config`] accepts only this type, so every path that
+/// reaches the controller is validated by construction rather than by
+/// convention. Build request-supplied writes with [`StaticConfigEntry::new`].
+/// The topology key is reserved and rejected there; the one caller that owns
+/// it uses [`StaticConfigEntry::topology`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StaticConfigEntry {
+    config_file_name: String,
+    key: String,
+    value: String,
+}
+
+impl StaticConfigEntry {
+    /// Validates a caller-supplied write before it can reach a controller.
+    pub(crate) fn new(config_file_name: &str, key: &str, value: &str) -> Result<Self, String> {
+        validate_static_config_key(config_file_name, key)?;
+        validate_static_config_value(value)?;
+
+        Ok(Self {
+            config_file_name: config_file_name.to_owned(),
+            key: key.to_owned(),
+            value: value.to_owned(),
+        })
+    }
+
+    /// Builds the reserved topology write that `new` refuses.
+    ///
+    /// Topology reaches the controller through the dedicated request field, so
+    /// the file and key are fixed here and only the literal is validated.
+    pub(crate) fn topology(value: &str) -> Result<Self, String> {
+        validate_static_config_value(value)?;
+
+        Ok(Self {
+            config_file_name: NMX_C_FM_CONFIG_FILE.to_owned(),
+            key: NMX_C_TOPOLOGY_KEY.to_owned(),
+            value: value.to_owned(),
+        })
+    }
+
+    pub(crate) fn config_file_name(&self) -> &str {
+        &self.config_file_name
+    }
+
+    pub(crate) fn key(&self) -> &str {
+        &self.key
+    }
+
+    pub(crate) fn value(&self) -> &str {
+        &self.value
+    }
+}
 
 /// Desired values or required absence, indexed by exact file name and key.
 type ConfigEntries = BTreeMap<(String, String), Option<String>>;
@@ -93,6 +148,22 @@ pub(crate) fn validate_static_config_name(file: &str, key: &str) -> Result<(), S
         || key.as_bytes().first().is_some_and(u8::is_ascii_digit)
     {
         return Err("key: managed static configuration requires an identifier key".into());
+    }
+
+    Ok(())
+}
+
+/// Validates target names and reserves topology for the dedicated topology field.
+pub(crate) fn validate_static_config_key(file: &str, key: &str) -> Result<(), String> {
+    validate_static_config_name(file, key)?;
+
+    if file.eq_ignore_ascii_case(NMX_C_FM_CONFIG_FILE)
+        && key.eq_ignore_ascii_case(NMX_C_TOPOLOGY_KEY)
+    {
+        return Err(
+            "key: managed static configuration topology must use the dedicated topology field"
+                .into(),
+        );
     }
 
     Ok(())
@@ -195,13 +266,20 @@ fn managed_directives(
 
 /// Requires every requested file exactly once and rejects ambiguous directives.
 fn complete_config(
-    response: &nmxc_model::NmxGetStaticConfigResponse,
+    response: &nmxc_model::StaticConfigResponse,
     desired: &ConfigEntries,
 ) -> Result<ManagedConfigSnapshot, String> {
     let files = response
         .static_config
         .as_ref()
-        .and_then(|config| config.config_file_contents.as_ref())
+        .and_then(|config| config.config.as_ref())
+        .and_then(|config| {
+            if let nmxc_model::static_config::Config::ConfigFileContents(files) = config {
+                Some(files)
+            } else {
+                None
+            }
+        })
         .ok_or_else(|| {
             "controller did not return complete requested configuration files".to_owned()
         })?;
@@ -381,12 +459,13 @@ pub(crate) async fn reconcile_config(
             .set_static_config_file(&file, &replacement, gateway)
             .await
         {
-            let (error_class, protocol_code) = match error {
+            let (error_class, protocol_code) = match &error {
                 crate::libnmxc::NmxcError::Status(status) => {
                     ("grpc_status", Some(status.code() as i32))
                 }
-                crate::libnmxc::NmxcError::NmxReturnCode { return_code, .. } => {
-                    ("nmx_status", Some(return_code))
+                crate::libnmxc::NmxcError::NmxReturnCode { .. }
+                | crate::libnmxc::NmxcError::HelloVersionMismatch { .. } => {
+                    ("nmx_status", error.nmx_return_code())
                 }
                 crate::libnmxc::NmxcError::MissingServerHeader { .. } => ("missing_header", None),
                 crate::libnmxc::NmxcError::Transport(_) => ("transport", None),
@@ -437,10 +516,17 @@ pub(crate) async fn reconcile_config(
         }
 
         changed = true;
-        client
-            .set_static_config(file, key, value, gateway)
-            .await
-            .ok();
+
+        // `ManagedConfig` accepts the reserved pair, so route it to the
+        // constructor that owns it. `new` refuses the pair on behalf of request
+        // callers that have a dedicated topology field; this helper has none.
+        let entry = if file.as_str() == NMX_C_FM_CONFIG_FILE && key.as_str() == NMX_C_TOPOLOGY_KEY {
+            StaticConfigEntry::topology(value)?
+        } else {
+            StaticConfigEntry::new(file, key, value)?
+        };
+
+        client.set_static_config(&entry, gateway).await.ok();
 
         current = read_config(client, config, gateway).await?;
 

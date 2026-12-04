@@ -29,6 +29,7 @@ fn fixture_config() -> PlannedFabric {
                 key: "owned".to_owned(),
                 value: "expected".to_owned(),
             }],
+            ha_config: None,
         },
     }
 }
@@ -75,6 +76,7 @@ async fn planned_sets_and_removals_preserve_key_casing_and_repeat_without_writes
             key: "log_flags".into(),
             value: "7".into(),
         }],
+        ha_config: None,
     };
 
     let fabrics = [rm_v2::ScaleUpFabricSpec {

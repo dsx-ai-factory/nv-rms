@@ -8,7 +8,10 @@
 mod health;
 mod sampling;
 
-pub(super) use health::{interpret_group, observation_identity};
+pub(super) use health::{
+    aggregate_health, interpret_group, observation_identity, operational_link_health,
+    reported_health,
+};
 pub(super) use sampling::{FabricSamples, sample_group};
 
 /// Chassis and tray identity used to match live devices to caller node IDs.

@@ -37,30 +37,44 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use librms::protos::rack_manager;
-use librms::protos::rack_manager::rack_manager_client::RackManagerClient;
-use librms::protos::rack_manager_v2;
-use librms::protos::rack_manager_v2::rack_manager_v2_client::RackManagerV2Client;
+use rackmanagementservice::api::grpc::conversions::flatten_node_info;
+use rackmanagementservice::api::grpc::node_type_resolver::resolve_node_info;
 use rackmanagementservice::api::grpc::server::{GrpcServer, SwitchTlsRoots, TlsMode};
+use rackmanagementservice::config::hardware_profiles::HardwareProfileCatalog;
 use rackmanagementservice::config::{
-    ExpectedInventoryCatalog, ExpectedInventoryProfiles, FirmwareTaskPollOptions, WorkflowTimings,
+    ExpectedInventoryCatalog, FirmwareTaskPollOptions, WorkflowTimings,
 };
+use rackmanagementservice::domain::node::{NodeKind, NodeType as DomainNodeType};
+use rackmanagementservice::domain::rack::NodeConfig;
 use rackmanagementservice::libnmxc::TlsMaterialStore;
 use rackmanagementservice::metrics;
 use rackmanagementservice::orchestrator::job_tracker::JobTracker;
 use rackmanagementservice::orchestrator::rack_manager::RackManager;
 use rackmanagementservice::persistence::Backends;
+
 use redfish_test_support::RedfishSimulator;
+
+use librms::protos::rack_manager;
+use librms::protos::rack_manager::rack_manager_client::RackManagerClient;
+use librms::protos::rack_manager_v2;
+use librms::protos::rack_manager_v2::rack_manager_v2_client::RackManagerV2Client;
 use tempfile::TempDir;
 
 use rack_manager::*;
 
 #[path = "grpc_e2e/hardware_profile_startup.rs"]
 mod hardware_profile_startup;
+#[path = "grpc_e2e/job_discovery.rs"]
+mod job_discovery;
+#[path = "grpc_e2e/lp30_firmware_comparison.rs"]
+mod lp30_firmware_comparison;
 
 // ApplyFirmwareObject always activates; the GB200 SOP includes a three-minute
 // stabilization plus recovery and post-activation inventory verification.
 const GB200_FIRMWARE_OBJECT_APPLY_TIMEOUT: Duration = Duration::from_secs(6 * 60);
+
+// Simulator-backed apply tests use a profile with short activation and verification waits.
+const SIMULATED_FIRMWARE_OBJECT_APPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
 // ══════════════════════════════════════════════════════════════════════════════
 //  Redfish simulator lifecycle (in-process Rust server)
@@ -71,6 +85,15 @@ fn write_synthetic_compute_fwpkg(path: &Path) {
 }
 
 fn write_synthetic_fwpkg(path: &Path, device_version: &[u8], component_version: &[u8]) {
+    write_synthetic_fwpkg_with_sku(path, device_version, component_version, None);
+}
+
+fn write_synthetic_fwpkg_with_sku(
+    path: &Path,
+    device_version: &[u8],
+    component_version: &[u8],
+    sku: Option<[u8; 4]>,
+) {
     const EXPECTED_UUID: [u8; 16] = [
         0xf0, 0x18, 0x87, 0x8c, 0xcb, 0x7d, 0x49, 0x43, 0x98, 0x00, 0xa0, 0x2f, 0x05, 0x9a, 0xca,
         0x02,
@@ -91,7 +114,7 @@ fn write_synthetic_fwpkg(path: &Path, device_version: &[u8], component_version: 
 
     pkg.push(1);
     pkg.extend_from_slice(&0u16.to_le_bytes());
-    pkg.push(0);
+    pkg.push(if sku.is_some() { 2 } else { 0 });
     pkg.extend_from_slice(&0u32.to_le_bytes());
     pkg.push(1);
     pkg.push(device_version.len() as u8);
@@ -100,6 +123,16 @@ fn write_synthetic_fwpkg(path: &Path, device_version: &[u8], component_version: 
     bitmap[0] = 0x01;
     pkg.extend_from_slice(&bitmap);
     pkg.extend_from_slice(device_version);
+    if let Some(sku) = sku {
+        pkg.extend_from_slice(&1u16.to_le_bytes()); // Initial IANA descriptor.
+        pkg.extend_from_slice(&4u16.to_le_bytes());
+        pkg.extend_from_slice(&[0x47, 0x16, 0, 0]);
+        pkg.extend_from_slice(&0xffffu16.to_le_bytes());
+        pkg.extend_from_slice(&11u16.to_le_bytes());
+        pkg.extend_from_slice(&[1, 5]);
+        pkg.extend_from_slice(b"APSKU");
+        pkg.extend_from_slice(&sku);
+    }
 
     pkg.extend_from_slice(&1u16.to_le_bytes());
     pkg.extend_from_slice(&0x000Au16.to_le_bytes());
@@ -166,10 +199,6 @@ async fn start_mockup() -> RedfishSimulator {
 const COMPUTE_HOST: &str = "127.0.0.1";
 const POWERSHELF_HOST: &str = "127.0.0.1";
 
-fn operation_response(response: &Option<OperationResponse>) -> &OperationResponse {
-    response.as_ref().expect("operation response must be set")
-}
-
 fn assert_stats(
     stats: &Option<NodeOperationStats>,
     total_nodes: u32,
@@ -212,26 +241,29 @@ async fn start_server_with_manager_and_catalog(
     rm: Arc<RackManager>,
     expected_inventory_catalog: ExpectedInventoryCatalog,
 ) -> (E2eServer, E2eClient) {
-    start_server_with_manager_catalog_and_switch_tls_roots(
+    start_server_with_config(
         rm,
         expected_inventory_catalog,
         SwitchTlsRoots {
             insecure_switch: true,
             ..SwitchTlsRoots::default()
         },
+        None,
     )
     .await
 }
 
-async fn start_server_with_manager_catalog_and_switch_tls_roots(
+async fn start_server_with_config(
     rm: Arc<RackManager>,
     expected_inventory_catalog: ExpectedInventoryCatalog,
     switch_tls_roots: SwitchTlsRoots,
+    hardware_profiles: Option<HardwareProfileCatalog>,
 ) -> (E2eServer, E2eClient) {
     let firmware_dir = TempDir::new().expect("create firmware TempDir");
     let jt = Arc::new(JobTracker::new());
 
-    let mut grpc_server = GrpcServer::new(0, rm, jt, Backends::memory())
+    let backends = Backends::memory();
+    let mut grpc_server = GrpcServer::new(0, rm.clone(), jt, backends.clone())
         .with_firmware_dir(firmware_dir.path())
         .with_expected_inventory_catalog(expected_inventory_catalog)
         .with_workflow_timings(WorkflowTimings {
@@ -246,6 +278,10 @@ async fn start_server_with_manager_catalog_and_switch_tls_roots(
         })
         .with_insecure_listener()
         .with_switch_tls_roots(switch_tls_roots);
+
+    if let Some(profiles) = hardware_profiles {
+        grpc_server = grpc_server.with_hardware_profiles(profiles);
+    }
 
     let (incoming, port) = grpc_server.bind_localhost_ephemeral_port().unwrap();
 
@@ -272,8 +308,11 @@ async fn start_server_with_manager_catalog_and_switch_tls_roots(
         E2eServer {
             server: grpc_server,
             firmware_dir,
+            backends,
+            port,
         },
         E2eClient {
+            inventory: rm,
             rack_manager,
             rack_manager_v2,
         },
@@ -284,13 +323,59 @@ async fn start_server() -> (E2eServer, E2eClient) {
     start_server_with_manager(Arc::new(RackManager::new())).await
 }
 
+/// Keeps the shipped GB200 update plan but shortens waits for simulated hardware.
+async fn start_server_with_fast_compute_firmware() -> (E2eServer, E2eClient) {
+    use noyalib::compat::serde_yaml;
+
+    let profiles = TempDir::new().expect("create hardware profile directory");
+
+    let source = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../hardware-profiles/v1/compute_gb200_nvidia.yaml"
+    ));
+
+    let mut profile: serde_json::Value = serde_yaml::from_str(source).unwrap();
+    profile["driver"]["timing"]["activation"]["power_off_delay"] = "0s".into();
+    profile["driver"]["timing"]["activation"]["ac_cycle_stabilization"] = "0s".into();
+    profile["driver"]["timing"]["recovery"]["bmc_interval"] = "1s".into();
+    profile["driver"]["timing"]["recovery"]["power_on_interval"] = "1s".into();
+    profile["firmware"]["polling"]["interval"] = "10ms".into();
+    profile["firmware"]["verification"]["settle_delay"] = "0s".into();
+    profile["firmware"]["verification"]["retry_interval"] = "1s".into();
+
+    tokio::fs::write(
+        profiles.path().join("compute_gb200_nvidia.yaml"),
+        serde_yaml::to_string(&profile).unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let catalog = tokio::task::spawn_blocking(move || {
+        HardwareProfileCatalog::load_directory(profiles.path()).unwrap()
+    })
+    .await
+    .unwrap();
+
+    start_server_with_config(
+        Arc::new(RackManager::new()),
+        ExpectedInventoryCatalog::default(),
+        SwitchTlsRoots {
+            insecure_switch: true,
+            ..SwitchTlsRoots::default()
+        },
+        Some(catalog),
+    )
+    .await
+}
+
 async fn start_server_with_switch_tls_roots(
     switch_tls_roots: SwitchTlsRoots,
 ) -> (E2eServer, E2eClient) {
-    start_server_with_manager_catalog_and_switch_tls_roots(
+    start_server_with_config(
         Arc::new(RackManager::new()),
         ExpectedInventoryCatalog::default(),
         switch_tls_roots,
+        None,
     )
     .await
 }
@@ -348,6 +433,7 @@ fn write_nvue_client_tls_material(
 }
 
 struct E2eClient {
+    inventory: Arc<RackManager>,
     rack_manager: RackManagerClient<tonic::transport::Channel>,
     rack_manager_v2: RackManagerV2Client<tonic::transport::Channel>,
 }
@@ -371,6 +457,8 @@ impl std::ops::DerefMut for E2eClient {
 struct E2eServer {
     server: GrpcServer,
     firmware_dir: TempDir,
+    backends: Backends,
+    port: u16,
 }
 
 impl E2eServer {
@@ -568,33 +656,57 @@ fn switch_power_node_with_host_credentials(
     }
 }
 
-async fn add_nodes(
-    client: &mut RackManagerClient<tonic::transport::Channel>,
-    nodes: Vec<NodeInfo>,
-) {
-    let total_nodes = nodes.len() as u32;
-    let resp = client
-        .create_nodes(CreateNodesRequest {
-            nodes: Some(NodeSet { nodes }),
-        })
-        .await
-        .unwrap()
-        .into_inner();
-    let response = operation_response(&resp.response);
-    assert_eq!(
-        response.status,
-        ReturnCode::Success as i32,
-        "CreateNodes failed: {}",
-        response.message
-    );
-    assert_stats(&resp.stats, total_nodes, total_nodes, 0);
+/// Populate registered-node fixtures for RPC tests that use the registry.
+fn add_nodes(client: &E2eClient, nodes: Vec<NodeInfo>) {
+    let catalog = HardwareProfileCatalog::built_in().unwrap();
+
+    for info in nodes {
+        let node_type = resolve_node_info(&info).unwrap();
+        let endpoints = flatten_node_info(&info).unwrap();
+
+        let host_endpoint = if node_type.kind() == NodeKind::Switch {
+            endpoints
+                .optional_switch_host_management_endpoint()
+                .unwrap()
+        } else if matches!(
+            node_type,
+            DomainNodeType::ComputeGb200Nvidia | DomainNodeType::ComputeGb200Wiwynn
+        ) {
+            endpoints.optional_compute_host_ssh_endpoint().unwrap()
+        } else {
+            endpoints.optional_host_endpoint().unwrap()
+        };
+
+        let config = NodeConfig {
+            id: info.node_id.clone(),
+            node_type,
+            bmc_endpoint: Some(endpoints.bmc_endpoint(true).unwrap()),
+            host_endpoint,
+            expected_inventory: None,
+            recovery: None,
+            runtime_config: catalog.runtime_config_for_request(node_type),
+        };
+
+        client
+            .inventory
+            .with_rack_for_node(
+                &info.rack_id,
+                node_type.product_family().rack_type(),
+                |rack| {
+                    let node = rack.create_node(&config)?;
+
+                    rack.add_node(&config.id, node)
+                },
+            )
+            .unwrap();
+    }
 }
 
 /// Poll a firmware job every 2s until it reaches a terminal state or 30s timeout.
 async fn poll_job_until_terminal(
     client: &mut RackManagerClient<tonic::transport::Channel>,
     job_id: &str,
-) -> GetFirmwareJobStatusResponse {
+) -> JobStatus {
     poll_job_until_terminal_within(client, job_id, Duration::from_secs(30)).await
 }
 
@@ -602,28 +714,29 @@ async fn poll_job_until_terminal_within(
     client: &mut RackManagerClient<tonic::transport::Channel>,
     job_id: &str,
     timeout: Duration,
-) -> GetFirmwareJobStatusResponse {
+) -> JobStatus {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         tokio::time::sleep(Duration::from_secs(2)).await;
 
-        let job = client
-            .get_firmware_job_status(GetFirmwareJobStatusRequest {
+        let response = client
+            .get_job_status(GetJobStatusRequest {
                 job_id: job_id.into(),
+                include_child_job_states: false,
             })
             .await
             .unwrap()
             .into_inner();
 
-        assert_eq!(
-            job.status,
-            ReturnCode::Success as i32,
-            "job poll failed: {}",
-            job.error_message
-        );
+        assert_eq!(response.job_states.len(), 1);
 
-        let state = job.job_state;
-        if state == FirmwareJobState::Completed as i32 || state == FirmwareJobState::Failed as i32 {
+        let job = response.job_states.into_iter().next().unwrap();
+
+        assert_eq!(job.job_id, job_id);
+
+        let state = job.execution_state;
+        if state == JobExecutionState::Completed as i32 || state == JobExecutionState::Failed as i32
+        {
             return job;
         }
 
@@ -633,6 +746,34 @@ async fn poll_job_until_terminal_within(
             timeout.as_secs()
         );
     }
+}
+
+/// Ensures short fixture waits do not bypass activation or installed-version checks.
+fn assert_firmware_activation_and_verification_ran(job: &JobStatus) {
+    assert_eq!(
+        job.execution_state,
+        JobExecutionState::Completed as i32,
+        "{}",
+        job.error_message
+    );
+
+    let result: serde_json::Value = serde_json::from_str(&job.result_json).unwrap();
+
+    assert_eq!(result["activated"], true);
+
+    // Synthetic packages can lack comparable versions, but verification must run.
+    assert!(
+        matches!(
+            result["post_activation_version_check"]["status"].as_str(),
+            Some("matched" | "unverified")
+        ),
+        "post-activation verification must report its result: {result}"
+    );
+
+    assert_eq!(
+        result["post_activation_version_check"]["mismatches"],
+        serde_json::json!([])
+    );
 }
 
 /// Poll a generic parent job until it reaches a terminal state.
@@ -675,6 +816,7 @@ async fn poll_generic_job_until_terminal(
 #[tokio::test]
 async fn version_returns_ok() {
     let (mut server, mut client) = start_server().await;
+
     let resp = client
         .get_version(GetVersionRequest {})
         .await
@@ -685,336 +827,8 @@ async fn version_returns_ok() {
     server.stop();
 }
 
-// ── Rack CRUD ──
-
 #[tokio::test]
-async fn list_racks_empty() {
-    let (mut server, mut client) = start_server().await;
-    let resp = client
-        .list_racks(ListRacksRequest {})
-        .await
-        .unwrap()
-        .into_inner();
-
-    assert!(resp.rack_ids.is_empty());
-    server.stop();
-}
-
-// ── CreateNodes creates rack + node ──
-
-#[tokio::test]
-async fn create_nodes_creates_rack_and_node() {
-    let (mut server, mut client) = start_server().await;
-
-    let resp = client
-        .create_nodes(CreateNodesRequest {
-            nodes: Some(NodeSet {
-                nodes: vec![mk_node_info(
-                    "compute-01",
-                    "rack-01",
-                    "10.0.0.1",
-                    "aa:bb:cc:dd:ee:ff",
-                    443,
-                    Some("admin"),
-                    Some("pass"),
-                    NodeType::ComputeGb200Nvidia,
-                    vec![],
-                    vec![],
-                )],
-            }),
-        })
-        .await
-        .unwrap()
-        .into_inner();
-
-    let response = operation_response(&resp.response);
-    assert_eq!(response.status, ReturnCode::Success as i32);
-    assert!(response.message.contains("1 added"));
-    assert_stats(&resp.stats, 1, 1, 0);
-
-    let racks = client
-        .list_racks(ListRacksRequest {})
-        .await
-        .unwrap()
-        .into_inner();
-
-    assert_eq!(racks.rack_ids.len(), 1);
-    assert!(racks.rack_ids.contains(&"rack-01".to_owned()));
-
-    server.stop();
-}
-
-#[tokio::test]
-async fn create_nodes_accepts_bmc_only_switch() {
-    let (mut server, mut client) = start_server().await;
-
-    let resp = client
-        .create_nodes(CreateNodesRequest {
-            nodes: Some(NodeSet {
-                nodes: vec![switch_device_bmc_only(
-                    "switch-01",
-                    "rack-01",
-                    "10.0.0.11",
-                    "aa:bb:cc:00:00:11",
-                )],
-            }),
-        })
-        .await
-        .unwrap()
-        .into_inner();
-
-    let response = operation_response(&resp.response);
-    assert_eq!(response.status, ReturnCode::Success as i32);
-    assert!(response.message.contains("1 added"));
-    assert_stats(&resp.stats, 1, 1, 0);
-
-    server.stop();
-}
-
-// ── ListNodeInventory ──
-
-#[tokio::test]
-async fn list_node_inventory_returns_added_nodes() {
-    let (mut server, mut client) = start_server().await;
-
-    client
-        .create_nodes(CreateNodesRequest {
-            nodes: Some(NodeSet {
-                nodes: vec![
-                    mk_node_info(
-                        "c-01",
-                        "rack-01",
-                        "10.0.0.1",
-                        "aa:bb:cc:00:00:01",
-                        443,
-                        Some("admin"),
-                        Some("pass"),
-                        NodeType::ComputeGb200Nvidia,
-                        vec![],
-                        vec![],
-                    ),
-                    switch_device("s-01", "rack-01", "10.0.0.2", "aa:bb:cc:00:00:02"),
-                ],
-            }),
-        })
-        .await
-        .unwrap();
-
-    let inventory = client
-        .list_node_inventory(ListNodeInventoryRequest {})
-        .await
-        .unwrap()
-        .into_inner();
-
-    assert_eq!(inventory.nodes.len(), 2);
-
-    let ids: Vec<&str> = inventory.nodes.iter().map(|n| n.node_id.as_str()).collect();
-    assert!(ids.contains(&"c-01"));
-    assert!(ids.contains(&"s-01"));
-
-    let Some(switch) = inventory.nodes.iter().find(|n| n.node_id == "s-01") else {
-        panic!("missing switch inventory entry");
-    };
-
-    assert_eq!(switch.ip_address, "10.0.0.2");
-    assert_eq!(switch.port, 443);
-
-    server.stop();
-}
-
-#[tokio::test]
-async fn vrnvl72_compute_node_round_trips_inventory_type() {
-    let (mut server, mut client) = start_server().await;
-    let node = mk_node_info(
-        "vr-compute-01",
-        "vr-rack-01",
-        "10.0.0.10",
-        "aa:bb:cc:00:00:10",
-        443,
-        Some("admin"),
-        Some("pass"),
-        NodeType::ComputeVrnvl72Nvidia,
-        vec![],
-        vec![],
-    );
-
-    add_nodes(&mut client, vec![node]).await;
-
-    let inventory = client
-        .list_node_inventory(ListNodeInventoryRequest {})
-        .await
-        .unwrap()
-        .into_inner();
-
-    let node = inventory
-        .nodes
-        .iter()
-        .find(|node| node.node_id == "vr-compute-01")
-        .unwrap();
-    assert_eq!(node.rack_id, "vr-rack-01");
-    assert_eq!(node.r#type, NodeType::ComputeVrnvl72Nvidia as i32);
-
-    server.stop();
-}
-
-#[tokio::test]
-async fn descriptor_only_vrnvl72_delta_powershelf_round_trips_inventory_descriptor() {
-    let (mut server, mut client) = start_server().await;
-    let mut node = mk_node_info(
-        "vr-ps-delta-01",
-        "vr-rack-01",
-        "10.0.0.20",
-        "aa:bb:cc:00:00:20",
-        443,
-        Some("admin"),
-        Some("pass"),
-        NodeType::Unspecified,
-        vec![],
-        vec![],
-    );
-    node.r#type = None;
-    node.node_descriptor = Some(node_descriptor("Power Shelf", "Delta", "VR-NVL72"));
-
-    add_nodes(&mut client, vec![node]).await;
-
-    let inventory = client
-        .list_node_inventory(ListNodeInventoryRequest {})
-        .await
-        .unwrap()
-        .into_inner();
-
-    let node = inventory
-        .nodes
-        .iter()
-        .find(|node| node.node_id == "vr-ps-delta-01")
-        .expect("descriptor-only VR Delta shelf should be present in inventory");
-    assert_eq!(node.rack_id, "vr-rack-01");
-    assert_eq!(node.r#type, NodeType::Unspecified as i32);
-    assert_eq!(
-        node.node_descriptor.as_ref(),
-        Some(&node_descriptor("power_shelf", "delta", "vrnvl72"))
-    );
-
-    server.stop();
-}
-
-#[tokio::test]
-async fn vrnvl72_delta_powershelf_power_uses_chassis_reset() {
-    use wiremock::matchers::{body_json, method, path};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
-
-    const RESET_TARGET: &str = "/redfish/v1/Chassis/PowerShelf_0/Actions/Chassis.Reset";
-
-    // AHE54V2037A shelves on an NVIDIA PMC expose no Delta OEM PSU actions,
-    // so power control must not depend on /redfish/v1/PowerEquipment.
-    let bmc = MockServer::start().await;
-    let bmc_https = WiremockHttpsProxy::start(*bmc.address()).await;
-    Mock::given(method("GET"))
-        .and(path("/redfish/v1/PowerEquipment/PowerShelves"))
-        .respond_with(ResponseTemplate::new(200))
-        .expect(0)
-        .mount(&bmc)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/redfish/v1/Chassis"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "Members": [{ "@odata.id": "/redfish/v1/Chassis/PowerShelf_0" }]
-        })))
-        .mount(&bmc)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/redfish/v1/Chassis/PowerShelf_0"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "Id": "PowerShelf_0",
-            "Manufacturer": "DELTA",
-            "PowerState": "On",
-            "Actions": {
-                "#Chassis.Reset": {
-                    "@Redfish.ActionInfo": "/redfish/v1/Chassis/PowerShelf_0/ResetActionInfo",
-                    "target": RESET_TARGET
-                }
-            }
-        })))
-        .mount(&bmc)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/redfish/v1/Chassis/PowerShelf_0/ResetActionInfo"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "Parameters": [{
-                "Name": "ResetType",
-                "Required": true,
-                "DataType": "String",
-                "AllowableValues": ["On", "ForceOn", "ForceOff"]
-            }]
-        })))
-        .mount(&bmc)
-        .await;
-    Mock::given(method("POST"))
-        .and(path(RESET_TARGET))
-        .and(body_json(serde_json::json!({ "ResetType": "ForceOff" })))
-        .respond_with(ResponseTemplate::new(204))
-        .expect(1)
-        .mount(&bmc)
-        .await;
-    Mock::given(method("POST"))
-        .and(path(RESET_TARGET))
-        .and(body_json(serde_json::json!({ "ResetType": "On" })))
-        .respond_with(ResponseTemplate::new(204))
-        .expect(1)
-        .mount(&bmc)
-        .await;
-
-    let (mut server, mut client) = start_server().await;
-    let mut node = NodeInfo {
-        node_id: "vr-ps-delta-01".into(),
-        rack_id: "vr-rack-01".into(),
-        r#type: None,
-        bmc_endpoint: Some(bmc_endpoint(
-            "127.0.0.1",
-            "aa:bb:cc:00:00:20",
-            bmc_https.port(),
-        )),
-        ..Default::default()
-    };
-    node.node_descriptor = Some(node_descriptor("power_shelf", "delta", "vrnvl72"));
-
-    // Inline mode: no registration.
-    let inline = client
-        .batch_set_power_state(BatchSetPowerStateRequest {
-            nodes: Some(NodeSet {
-                nodes: vec![node.clone()],
-            }),
-            operation: PowerOperation::ForceOff as i32,
-        })
-        .await
-        .unwrap()
-        .into_inner();
-    let response = batch_response(&inline.response);
-    assert_eq!(
-        response.status,
-        ReturnCode::Success as i32,
-        "{:?}",
-        response.node_results
-    );
-
-    // Registered mode.
-    add_nodes(&mut client, vec![node]).await;
-    let registered = client
-        .set_power_state(SetPowerStateRequest {
-            node_id: "vr-ps-delta-01".into(),
-            operation: PowerOperation::On as i32,
-            rack_id: "vr-rack-01".into(),
-        })
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(registered.status, ReturnCode::Success as i32);
-
-    server.stop();
-}
-
-#[tokio::test]
-async fn descriptor_only_nodes_support_inventory_and_power() {
+async fn descriptor_only_nodes_support_batch_power() {
     let mockup = start_mockup().await;
     let (mut server, mut client) = start_server().await;
 
@@ -1029,58 +843,15 @@ async fn descriptor_only_nodes_support_inventory_and_power() {
     let mut dell = compute_node("c-03", "rack-01", mockup.ports()[0]);
     dell.r#type = None;
     dell.node_descriptor = Some(node_descriptor("compute", "Dell", "gb200"));
-    add_nodes(
-        &mut client,
-        vec![nvidia.clone(), wiwynn.clone(), dell.clone()],
-    )
-    .await;
 
-    let inventory = client
-        .list_node_inventory(ListNodeInventoryRequest {})
-        .await
-        .unwrap()
-        .into_inner();
-
-    let nvidia_inventory = inventory
-        .nodes
-        .iter()
-        .find(|node| node.node_id == "c-01")
-        .expect("descriptor-only node should be present in inventory");
-
-    assert_eq!(nvidia_inventory.r#type, NodeType::ComputeGb200Nvidia as i32);
-
-    assert_eq!(
-        nvidia_inventory.node_descriptor.as_ref(),
-        Some(&node_descriptor("compute", "nvidia", "gb200"))
-    );
-
-    let wiwynn_inventory = inventory
-        .nodes
-        .iter()
-        .find(|node| node.node_id == "c-02")
-        .expect("Wiwynn descriptor-only node should be present in inventory");
-
-    assert_eq!(wiwynn_inventory.r#type, NodeType::Unspecified as i32);
-    assert_eq!(
-        wiwynn_inventory.node_descriptor.as_ref(),
-        Some(&node_descriptor("compute", "wiwynn", "gb200"))
-    );
-
-    let dell_inventory = inventory
-        .nodes
-        .iter()
-        .find(|node| node.node_id == "c-03")
-        .unwrap();
-    assert_eq!(dell_inventory.r#type, NodeType::Unspecified as i32);
-    assert_eq!(
-        dell_inventory.node_descriptor.as_ref(),
-        Some(&node_descriptor("compute", "dell", "gb200"))
-    );
+    let mut lp30 = compute_node("lp30-01", "lp30-rack-01", mockup.ports()[0]);
+    lp30.r#type = None;
+    lp30.node_descriptor = Some(node_descriptor("compute", "NVIDIA", "lp30"));
 
     let power = client
         .batch_get_power_state(BatchGetPowerStateRequest {
             nodes: Some(NodeSet {
-                nodes: vec![nvidia, wiwynn, dell],
+                nodes: vec![nvidia, wiwynn, dell, lp30],
             }),
         })
         .await
@@ -1091,360 +862,79 @@ async fn descriptor_only_nodes_support_inventory_and_power() {
         batch_response(&power.response).status,
         ReturnCode::Success as i32
     );
-
-    server.stop();
-}
-
-#[tokio::test]
-async fn inventory_profile_survives_grpc_normalization_and_inventory_round_trip() {
-    let profiles: ExpectedInventoryProfiles = serde_json::from_value(serde_json::json!({
-        "gb200-compute-variant-a": ["FW_BMC_0", "HGX_FW_GPU_0"]
-    }))
-    .unwrap();
-    let catalog = ExpectedInventoryCatalog::from(&profiles);
-    let (mut server, mut client) =
-        start_server_with_manager_and_catalog(Arc::new(RackManager::new()), catalog).await;
-    let mut node = mk_node_info(
-        "c-01",
-        "rack-01",
-        "10.0.0.1",
-        "aa:bb:cc:dd:ee:ff",
-        443,
-        Some("admin"),
-        Some("pass"),
-        NodeType::ComputeGb200Nvidia,
-        vec![],
-        vec![],
-    );
-    node.node_descriptor = Some(NodeDescriptor {
-        attributes: HashMap::from([(
-            "inventory_profile".to_owned(),
-            " gb200-compute-variant-a ".to_owned(),
-        )]),
-    });
-
-    add_nodes(&mut client, vec![node]).await;
-    let inventory = client
-        .list_node_inventory(ListNodeInventoryRequest {})
-        .await
-        .unwrap()
-        .into_inner();
-    let descriptor = inventory.nodes[0].node_descriptor.as_ref().unwrap();
-
-    assert_eq!(
-        descriptor
-            .attributes
-            .get("inventory_profile")
-            .map(String::as_str),
-        Some("gb200-compute-variant-a")
-    );
-    assert_eq!(
-        descriptor.attributes.get("role").map(String::as_str),
-        Some("compute")
-    );
-    assert_eq!(
-        descriptor
-            .attributes
-            .get("product_family")
-            .map(String::as_str),
-        Some("gb200")
+    assert_eq!(power.node_power_states.len(), 4);
+    assert!(
+        power
+            .node_power_states
+            .iter()
+            .any(|state| state.node_id == "lp30-01" && state.pstate == "ON")
     );
 
     server.stop();
 }
 
-// ── DeleteNode ──
+// ── Generic job status ──
 
 #[tokio::test]
-async fn delete_node_removes_from_inventory() {
+async fn get_job_status_not_found() {
     let (mut server, mut client) = start_server().await;
 
-    client
-        .create_nodes(CreateNodesRequest {
-            nodes: Some(NodeSet {
-                nodes: vec![mk_node_info(
-                    "c-01",
-                    "rack-01",
-                    "10.0.0.1",
-                    "aa:bb:cc:dd:ee:ff",
-                    443,
-                    Some("admin"),
-                    Some("pass"),
-                    NodeType::ComputeGb200Nvidia,
-                    vec![],
-                    vec![],
-                )],
-            }),
-        })
-        .await
-        .unwrap();
-
-    let resp = client
-        .delete_node(DeleteNodeRequest {
-            node_id: "c-01".into(),
-            rack_id: "rack-01".into(),
-        })
-        .await
-        .unwrap()
-        .into_inner();
-
-    let response = operation_response(&resp.response);
-    assert_eq!(response.status, ReturnCode::Success as i32);
-
-    let inventory = client
-        .list_node_inventory(ListNodeInventoryRequest {})
-        .await
-        .unwrap()
-        .into_inner();
-
-    assert!(inventory.nodes.is_empty());
-    server.stop();
-}
-
-// ── Firmware job status ──
-
-#[tokio::test]
-async fn get_firmware_job_status_not_found() {
-    let (mut server, mut client) = start_server().await;
-
-    let resp = client
-        .get_firmware_job_status(GetFirmwareJobStatusRequest {
+    let error = client
+        .get_job_status(GetJobStatusRequest {
             job_id: "nonexistent-job".into(),
+            include_child_job_states: false,
         })
         .await
-        .unwrap()
-        .into_inner();
+        .unwrap_err();
 
-    assert_eq!(resp.status, ReturnCode::Failure as i32);
-    assert!(resp.error_message.contains("not found"));
+    assert_eq!(error.code(), tonic::Code::NotFound);
+    assert!(error.message().contains("not found"));
 
     server.stop();
 }
 
 // ── RackManager error paths ──
 
-#[tokio::test]
-async fn create_nodes_missing_credentials_fails() {
-    let (mut server, mut client) = start_server().await;
-
-    let resp = client
-        .create_nodes(CreateNodesRequest {
-            nodes: Some(NodeSet {
-                nodes: vec![mk_node_info(
-                    "c-01",
-                    "rack-01",
-                    "10.0.0.1",
-                    "aa:bb:cc:dd:ee:ff",
-                    443,
-                    None,
-                    None,
-                    NodeType::ComputeGb200Nvidia,
-                    vec![],
-                    vec![],
-                )],
-            }),
-        })
-        .await
-        .unwrap()
-        .into_inner();
-
-    let response = operation_response(&resp.response);
-    assert_eq!(response.status, ReturnCode::Failure as i32);
-    assert!(response.message.contains("missing credentials"));
-
-    server.stop();
-}
-
-#[tokio::test]
-async fn create_nodes_unspecified_type_without_descriptor_fails() {
-    let (mut server, mut client) = start_server().await;
-
-    let result = client
-        .create_nodes(CreateNodesRequest {
-            nodes: Some(NodeSet {
-                nodes: vec![mk_node_info(
-                    "c-01",
-                    "rack-01",
-                    "10.0.0.1",
-                    "aa:bb:cc:dd:ee:ff",
-                    443,
-                    Some("admin"),
-                    Some("pass"),
-                    NodeType::Unspecified,
-                    vec![],
-                    vec![],
-                )],
-            }),
-        })
-        .await;
-
-    let status = result.expect_err("CreateNodes should reject missing node descriptor");
-
-    assert_eq!(status.code(), tonic::Code::InvalidArgument);
-
-    assert!(
-        status
-            .message()
-            .contains("node descriptor is required when node type is unspecified")
-    );
-
-    server.stop();
-}
-
-#[tokio::test]
-async fn remove_nonexistent_node_fails() {
-    let (mut server, mut client) = start_server().await;
-
-    let resp = client
-        .delete_node(DeleteNodeRequest {
-            node_id: "c-01".into(),
-            rack_id: "rack-01".into(),
-        })
-        .await
-        .unwrap()
-        .into_inner();
-
-    let response = operation_response(&resp.response);
-    assert_eq!(response.status, ReturnCode::Failure as i32);
-
-    server.stop();
-}
-
 // ══════════════════════════════════════════════════════════════════════════════
 //  Redfish simulator tests (each test starts its own simulator on random ports)
 // ══════════════════════════════════════════════════════════════════════════════
 
-// ── Compute power state ──
-
-#[tokio::test]
-async fn compute_get_power_state() {
-    let mockup = start_mockup().await;
-    let (mut server, mut client) = start_server().await;
-    add_nodes(
-        &mut client,
-        vec![compute_node("c-01", "rack-01", mockup.ports()[0])],
-    )
-    .await;
-
-    let resp = client
-        .get_power_state(GetPowerStateRequest {
-            node_id: "c-01".into(),
-            rack_id: "rack-01".into(),
-        })
-        .await
-        .unwrap()
-        .into_inner();
-
-    assert_eq!(resp.status, ReturnCode::Success as i32);
-    assert_eq!(resp.pstate, "ON");
-    assert_eq!(resp.node_id, "c-01");
-    server.stop();
-}
-
 // ── Switch power state ──
 
 #[tokio::test]
-async fn switch_get_power_state_uses_bmc_when_nvos_credentials_are_invalid() {
+async fn switch_batch_get_power_state_uses_bmc_when_nvos_credentials_are_invalid() {
     let mockup = start_mockup().await;
     let (mut server, mut client) = start_server().await;
-    add_nodes(
-        &mut client,
-        vec![switch_power_node_with_host_credentials(
-            "sw-01",
-            "rack-01",
-            mockup.ports()[0],
-            "bad_nvos_user",
-            "bad_nvos_pass",
-        )],
-    )
-    .await;
+
+    let device = switch_power_node_with_host_credentials(
+        "sw-01",
+        "rack-01",
+        mockup.ports()[0],
+        "bad_nvos_user",
+        "bad_nvos_pass",
+    );
 
     let resp = client
-        .get_power_state(GetPowerStateRequest {
-            node_id: "sw-01".into(),
-            rack_id: "rack-01".into(),
+        .batch_get_power_state(BatchGetPowerStateRequest {
+            nodes: Some(NodeSet {
+                nodes: vec![device],
+            }),
         })
         .await
         .unwrap()
         .into_inner();
 
-    assert_eq!(resp.status, ReturnCode::Success as i32);
-    assert_eq!(resp.pstate, "ON");
-    server.stop();
-}
+    assert_eq!(
+        batch_response(&resp.response).status,
+        ReturnCode::Success as i32
+    );
 
-#[tokio::test]
-async fn compute_set_power_state_off_on() {
-    let mockup = start_mockup().await;
-    let (mut server, mut client) = start_server().await;
-    add_nodes(
-        &mut client,
-        vec![compute_node("c-01", "rack-01", mockup.ports()[0])],
-    )
-    .await;
-
-    let off_resp = client
-        .set_power_state(SetPowerStateRequest {
-            node_id: "c-01".into(),
-            operation: PowerOperation::Off as i32,
-            rack_id: "rack-01".into(),
-        })
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(off_resp.status, ReturnCode::Success as i32);
-
-    let on_resp = client
-        .set_power_state(SetPowerStateRequest {
-            node_id: "c-01".into(),
-            operation: PowerOperation::On as i32,
-            rack_id: "rack-01".into(),
-        })
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(on_resp.status, ReturnCode::Success as i32);
-
+    assert_eq!(resp.node_power_states.len(), 1);
+    assert_eq!(resp.node_power_states[0].pstate, "ON");
     server.stop();
 }
 
 // ── Compute firmware inventory ──
-
-#[tokio::test]
-async fn compute_get_node_firmware_inventory() {
-    let mockup = start_mockup().await;
-    let (mut server, mut client) = start_server().await;
-    add_nodes(
-        &mut client,
-        vec![compute_node("c-01", "rack-01", mockup.ports()[0])],
-    )
-    .await;
-
-    let resp = client
-        .get_node_firmware_inventory(GetNodeFirmwareInventoryRequest {
-            node_id: "c-01".into(),
-            rack_id: "rack-01".into(),
-        })
-        .await
-        .unwrap()
-        .into_inner();
-
-    assert_eq!(resp.status, ReturnCode::Success as i32);
-    assert!(
-        !resp.firmware_list.is_empty(),
-        "expected firmware entries from mockup"
-    );
-
-    let names: Vec<&str> = resp.firmware_list.iter().map(|f| f.name.as_str()).collect();
-    assert!(names.contains(&"FW_BMC_0"), "missing FW_BMC_0 in {names:?}");
-    assert!(
-        names.contains(&"HGX_FW_BMC_0"),
-        "missing HGX_FW_BMC_0 in {names:?}"
-    );
-    assert!(names.contains(&"UEFI"), "missing UEFI in {names:?}");
-
-    server.stop();
-}
 
 #[tokio::test]
 async fn batch_get_firmware_inventory_supports_unregistered_nodes_and_partial_failure()
@@ -1464,8 +954,10 @@ async fn batch_get_firmware_inventory_supports_unregistered_nodes_and_partial_fa
         .into_inner();
 
     let response = batch_response(&resp.response);
+
     assert_eq!(response.status, ReturnCode::Failure as i32);
     assert_batch_stats(response, 2, 1, 1);
+
     assert_eq!(response.node_results.len(), 2);
     assert_eq!(response.node_results[0].node_id, "c-01");
     assert_eq!(response.node_results[0].status, ReturnCode::Success as i32);
@@ -1473,14 +965,17 @@ async fn batch_get_firmware_inventory_supports_unregistered_nodes_and_partial_fa
     assert_eq!(response.node_results[1].status, ReturnCode::Failure as i32);
     assert_eq!(resp.nodes.len(), 1);
     assert_eq!(resp.nodes[0].node_id, "c-01");
+
     let names: Vec<&str> = resp.nodes[0]
         .firmware_list
         .iter()
         .map(|firmware| firmware.name.as_str())
         .collect();
+
     assert!(names.contains(&"FW_BMC_0"), "missing FW_BMC_0 in {names:?}");
 
     server.stop();
+
     Ok(())
 }
 
@@ -1495,12 +990,334 @@ async fn batch_get_firmware_inventory_rejects_empty_node_set()
         .into_inner();
 
     let response = batch_response(&resp.response);
+
     assert_eq!(response.status, ReturnCode::Failure as i32);
     assert_eq!(response.message, "No nodes specified in request");
     assert_batch_stats(response, 0, 0, 0);
+
     assert!(response.node_results.is_empty());
     assert!(resp.nodes.is_empty());
 
+    server.stop();
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn stored_pldm_object_does_not_require_preparation_or_mutate_store()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mockup = start_mockup().await;
+    let (mut server, mut client) = start_server().await;
+    let image = server.make_synthetic_compute_fwpkg("stored-compare.fwpkg");
+    let config = firmware_object_release_catalog_json(
+        "stored-pldm",
+        serde_json::json!([{
+            "Type":"Compute Tray", "Components":{"Firmware":[{
+                "Component":"BMC", "Type":"Prod", "Locations":[{
+                    "Location":image, "LocationType":"File", "Type":"Firmware"
+                }]
+            }]}
+        }]),
+    );
+    let store = &server.backends.firmware_objects;
+    let object = store
+        .create(
+            "stored-pldm",
+            rackmanagementservice::persistence::RackHardwareType("GB200".into()),
+            serde_json::from_str(&config)?,
+            None,
+        )
+        .await?;
+    assert!(!object.available);
+    assert!(object.parsed_components.is_none());
+    let before = serde_json::to_value(&object)?;
+    let result = client
+        .compare_firmware_object_by_pldm(CompareFirmwareObjectByPldmRequest {
+            object_id: object.id.clone(),
+            nodes: Some(NodeSet {
+                nodes: vec![compute_node("stored-node", "rack-01", mockup.ports()[0])],
+            }),
+            component_filters: HashMap::from([(
+                NodeType::ComputeGb200Nvidia as i32,
+                FirmwareObjectComponentFilter {
+                    components: vec!["BMC".into()],
+                },
+            )]),
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    assert_eq!(result.object_id, object.id);
+    assert_batch_stats(batch_response(&result.response), 1, 1, 0);
+    assert!(result.matched);
+    assert_eq!(result.nodes.len(), 1);
+    let details = result.nodes[0].details.as_ref().unwrap();
+    assert_eq!(details.components.len(), 1);
+    assert_eq!(details.components[0].name, "FW_BMC_0");
+    assert_eq!(details.components[0].package_version, "GB200Nvl-25.02-9");
+    assert!(details.all_targets_matched);
+    assert!(!details.packages.is_empty());
+    assert!(
+        details
+            .packages
+            .iter()
+            .all(|path| !Path::new(path).exists())
+    );
+    assert_eq!(
+        serde_json::to_value(store.find_by_id(&object.id).await?)?,
+        before
+    );
+    server.stop();
+    Ok(())
+}
+
+#[tokio::test]
+async fn compare_firmware_object_by_pldm_uses_package_versions_and_cleans_scratch()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mockup = start_mockup().await;
+    let (mut server, mut client) = start_server().await;
+    let image = server.make_synthetic_compute_fwpkg("compare.fwpkg");
+    let config_json = firmware_object_release_catalog_json(
+        "pldm",
+        serde_json::json!([{
+            "Type":"Compute Tray", "Components":{"Firmware":[{
+                "Component":"BMC", "Type":"Prod", "Version":"THIS-IS-NOT-THE-EXPECTED-VERSION",
+                "Locations":[{"Location":image, "LocationType":"File", "Type":"Firmware"}]
+            }]}
+        }]),
+    );
+    let request = CompareFirmwareObjectByPldmRequest {
+        config_json,
+        nodes: Some(NodeSet {
+            nodes: vec![compute_node("c-01", "rack-01", mockup.ports()[0])],
+        }),
+        ..Default::default()
+    };
+    let result = client
+        .compare_firmware_object_by_pldm(request.clone())
+        .await?
+        .into_inner();
+    assert_batch_stats(batch_response(&result.response), 1, 1, 0);
+    assert_eq!(
+        batch_response(&result.response).status,
+        ReturnCode::Success as i32
+    );
+    let details = result.nodes[0].details.as_ref().unwrap();
+    let bmc = details
+        .components
+        .iter()
+        .find(|row| row.name == "FW_BMC_0")
+        .unwrap();
+    assert_eq!(bmc.package_version, "GB200Nvl-25.02-9");
+    assert!(
+        details
+            .components
+            .iter()
+            .any(|row| row.status == "unverified")
+    );
+    assert_eq!(result.nodes[0].matched, details.mismatches.is_empty());
+    assert!(
+        details
+            .packages
+            .iter()
+            .all(|path| !Path::new(path).exists())
+    );
+    assert!(image.exists());
+
+    // Package filters also scope comparison rows. Exact AP names are accepted
+    // by comparison without changing the firmware-update target contract.
+    for selector in [
+        "BMC",
+        "fw_bmc_0",
+        "/redfish/v1/UpdateService/FirmwareInventory/FW_BMC_0",
+    ] {
+        let mut filtered = request.clone();
+        filtered.component_filters.insert(
+            NodeType::ComputeGb200Nvidia as i32,
+            FirmwareObjectComponentFilter {
+                components: vec![selector.into()],
+            },
+        );
+        let result = client
+            .compare_firmware_object_by_pldm(filtered)
+            .await?
+            .into_inner();
+        assert_batch_stats(batch_response(&result.response), 1, 1, 0);
+        let details = result.nodes[0].details.as_ref().unwrap();
+        assert_eq!(details.components.len(), 1);
+        assert_eq!(details.components[0].name, "FW_BMC_0");
+        assert_eq!(details.comparable_components, 1);
+        assert!(details.all_targets_matched);
+    }
+    let mut invalid = request.clone();
+    invalid.component_filters.insert(
+        NodeType::ComputeGb200Nvidia as i32,
+        FirmwareObjectComponentFilter {
+            components: vec!["FW_BMC_99".into()],
+        },
+    );
+    let result = client
+        .compare_firmware_object_by_pldm(invalid)
+        .await?
+        .into_inner();
+    assert_batch_stats(batch_response(&result.response), 1, 0, 1);
+    assert!(result.nodes.is_empty());
+    let error = &batch_response(&result.response).node_results[0].error_message;
+    assert!(error.contains("available AP names:"), "{error}");
+    assert!(error.contains("FW_BMC_0"), "{error}");
+
+    for selector in ["FW_BMC_0", "FW_BMC_99", " "] {
+        let result = client
+            .compare_firmware_object(CompareFirmwareObjectRequest {
+                config_json: request.config_json.clone(),
+                nodes: request.nodes.clone(),
+                component_filters: HashMap::from([(
+                    NodeType::ComputeGb200Nvidia as i32,
+                    FirmwareObjectComponentFilter {
+                        components: vec![selector.into()],
+                    },
+                )]),
+                ..Default::default()
+            })
+            .await?
+            .into_inner();
+        if selector == "FW_BMC_0" {
+            assert_batch_stats(batch_response(&result.response), 1, 1, 0);
+            assert_eq!(result.nodes[0].components.len(), 1);
+            assert_eq!(
+                result.nodes[0].components[0].installed_component,
+                "FW_BMC_0"
+            );
+        } else {
+            assert_batch_stats(batch_response(&result.response), 1, 0, 1);
+            assert!(
+                batch_response(&result.response).node_results[0]
+                    .error_message
+                    .contains("available AP names: FW_BMC_0")
+            );
+        }
+    }
+
+    // A changed package, not a changed SOT Version, determines the mismatch.
+    write_synthetic_fwpkg(&image, b"BMC", b"different-version");
+    let result = client
+        .compare_firmware_object_by_pldm(request.clone())
+        .await?
+        .into_inner();
+    assert!(!result.matched);
+    assert_eq!(
+        batch_response(&result.response).status,
+        ReturnCode::Success as i32
+    );
+    let details = result.nodes[0].details.as_ref().unwrap();
+    assert!(
+        details
+            .mismatches
+            .iter()
+            .any(|row| row.name == "FW_BMC_0" && row.package_version == "different-version")
+    );
+    assert!(
+        details
+            .packages
+            .iter()
+            .all(|path| !Path::new(path).exists())
+    );
+
+    // GB200's native verifier permits unparsed packages, but exposes the error
+    // and leaves verification incomplete. Preserve that policy unchanged.
+    std::fs::write(&image, b"not a PLDM package")?;
+    let result = client
+        .compare_firmware_object_by_pldm(request)
+        .await?
+        .into_inner();
+    assert_batch_stats(batch_response(&result.response), 1, 1, 0);
+    assert!(result.matched);
+    let details = result.nodes[0].details.as_ref().unwrap();
+    assert_eq!(details.status, "unverified");
+    assert!(!details.all_targets_matched);
+    assert_eq!(details.package_parse_errors.len(), 1);
+    assert!(std::fs::read_dir(server.firmware_dir.path())?.all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("pldm-comparison-")
+    }));
+    server.stop();
+    Ok(())
+}
+
+#[tokio::test]
+async fn compare_firmware_object_by_pldm_matches_native_verifier_and_is_read_only()
+-> Result<(), Box<dyn std::error::Error>> {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let bmc = MockServer::start().await;
+    let https = WiremockHttpsProxy::start(*bmc.address()).await;
+    mount_switch_bmc_inventory(
+        &bmc,
+        &[("FW_BMC_0", "GB200Nvl-25.02-9"), ("unrelated", "123")],
+    )
+    .await;
+    let (mut server, mut client) = start_server().await;
+    let image = server.make_synthetic_compute_fwpkg("native.fwpkg");
+    let native = nvfwupd::workflow_api::verify_firmware_versions(
+        nvfwupd::workflow::TargetConfig {
+            ip: COMPUTE_HOST.into(),
+            username: "admin".into(),
+            password: "password".into(),
+            session_token: None,
+            port: Some(https.port()),
+            server_type: nvfwupd::workflow::ServerType::GB200,
+            verify_tls: false,
+            allow_http: false,
+            ssh_known_hosts: None,
+            ssh_host_key_mode: nvfwupd::workflow::SshHostKeyMode::Strict,
+        },
+        nvfwupd::workflow::FirmwareVersionCheckRequest {
+            firmware_files: vec![image.to_string_lossy().into_owned()],
+        },
+    )
+    .await?;
+    let artifacts = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/native.fwpkg"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(std::fs::read(&image)?))
+        .expect(1)
+        .mount(&artifacts)
+        .await;
+    let mut descriptor_node = compute_node("descriptor", "rack", https.port());
+    descriptor_node.r#type = None;
+    descriptor_node.node_descriptor = Some(node_descriptor("compute", "nvidia", "gb200"));
+    let mut bad_node = compute_node("missing-creds", "rack", https.port());
+    bad_node.bmc_endpoint.as_mut().unwrap().credentials = None;
+    let result = client.compare_firmware_object_by_pldm(CompareFirmwareObjectByPldmRequest {
+        config_json:firmware_object_release_catalog_json("native", serde_json::json!([{
+            "Type":"Compute Tray", "Components":{"Firmware":[{
+                "Component":"BMC", "Type":"Prod", "Version":"ignored",
+                "Locations":[{"Location":format!("{}/native.fwpkg", artifacts.uri()), "LocationType":"HTTP", "Type":"Firmware"}]
+            }]}
+        }])),
+        nodes:Some(NodeSet { nodes:vec![compute_node("enum", "rack", https.port()), descriptor_node, bad_node] }),
+        ..Default::default()
+    }).await?.into_inner();
+    assert_batch_stats(batch_response(&result.response), 3, 2, 1);
+    assert!(!result.matched); // Query failure, not a firmware mismatch.
+    let mut expected: PldmComparisonDetails = serde_json::from_value(native.details)?;
+    expected.packages.clear(); // Only request-owned cache paths differ.
+    for row in &result.nodes {
+        assert_eq!(row.matched, native.matched);
+        let mut actual = row.details.clone().unwrap();
+        actual.packages.clear();
+        assert_eq!(actual, expected);
+    }
+    assert!(
+        bmc.received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|request| request.method == wiremock::http::Method::Get)
+    );
     server.stop();
     Ok(())
 }
@@ -1511,6 +1328,7 @@ async fn compare_firmware_object_infers_type_and_reports_version_drift_as_data()
     let mockup = start_mockup().await;
     let (mut server, mut client) = start_server().await;
     let device = compute_node("c-01", "rack-01", mockup.ports()[0]);
+
     let config_json = firmware_object_release_catalog_json(
         "e2e-compare-fw",
         serde_json::json!([{
@@ -1551,22 +1369,466 @@ async fn compare_firmware_object_infers_type_and_reports_version_drift_as_data()
         .into_inner();
 
     let response = batch_response(&resp.response);
+
     assert_eq!(response.status, ReturnCode::Success as i32);
     assert_batch_stats(response, 1, 1, 0);
+
     assert_eq!(resp.object_id, "e2e-compare-fw_test");
     assert!(!resp.matches_manifest);
     assert_eq!(resp.nodes.len(), 1);
     assert!(!resp.nodes[0].matches_manifest);
     assert_eq!(resp.nodes[0].components.len(), 1);
     let comparison = &resp.nodes[0].components[0];
+
     assert_eq!(comparison.component, "BMC");
     assert_eq!(comparison.installed_component, "FW_BMC_0");
     assert_eq!(comparison.proposed_version, "proposed-version");
+
     assert_eq!(
         comparison.status,
         FirmwareComparisonStatus::Mismatched as i32
     );
 
+    server.stop();
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn compare_firmware_object_resolves_gpu_candidates_from_packages_or_leaves_unverified()
+-> Result<(), Box<dyn std::error::Error>> {
+    let bmc = wiremock::MockServer::start().await;
+    let https = WiremockHttpsProxy::start(*bmc.address()).await;
+    mount_switch_bmc_inventory(
+        &bmc,
+        &[
+            ("HGX_FW_GPU_0", "97.00.F8.00.1E"),
+            ("HGX_FW_GPU_1", "97.00.F8.00.1F"),
+            ("HGX_FW_GPU_2", "97.00.F8.00.1E"),
+            ("HGX_FW_GPU_3", "97.00.F8.00.1F"),
+            ("FW_BMC_0", "1"),
+        ],
+    )
+    .await;
+    let (mut server, mut client) = start_server().await;
+    let image_e = server.firmware_dir.path().join("gpu-e.fwpkg");
+    let image_f = server.firmware_dir.path().join("gpu-f.fwpkg");
+    write_synthetic_fwpkg_with_sku(
+        &image_e,
+        b"GPU:variant-e:",
+        b"97.00.F8.00.1E",
+        Some([0xa1, 0x01, 0, 0]),
+    );
+    write_synthetic_fwpkg_with_sku(
+        &image_f,
+        b"GPU:variant-f:",
+        b"97.00.F8.00.1F",
+        Some([0xa2, 0x02, 0, 0]),
+    );
+    for index in 0..4 {
+        use wiremock::matchers::{method, path};
+        let name = format!("HGX_FW_GPU_{index}");
+        let chassis = format!("/redfish/v1/Chassis/HGX_GPU_{index}");
+        wiremock::Mock::given(method("GET"))
+            .and(path(format!(
+                "/redfish/v1/UpdateService/FirmwareInventory/{name}"
+            )))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "Id":name,"Version":if index%2==0 {"97.00.F8.00.1E"} else {"97.00.F8.00.1F"},
+                    "RelatedItem":[{"@odata.id":chassis}]
+                })),
+            )
+            .with_priority(1)
+            .mount(&bmc)
+            .await;
+        wiremock::Mock::given(method("GET"))
+            .and(path(chassis))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "SKU":if index%2==0 {"0xA1010000"} else {"0xA2020000"}
+                })),
+            )
+            .mount(&bmc)
+            .await;
+    }
+    for (available, wrong_variant) in [(false, false), (true, false), (true, true)] {
+        if wrong_variant {
+            // The installed version is still a valid SOT candidate, but no
+            // longer the version for this GPU's hardware identity.
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/redfish/v1/Chassis/HGX_GPU_0"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"SKU":"0xA2020000"})),
+                )
+                .with_priority(1)
+                .mount(&bmc)
+                .await;
+        }
+        let locations = if available {
+            serde_json::json!([
+                {"Location":image_e, "LocationType":"File", "Type":"Firmware"},
+                {"Location":image_f, "LocationType":"File", "Type":"Firmware"}
+            ])
+        } else {
+            serde_json::json!([])
+        };
+        let response = client
+        .compare_firmware_object(CompareFirmwareObjectRequest {
+            config_json: firmware_object_release_catalog_json(
+                "gpu-candidates",
+                serde_json::json!([{
+                    "Type":"Compute Tray", "Components":{"Firmware":[
+                        {"Component":"BMC", "Type":"Prod", "Version":"1"},
+                        {"Component":"HMC", "Type":"Prod", "Locations":locations, "SubComponents":[
+                            {"Component":"GPU", "Version":"97.00.F8.00.1E"},
+                            {"Component":"GPU", "Version":"97.00.F8.00.1F"}
+                        ]}
+                    ]}
+                }]),
+            ),
+            nodes: Some(NodeSet {
+                nodes: vec![compute_node("gpu-compute", "rack-01", https.port())],
+            }),
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+        assert_eq!(
+            batch_response(&response.response).status,
+            ReturnCode::Success as i32,
+            "{response:?}"
+        );
+        assert_eq!(
+            response.matches_manifest,
+            available && !wrong_variant,
+            "{response:?}"
+        );
+        assert_eq!(
+            response.nodes[0].matches_manifest,
+            available && !wrong_variant
+        );
+        assert_eq!(response.nodes[0].components.len(), 5, "{response:?}");
+        for row in &response.nodes[0].components {
+            if row.component == "GPU" {
+                assert_eq!(
+                    row.status,
+                    if wrong_variant && row.inventory_path.ends_with("HGX_FW_GPU_0") {
+                        FirmwareComparisonStatus::Mismatched
+                    } else if available {
+                        FirmwareComparisonStatus::Matched
+                    } else {
+                        FirmwareComparisonStatus::Unverified
+                    } as i32,
+                    "{row:?}"
+                );
+                assert!(!row.reason.contains("tentative"));
+                if available {
+                    if wrong_variant && row.inventory_path.ends_with("HGX_FW_GPU_0") {
+                        assert_eq!(row.proposed_version, "97.00.F8.00.1F");
+                        assert_eq!(row.installed_version, "97.00.F8.00.1E");
+                    } else {
+                        assert_eq!(row.proposed_version, row.installed_version);
+                    }
+                    assert!(!row.sku_id.is_empty());
+                } else {
+                    assert!(row.reason.contains("applicability could not be verified"));
+                }
+                assert!(!row.inventory_path.is_empty());
+            } else {
+                assert_eq!(row.component, "BMC");
+                assert_eq!(row.status, FirmwareComparisonStatus::Matched as i32);
+            }
+        }
+        assert!(
+            !std::fs::read_dir(server.firmware_dir.path())?.any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("comparison-package-"))
+        );
+    }
+    assert!(
+        bmc.received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|request| request.method == wiremock::http::Method::Get)
+    );
+    server.stop();
+    Ok(())
+}
+
+#[tokio::test]
+async fn vr_compute_comparison_uses_sot_versions_and_platform_identity_rules()
+-> Result<(), Box<dyn std::error::Error>> {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let bmc = MockServer::start().await;
+    let https = WiremockHttpsProxy::start(*bmc.address()).await;
+    // Inventory deliberately has no SKU fields.
+    mount_switch_bmc_inventory(
+        &bmc,
+        &[
+            ("FW_BMC_0", "1.0.0"),
+            ("FW_CX_0", "10.20.3040"),
+            ("FW_CX_1", "10.20.3040"),
+            ("FW_CX_2", "10.20.3040"),
+            ("FW_CX_3", "10.20.3040"),
+            ("FW_CX_4", "10.20.3040"),
+            ("FW_CX_5", "10.20.3040"),
+            ("FW_CX_6", "10.20.3040"),
+            ("FW_CX_7", "10.20.3040"),
+            ("FW_IO_Board_SMA_0", "0001.01.0001.0000"),
+        ],
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/redfish/v1/Chassis/IO_Board_SMA_0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "SKU":"0xe7030e70"
+        })))
+        .expect(2)
+        .mount(&bmc)
+        .await;
+    let (mut server, mut client) = start_server().await;
+    let device = vrnvl72_compute_node("vr-compute", "rack-01", https.port());
+    for (version, status) in [
+        ("1.0.0", FirmwareComparisonStatus::Matched),
+        ("2.0.0", FirmwareComparisonStatus::Mismatched),
+    ] {
+        let response = client.compare_firmware_object(CompareFirmwareObjectRequest {
+            config_json: firmware_object_release_catalog_json("vr-compare", serde_json::json!([{
+                "Name":"VR Compute", "Type":"Compute Tray", "Components":{"Firmware":[{
+                    "Component":"BMC", "Type":"Prod", "SubComponents":[
+                        {"Component":"BMC_SKU-A", "Version":version, "SKUID":"0xe7010e70"},
+                        {"Component":"CX9_MT_0000000001", "Version":"10.20.3040", "SKUID":"0xe7020e70"},
+                        {"Component":"SMA_BOARDA-MCXN556", "Version":"0001.01.0001.0000", "SKUID":"0xe7030e70"}
+                    ],
+                    "Locations":[{"Location":format!("{}/must-not-download.fwpkg", bmc.uri()), "LocationType":"HTTP", "Type":"Firmware"}]
+                }]}
+            }])),
+            nodes: Some(NodeSet { nodes:vec![device.clone()] }),
+            component_filters: HashMap::from([(NodeType::ComputeVrnvl72Nvidia as i32,
+                FirmwareObjectComponentFilter { components:vec!["BMC".to_owned()] })]),
+            ..Default::default()
+        }).await?.into_inner();
+        assert_eq!(
+            batch_response(&response.response).status,
+            ReturnCode::Success as i32,
+            "{response:?}"
+        );
+        assert_eq!(
+            response.matches_manifest,
+            status == FirmwareComparisonStatus::Matched,
+            "{response:?}"
+        );
+        assert_eq!(response.nodes[0].components.len(), 10);
+        let components = &response.nodes[0].components;
+        let bmc_result = components
+            .iter()
+            .find(|c| c.component == "BMC_SKU-A")
+            .unwrap();
+        assert_eq!(bmc_result.status, status as i32);
+        assert_eq!(bmc_result.proposed_version, version);
+        assert_eq!(bmc_result.sku_id, "0xe7010e70");
+        assert_eq!(bmc_result.installed_component, "FW_BMC_0");
+        for component in components.iter().filter(|c| c.component != "BMC_SKU-A") {
+            assert_eq!(
+                component.status,
+                FirmwareComparisonStatus::Matched as i32,
+                "{component:?}"
+            );
+        }
+        let cx9 = components
+            .iter()
+            .find(|c| c.component.starts_with("CX9"))
+            .unwrap();
+        assert_eq!(
+            components
+                .iter()
+                .filter(|row| row.component.starts_with("CX9"))
+                .count(),
+            8
+        );
+        assert!(!cx9.installed_component.contains(','));
+        assert!(cx9.inventory_path.ends_with(&cx9.installed_component));
+    }
+    let requests = bmc.received_requests().await.unwrap();
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.method == wiremock::http::Method::Get
+                && request.url.path().starts_with("/redfish/v1/"))
+    );
+    server.stop();
+    Ok(())
+}
+
+#[tokio::test]
+async fn vr_compute_comparison_keeps_sbios_variants_separate()
+-> Result<(), Box<dyn std::error::Error>> {
+    let bmc = wiremock::MockServer::start().await;
+    let https = WiremockHttpsProxy::start(*bmc.address()).await;
+    let (mut server, mut client) = start_server().await;
+    let device = vrnvl72_compute_node("vr-bios", "rack-01", https.port());
+    for (inventory, fws_version, expected) in [
+        (
+            vec![("HGX_SBIOS_FMC_0", "1.0"), ("HGX_SBIOS_FW_0", "2.0")],
+            "2.0",
+            [
+                FirmwareComparisonStatus::Matched,
+                FirmwareComparisonStatus::Matched,
+            ],
+        ),
+        (
+            vec![("HGX_SBIOS_FMC_0", "old"), ("HGX_SBIOS_FW_0", "2.0")],
+            "2.0",
+            [
+                FirmwareComparisonStatus::Mismatched,
+                FirmwareComparisonStatus::Matched,
+            ],
+        ),
+        (
+            vec![("HGX_SBIOS_FW_0", "1.0")],
+            "1.0",
+            [
+                FirmwareComparisonStatus::Missing,
+                FirmwareComparisonStatus::Matched,
+            ],
+        ),
+    ] {
+        bmc.reset().await;
+        mount_switch_bmc_inventory(&bmc, &inventory).await;
+        let response = client
+            .compare_firmware_object(CompareFirmwareObjectRequest {
+                config_json: firmware_object_release_catalog_json(
+                    "vr-bios",
+                    serde_json::json!([{
+                        "Type":"Compute Tray", "Components":{"Firmware":[{
+                            "Component":"HMC", "Type":"Prod", "SubComponents":[
+                                {"Component":"SBIOS_FMC", "Version":"1.0"},
+                                {"Component":"SBIOS_FWS", "Version":fws_version}
+                            ]
+                        }]}
+                    }]),
+                ),
+                nodes: Some(NodeSet {
+                    nodes: vec![device.clone()],
+                }),
+                ..Default::default()
+            })
+            .await?
+            .into_inner();
+        assert_eq!(
+            batch_response(&response.response).status,
+            ReturnCode::Success as i32,
+            "{response:?}"
+        );
+        let expected_match = expected
+            .iter()
+            .all(|status| *status == FirmwareComparisonStatus::Matched);
+        assert_eq!(response.matches_manifest, expected_match, "{response:?}");
+        assert_eq!(response.nodes.len(), 1);
+        assert_eq!(response.nodes[0].matches_manifest, expected_match);
+        assert_eq!(response.nodes[0].components.len(), 2);
+        for ((component, installed), expected_status) in [
+            ("SBIOS_FMC", "HGX_SBIOS_FMC_0"),
+            ("SBIOS_FWS", "HGX_SBIOS_FW_0"),
+        ]
+        .into_iter()
+        .zip(expected)
+        {
+            let result = response.nodes[0]
+                .components
+                .iter()
+                .find(|entry| entry.component == component)
+                .unwrap();
+            assert_eq!(result.status, expected_status as i32, "{result:?}");
+            assert_eq!(
+                result.installed_component,
+                if expected_status == FirmwareComparisonStatus::Missing {
+                    ""
+                } else {
+                    installed
+                }
+            );
+        }
+        assert!(
+            bmc.received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .all(|request| request.method == wiremock::http::Method::Get)
+        );
+    }
+    server.stop();
+    Ok(())
+}
+
+#[tokio::test]
+async fn firmware_comparison_reports_blank_proposed_versions_as_unverified()
+-> Result<(), Box<dyn std::error::Error>> {
+    let bmc = wiremock::MockServer::start().await;
+    let https = WiremockHttpsProxy::start(*bmc.address()).await;
+    mount_switch_bmc_inventory(&bmc, &[("FW_BMC_0", "1.0"), ("FW_CX_0", "2.0")]).await;
+    let (mut server, mut client) = start_server().await;
+    let device = vrnvl72_compute_node("vr-blank-versions", "rack-01", https.port());
+    for blank in ["", " \t "] {
+        let response = client
+            .compare_firmware_object(CompareFirmwareObjectRequest {
+                config_json: firmware_object_release_catalog_json(
+                    "vr-blank-versions",
+                    serde_json::json!([{
+                        "Type":"Compute Tray", "Components":{"Firmware":[
+                            {"Component":"BMC", "Type":"Prod", "SubComponents":[
+                                {"Component":"BMC", "Version":"1.0"},
+                                {"Component":"CX9", "Version":blank}
+                            ]},
+                            {"Component":"HMC", "Type":"Prod"}
+                        ]}
+                    }]),
+                ),
+                nodes: Some(NodeSet {
+                    nodes: vec![device.clone()],
+                }),
+                ..Default::default()
+            })
+            .await?
+            .into_inner();
+        assert_eq!(
+            batch_response(&response.response).status,
+            ReturnCode::Success as i32,
+            "{response:?}"
+        );
+        assert!(!response.matches_manifest, "{response:?}");
+        assert_eq!(response.nodes.len(), 1);
+        assert!(!response.nodes[0].matches_manifest);
+        assert_eq!(response.nodes[0].components.len(), 3);
+        for component in &response.nodes[0].components {
+            if component.component == "BMC" {
+                assert_eq!(component.status, FirmwareComparisonStatus::Matched as i32);
+            } else {
+                assert!(matches!(component.component.as_str(), "CX9" | "HMC"));
+                assert_eq!(
+                    component.status,
+                    FirmwareComparisonStatus::Unverified as i32,
+                    "{component:?}"
+                );
+                assert!(component.proposed_version.is_empty());
+                assert!(!component.reason.is_empty());
+            }
+        }
+    }
+    assert!(
+        bmc.received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|request| request.method == wiremock::http::Method::Get)
+    );
     server.stop();
     Ok(())
 }
@@ -1587,26 +1849,6 @@ async fn vrnvl72_inventory_and_manifest_comparison_do_not_require_nvue()
         "aa:bb:cc:00:20:01",
         bmc_https.port(),
     ));
-
-    // Even a registered switch with an unusable NVUE endpoint must remain readable.
-    add_nodes(&mut client, vec![device.clone()]).await;
-    let node_inventory = client
-        .get_node_firmware_inventory(GetNodeFirmwareInventoryRequest {
-            rack_id: "rack-01".to_owned(),
-            node_id: "sw-01".to_owned(),
-        })
-        .await?
-        .into_inner();
-    assert_eq!(node_inventory.status, ReturnCode::Success as i32);
-    assert_eq!(node_inventory.firmware_list[0].name, "MGX_FW_BMC_0");
-    let rack_inventory = client
-        .get_rack_firmware_inventory(GetRackFirmwareInventoryRequest {
-            rack_id: "rack-01".to_owned(),
-        })
-        .await?
-        .into_inner();
-    assert_eq!(rack_inventory.status, ReturnCode::Success as i32);
-    assert_eq!(rack_inventory.nodes.len(), 1);
 
     {
         let node_type = NodeType::SwitchVrnvl72Nvidia;
@@ -1660,6 +1902,127 @@ async fn vrnvl72_inventory_and_manifest_comparison_do_not_require_nvue()
         }
     }
     assert!(host.received_requests().await.unwrap().is_empty());
+    server.stop();
+    Ok(())
+}
+
+#[tokio::test]
+async fn vr_liteon_powershelf_comparison_uses_shared_platform_rules()
+-> Result<(), Box<dyn std::error::Error>> {
+    let bmc = wiremock::MockServer::start().await;
+    let https = WiremockHttpsProxy::start(*bmc.address()).await;
+    mount_switch_bmc_inventory(&bmc, &[("FW_PMC_0", "1.2.3"), ("FW_PSU_0", "4.5.6")]).await;
+    let (mut server, mut client) = start_server().await;
+    let mut device = powershelf_node("vr-powershelf", "rack-01", https.port());
+    device.r#type = None;
+    device.node_descriptor = Some(node_descriptor("power_shelf", "liteon", "vrnvl72"));
+    for (version, expected_status) in [
+        ("1.2.3", FirmwareComparisonStatus::Matched),
+        ("1.2.4", FirmwareComparisonStatus::Mismatched),
+    ] {
+        let response = client
+            .compare_firmware_object(CompareFirmwareObjectRequest {
+                config_json: firmware_object_release_catalog_json(
+                    "vr-powershelf-compare",
+                    serde_json::json!([{
+                        "Name":"VR Powershelf", "Type":"Power Shelf",
+                        "Components":{"Firmware":[
+                            {"Component":"LiteOn PMC", "Type":"Prod", "Version":version},
+                            {"Component":"LiteOn PSU", "Type":"Prod", "Version":"4.5.6"}
+                        ]}
+                    }]),
+                ),
+                nodes: Some(NodeSet {
+                    nodes: vec![device.clone()],
+                }),
+                ..Default::default()
+            })
+            .await?
+            .into_inner();
+        assert_eq!(
+            batch_response(&response.response).status,
+            ReturnCode::Success as i32,
+            "{response:?}"
+        );
+        assert_batch_stats(batch_response(&response.response), 1, 1, 0);
+        assert_eq!(
+            response.matches_manifest,
+            expected_status == FirmwareComparisonStatus::Matched
+        );
+        assert_eq!(response.nodes.len(), 1);
+        assert_eq!(response.nodes[0].components.len(), 2);
+        for (component, installed, status) in [
+            ("LiteOnPMC", "FW_PMC_0", expected_status),
+            ("LiteOnPSU", "FW_PSU_0", FirmwareComparisonStatus::Matched),
+        ] {
+            let comparison = response.nodes[0]
+                .components
+                .iter()
+                .find(|entry| entry.component == component)
+                .expect("selected powershelf component must be present");
+            assert_eq!(comparison.status, status as i32, "{comparison:?}");
+            assert_eq!(comparison.installed_component, installed);
+        }
+    }
+    assert!(
+        bmc.received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|request| request.method == wiremock::http::Method::Get)
+    );
+    server.stop();
+    Ok(())
+}
+
+#[tokio::test]
+async fn vr_delta_powershelf_comparison_forwards_to_the_delta_implementation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let bmc = wiremock::MockServer::start().await;
+    let https = WiremockHttpsProxy::start(*bmc.address()).await;
+    mount_switch_bmc_inventory(&bmc, &[("FW_PMC_0", "1.2.3"), ("FW_PSU_0", "4.5.6")]).await;
+    let (mut server, mut client) = start_server().await;
+    let mut device = powershelf_node("vr-delta-powershelf", "rack-01", https.port());
+    device.r#type = None;
+    device.node_descriptor = Some(node_descriptor("power_shelf", "delta", "vrnvl72"));
+    let response = client
+        .compare_firmware_object(CompareFirmwareObjectRequest {
+            config_json: firmware_object_release_catalog_json(
+                "vr-delta-powershelf-compare",
+                serde_json::json!([{
+                    "Name":"VR Delta Powershelf", "Type":"Power Shelf",
+                    "Components":{"Firmware":[
+                        {"Component":"Delta PMC", "Type":"Prod", "Version":"1.2.4"},
+                        {"Component":"Delta PSU", "Type":"Prod", "Version":"4.5.6"}
+                    ]}
+                }]),
+            ),
+            nodes: Some(NodeSet {
+                nodes: vec![device],
+            }),
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    assert_eq!(
+        batch_response(&response.response).status,
+        ReturnCode::Success as i32,
+        "{response:?}"
+    );
+    assert_batch_stats(batch_response(&response.response), 1, 1, 0);
+    assert!(!response.matches_manifest);
+    assert_eq!(response.nodes.len(), 1);
+    for (component, status) in [
+        ("DeltaPMC", FirmwareComparisonStatus::Mismatched),
+        ("DeltaPSU", FirmwareComparisonStatus::Matched),
+    ] {
+        let comparison = response.nodes[0]
+            .components
+            .iter()
+            .find(|entry| entry.component == component)
+            .expect("selected powershelf component must be present");
+        assert_eq!(comparison.status, status as i32, "{comparison:?}");
+    }
     server.stop();
     Ok(())
 }
@@ -1743,66 +2106,12 @@ async fn gb_switch_inventory_and_manifest_comparison_keep_using_nvue() {
     server.stop();
 }
 
-#[tokio::test]
-async fn compute_get_rack_firmware_inventory() {
-    let mockup = start_mockup().await;
-    let (mut server, mut client) = start_server().await;
-    add_nodes(
-        &mut client,
-        vec![compute_node("c-01", "rack-01", mockup.ports()[0])],
-    )
-    .await;
-
-    let resp = client
-        .get_rack_firmware_inventory(GetRackFirmwareInventoryRequest {
-            rack_id: "rack-01".into(),
-        })
-        .await
-        .unwrap()
-        .into_inner();
-
-    assert_eq!(resp.status, ReturnCode::Success as i32);
-    assert_eq!(resp.nodes.len(), 1);
-    assert!(!resp.nodes[0].firmware_list.is_empty());
-
-    server.stop();
-}
-
 // ── Powershelf power state ──
 
 #[tokio::test]
-async fn powershelf_get_power_state() {
+async fn powershelf_batch_set_power_state() {
     let mockup = start_mockup().await;
     let (mut server, mut client) = start_server().await;
-    add_nodes(
-        &mut client,
-        vec![powershelf_node("ps-01", "rack-01", mockup.ports()[1])],
-    )
-    .await;
-
-    let resp = client
-        .get_power_state(GetPowerStateRequest {
-            node_id: "ps-01".into(),
-            rack_id: "rack-01".into(),
-        })
-        .await
-        .unwrap()
-        .into_inner();
-
-    assert_eq!(resp.status, ReturnCode::Success as i32);
-    assert_eq!(resp.pstate, "ON");
-    server.stop();
-}
-
-#[tokio::test]
-async fn powershelf_set_power_state() {
-    let mockup = start_mockup().await;
-    let (mut server, mut client) = start_server().await;
-    add_nodes(
-        &mut client,
-        vec![powershelf_node("ps-01", "rack-01", mockup.ports()[1])],
-    )
-    .await;
 
     // The powershelf maps ForceOn to On (no separate hardware surface). Graceful
     // requests (Off, GracefulShutdown) use a graceful path when the shelf
@@ -1816,16 +2125,18 @@ async fn powershelf_set_power_state() {
         PowerOperation::ForceOn,
     ] {
         let resp = client
-            .set_power_state(SetPowerStateRequest {
-                node_id: "ps-01".into(),
+            .batch_set_power_state(BatchSetPowerStateRequest {
+                nodes: Some(NodeSet {
+                    nodes: vec![powershelf_node("ps-01", "rack-01", mockup.ports()[1])],
+                }),
                 operation: op as i32,
-                rack_id: "rack-01".into(),
             })
             .await
             .unwrap()
             .into_inner();
+
         assert_eq!(
-            resp.status,
+            batch_response(&resp.response).status,
             ReturnCode::Success as i32,
             "power op {op:?} failed"
         );
@@ -1837,31 +2148,6 @@ async fn powershelf_set_power_state() {
         PowerOperation::ForceRestart,
     ] {
         let resp = client
-            .set_power_state(SetPowerStateRequest {
-                node_id: "ps-01".into(),
-                operation: op as i32,
-                rack_id: "rack-01".into(),
-            })
-            .await
-            .unwrap()
-            .into_inner();
-        assert_eq!(
-            resp.status,
-            ReturnCode::Failure as i32,
-            "power op {op:?} should be unsupported on powershelf"
-        );
-    }
-
-    server.stop();
-}
-
-#[tokio::test]
-async fn powershelf_batch_set_power_state() {
-    let mockup = start_mockup().await;
-    let (mut server, mut client) = start_server().await;
-
-    for op in [PowerOperation::ForceOff, PowerOperation::On] {
-        let resp = client
             .batch_set_power_state(BatchSetPowerStateRequest {
                 nodes: Some(NodeSet {
                     nodes: vec![powershelf_node("ps-01", "rack-01", mockup.ports()[1])],
@@ -1872,16 +2158,11 @@ async fn powershelf_batch_set_power_state() {
             .unwrap()
             .into_inner();
 
-        let response = batch_response(&resp.response);
         assert_eq!(
-            response.status,
-            ReturnCode::Success as i32,
-            "power op {op:?} failed"
+            batch_response(&resp.response).status,
+            ReturnCode::Failure as i32,
+            "power op {op:?} should be unsupported on powershelf"
         );
-        assert_batch_stats(response, 1, 1, 0);
-        assert_eq!(response.node_results.len(), 1);
-        assert_eq!(response.node_results[0].node_id, "ps-01");
-        assert_eq!(response.node_results[0].status, ReturnCode::Success as i32);
     }
 
     server.stop();
@@ -1953,6 +2234,156 @@ async fn switch_batch_set_power_state_supports_redfish_reset_types() {
     server.stop();
 }
 
+/// Exercise batch power across GB200, GB300, and VR trays using only the OEM BMC action.
+#[tokio::test]
+async fn batch_aux_power_cycle_supports_compute_and_switch_trays() {
+    use wiremock::matchers::{body_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const TARGET: &str = "/redfish/v1/Chassis/BMC_0/Actions/Oem/NvidiaChassis.AuxPowerReset";
+    let bmc = MockServer::start().await;
+    let bmc_https = WiremockHttpsProxy::start(*bmc.address()).await;
+    Mock::given(method("GET"))
+        .and(path("/redfish/v1/Chassis"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "Members": [{"@odata.id": "/redfish/v1/Chassis/BMC_0"}]
+        })))
+        .mount(&bmc)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/redfish/v1/Chassis/BMC_0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "Actions": {"Oem": {"#NvidiaChassis.AuxPowerReset": {"target": TARGET}}}
+        })))
+        .mount(&bmc)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path(TARGET))
+        .and(body_json(serde_json::json!({"ResetType": "AuxPowerCycle"})))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(6)
+        .mount(&bmc)
+        .await;
+
+    let (mut server, mut client) = start_server().await;
+    let mut nodes = Vec::new();
+    for (rack_id, compute_type, switch_type) in [
+        (
+            "gb200",
+            NodeType::ComputeGb200Nvidia,
+            NodeType::SwitchGb200Nvidia,
+        ),
+        (
+            "gb300",
+            NodeType::ComputeGb300Nvidia,
+            NodeType::SwitchGb300Nvidia,
+        ),
+        (
+            "vr",
+            NodeType::ComputeVrnvl72Nvidia,
+            NodeType::SwitchVrnvl72Nvidia,
+        ),
+    ] {
+        let mut compute = compute_node("compute", rack_id, bmc_https.port());
+        compute.r#type = Some(compute_type as i32);
+        compute
+            .bmc_endpoint
+            .as_mut()
+            .unwrap()
+            .interface
+            .as_mut()
+            .unwrap()
+            .ip_address = "127.0.0.1".into();
+
+        let mut switch = switch_power_node("switch", rack_id, bmc_https.port());
+        switch.r#type = Some(switch_type as i32);
+        switch.bmc_endpoint = compute.bmc_endpoint.clone();
+        nodes.extend([compute, switch]);
+    }
+
+    let response = client
+        .batch_set_power_state(BatchSetPowerStateRequest {
+            nodes: Some(NodeSet { nodes }),
+            operation: PowerOperation::AuxPowerCycle as i32,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+
+    let batch = batch_response(&response.response);
+
+    assert_eq!(batch.status, ReturnCode::Success as i32, "{batch:?}");
+    assert_batch_stats(batch, 6, 6, 0);
+
+    // Only discovery and OEM actions: no System.Reset, Manager.Reset, or NVUE calls.
+    assert_eq!(bmc.received_requests().await.unwrap().len(), 18);
+    server.stop();
+}
+
+/// Missing OEM actions and unsupported shelves fail per node without posting a fallback reset.
+#[tokio::test]
+async fn aux_power_cycle_reports_unsupported_hardware_as_per_node_failures() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let bmc = MockServer::start().await;
+    let bmc_https = WiremockHttpsProxy::start(*bmc.address()).await;
+    Mock::given(method("GET"))
+        .and(path("/redfish/v1/Chassis"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"Members": []})))
+        .mount(&bmc)
+        .await;
+
+    let (mut server, mut client) = start_server().await;
+
+    let mut nodes = vec![
+        compute_node("compute", "rack-01", bmc_https.port()),
+        switch_power_node("switch", "rack-01", bmc_https.port()),
+        powershelf_node("powershelf", "rack-01", bmc_https.port()),
+    ];
+
+    for node in &mut nodes {
+        node.bmc_endpoint
+            .as_mut()
+            .unwrap()
+            .interface
+            .as_mut()
+            .unwrap()
+            .ip_address = "127.0.0.1".into();
+    }
+
+    let response = client
+        .batch_set_power_state(BatchSetPowerStateRequest {
+            nodes: Some(NodeSet { nodes }),
+            operation: PowerOperation::AuxPowerCycle as i32,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+
+    let batch = batch_response(&response.response);
+
+    assert_eq!(batch.status, ReturnCode::Failure as i32);
+    assert_batch_stats(batch, 3, 0, 3);
+
+    for result in &batch.node_results {
+        assert_eq!(result.status, ReturnCode::Failure as i32);
+        assert!(!result.error_message.is_empty());
+    }
+
+    assert!(
+        bmc.received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.method == wiremock::http::Method::Get)
+    );
+
+    server.stop();
+}
+
 #[tokio::test]
 async fn switch_batch_get_power_state_uses_bmc_redfish() -> Result<(), Box<dyn std::error::Error>> {
     let mockup = start_mockup().await;
@@ -1986,27 +2417,29 @@ async fn switch_batch_get_power_state_uses_bmc_redfish() -> Result<(), Box<dyn s
 // ── Powershelf firmware inventory ──
 
 #[tokio::test]
-async fn powershelf_get_node_firmware_inventory() {
+async fn powershelf_batch_get_firmware_inventory() {
     let mockup = start_mockup().await;
     let (mut server, mut client) = start_server().await;
-    add_nodes(
-        &mut client,
-        vec![powershelf_node("ps-01", "rack-01", mockup.ports()[1])],
-    )
-    .await;
 
     let resp = client
-        .get_node_firmware_inventory(GetNodeFirmwareInventoryRequest {
-            node_id: "ps-01".into(),
-            rack_id: "rack-01".into(),
+        .batch_get_firmware_inventory(BatchGetFirmwareInventoryRequest {
+            nodes: Some(NodeSet {
+                nodes: vec![powershelf_node("ps-01", "rack-01", mockup.ports()[1])],
+            }),
         })
         .await
         .unwrap()
         .into_inner();
 
-    assert_eq!(resp.status, ReturnCode::Success as i32);
+    assert_eq!(
+        batch_response(&resp.response).status,
+        ReturnCode::Success as i32
+    );
+
+    assert_eq!(resp.nodes.len(), 1);
+
     assert!(
-        !resp.firmware_list.is_empty(),
+        !resp.nodes[0].firmware_list.is_empty(),
         "expected firmware from PMC mockup"
     );
 
@@ -2016,49 +2449,56 @@ async fn powershelf_get_node_firmware_inventory() {
 // ── Powershelf firmware upload ──
 
 #[tokio::test]
-async fn powershelf_firmware_upload_async() {
+async fn powershelf_batch_firmware_upload_async() {
     let mockup = start_mockup().await;
     let (mut server, mut client) = start_server().await;
-    add_nodes(
-        &mut client,
-        vec![powershelf_node("ps-01", "rack-01", mockup.ports()[1])],
-    )
-    .await;
 
     let tmp = server.make_synthetic_powershelf_tar("rms_test_ps_fw.tar");
 
     let resp = client
-        .update_firmware(UpdateFirmwareRequest {
-            node_id: "ps-01".into(),
-            rack_id: "rack-01".into(),
-            filename: tmp.to_str().unwrap().into(),
-            target: String::new(),
+        .batch_update_firmware(BatchUpdateFirmwareRequest {
+            nodes: Some(NodeSet {
+                nodes: vec![powershelf_node("ps-01", "rack-01", mockup.ports()[1])],
+            }),
+            firmware_targets: firmware_targets(
+                NodeType::PowershelfGb200Liteon,
+                &[("", tmp.to_str().unwrap())],
+            ),
             activate: true,
-            force_update: false,
-            firmware_targets: vec![],
+            ..Default::default()
         })
         .await
         .unwrap()
         .into_inner();
 
+    let common = batch_response(&resp.response);
+
     assert_eq!(
-        resp.status,
+        common.status,
         ReturnCode::Success as i32,
         "async FW update should accept: {}",
-        resp.message
+        common.message
     );
-    assert!(!resp.job_id.is_empty());
 
-    let job = poll_job_until_terminal(&mut client, &resp.job_id).await;
+    assert_eq!(resp.jobs.len(), 1);
+    let job_id = &resp.jobs[0].job_id;
+
+    assert!(!job_id.is_empty());
+
+    let job = poll_job_until_terminal(&mut client, job_id).await;
+
     assert_eq!(
-        job.job_state,
-        FirmwareJobState::Completed as i32,
+        job.execution_state,
+        JobExecutionState::Completed as i32,
         "job should complete (failure_rate=0)"
     );
+
     let result: serde_json::Value = serde_json::from_str(&job.result_json).unwrap();
+
     assert_eq!(result["hardware_config_source"], "code_defaults");
     assert!(result.get("hardware_profile").is_none());
     assert!(result.get("hardware_profile_sha256").is_none());
+
     assert_eq!(
         result["rms_build"]["git_sha"],
         serde_json::json!(option_env!("VERGEN_GIT_SHA"))
@@ -2067,105 +2507,47 @@ async fn powershelf_firmware_upload_async() {
     server.stop();
 }
 
-#[tokio::test]
-async fn powershelf_firmware_upload_file_not_found() {
-    let mockup = start_mockup().await;
-    let (mut server, mut client) = start_server().await;
-    add_nodes(
-        &mut client,
-        vec![powershelf_node("ps-01", "rack-01", mockup.ports()[1])],
-    )
-    .await;
-
-    let resp = client
-        .update_firmware(UpdateFirmwareRequest {
-            node_id: "ps-01".into(),
-            rack_id: "rack-01".into(),
-            filename: "/nonexistent/firmware.bin".into(),
-            target: String::new(),
-            activate: false,
-            force_update: false,
-            firmware_targets: vec![],
-        })
-        .await
-        .unwrap()
-        .into_inner();
-
-    assert_eq!(resp.status, ReturnCode::Failure as i32);
-    assert!(resp.message.contains("not found"));
-
-    server.stop();
-}
-
-#[tokio::test]
-async fn powershelf_firmware_upload_empty_filename() {
-    let mockup = start_mockup().await;
-    let (mut server, mut client) = start_server().await;
-    add_nodes(
-        &mut client,
-        vec![powershelf_node("ps-01", "rack-01", mockup.ports()[1])],
-    )
-    .await;
-
-    let resp = client
-        .update_firmware(UpdateFirmwareRequest {
-            node_id: "ps-01".into(),
-            rack_id: "rack-01".into(),
-            filename: String::new(),
-            target: String::new(),
-            activate: false,
-            force_update: false,
-            firmware_targets: vec![],
-        })
-        .await
-        .unwrap()
-        .into_inner();
-
-    assert_eq!(resp.status, ReturnCode::Failure as i32);
-
-    server.stop();
-}
-
 // ── Compute firmware upload ──
 
 #[tokio::test]
-async fn compute_firmware_upload_async() {
+async fn compute_batch_firmware_upload_async() {
     let mockup = start_mockup().await;
     let (mut server, mut client) = start_server().await;
-    add_nodes(
-        &mut client,
-        vec![compute_node("c-01", "rack-01", mockup.ports()[0])],
-    )
-    .await;
 
     let tmp = server.make_synthetic_compute_fwpkg("rms_test_compute_fw.fwpkg");
 
     let resp = client
-        .update_firmware(UpdateFirmwareRequest {
-            node_id: "c-01".into(),
-            rack_id: "rack-01".into(),
-            filename: tmp.to_str().unwrap().into(),
-            target: "BMC".into(),
+        .batch_update_firmware(BatchUpdateFirmwareRequest {
+            nodes: Some(NodeSet {
+                nodes: vec![compute_node("c-01", "rack-01", mockup.ports()[0])],
+            }),
+            firmware_targets: firmware_targets(
+                NodeType::ComputeGb200Nvidia,
+                &[("BMC", tmp.to_str().unwrap())],
+            ),
             activate: false,
-            force_update: false,
-            firmware_targets: vec![],
+            ..Default::default()
         })
         .await
         .unwrap()
         .into_inner();
 
+    let common = batch_response(&resp.response);
+
     assert_eq!(
-        resp.status,
+        common.status,
         ReturnCode::Success as i32,
         "async FW update should accept: {}",
-        resp.message
+        common.message
     );
-    assert!(!resp.job_id.is_empty());
 
-    let job = poll_job_until_terminal(&mut client, &resp.job_id).await;
+    assert_eq!(resp.jobs.len(), 1);
+
+    let job = poll_job_until_terminal(&mut client, &resp.jobs[0].job_id).await;
+
     assert_eq!(
-        job.job_state,
-        FirmwareJobState::Completed as i32,
+        job.execution_state,
+        JobExecutionState::Completed as i32,
         "job should complete (failure_rate=0)"
     );
     let result: serde_json::Value = serde_json::from_str(&job.result_json).unwrap();
@@ -2190,114 +2572,105 @@ async fn compute_firmware_upload_async() {
 }
 
 #[tokio::test]
-async fn compute_firmware_upload_file_not_found() {
+async fn compute_batch_firmware_upload_file_not_found() {
     let mockup = start_mockup().await;
     let (mut server, mut client) = start_server().await;
-    add_nodes(
-        &mut client,
-        vec![compute_node("c-01", "rack-01", mockup.ports()[0])],
-    )
-    .await;
 
     let resp = client
-        .update_firmware(UpdateFirmwareRequest {
-            node_id: "c-01".into(),
-            rack_id: "rack-01".into(),
-            filename: "/nonexistent/firmware.bin".into(),
-            target: String::new(),
+        .batch_update_firmware(BatchUpdateFirmwareRequest {
+            nodes: Some(NodeSet {
+                nodes: vec![compute_node("c-01", "rack-01", mockup.ports()[0])],
+            }),
+            firmware_targets: firmware_targets(
+                NodeType::ComputeGb200Nvidia,
+                &[("BMC", "/nonexistent/firmware.bin")],
+            ),
             activate: false,
-            force_update: false,
-            firmware_targets: vec![],
+            ..Default::default()
         })
         .await
         .unwrap()
         .into_inner();
 
-    assert_eq!(resp.status, ReturnCode::Failure as i32);
-    assert!(resp.message.contains("not found"));
+    let common = batch_response(&resp.response);
+
+    assert_eq!(common.status, ReturnCode::Failure as i32);
+    assert!(common.message.contains("not found"));
 
     server.stop();
 }
 
 #[tokio::test]
-async fn compute_inband_firmware_requires_activation() {
+async fn compute_batch_inband_firmware_requires_activation() {
     let mockup = start_mockup().await;
     let (mut server, mut client) = start_server().await;
-    add_nodes(
-        &mut client,
-        vec![compute_node("c-01", "rack-01", mockup.ports()[0])],
-    )
-    .await;
+
     let image = server.make_synthetic_compute_fwpkg("cx7-test.bin");
 
     let resp = client
-        .update_firmware(UpdateFirmwareRequest {
-            node_id: "c-01".into(),
-            rack_id: "rack-01".into(),
-            filename: String::new(),
-            target: String::new(),
+        .batch_update_firmware(BatchUpdateFirmwareRequest {
+            nodes: Some(NodeSet {
+                nodes: vec![compute_node("c-01", "rack-01", mockup.ports()[0])],
+            }),
+            firmware_targets: firmware_targets(
+                NodeType::ComputeGb200Nvidia,
+                &[("CX7", image.to_str().unwrap())],
+            ),
             activate: false,
-            force_update: false,
-            firmware_targets: vec![FirmwareTarget {
-                target: "CX7".to_owned(),
-                filename: image.to_string_lossy().into_owned(),
-            }],
+            ..Default::default()
         })
         .await
         .unwrap()
         .into_inner();
 
-    assert_eq!(resp.status, ReturnCode::Failure as i32);
-    assert!(resp.message.contains("require activation"));
-    assert!(resp.job_id.is_empty());
+    let common = batch_response(&resp.response);
+
+    assert_eq!(common.status, ReturnCode::Failure as i32);
+    assert!(common.message.contains("require activation"));
+    assert!(common.job_id.is_empty());
+    assert!(resp.jobs.is_empty());
 
     server.stop();
 }
 
 #[tokio::test]
-async fn compute_firmware_rejects_mixed_inband_and_oob_targets() {
+async fn compute_batch_firmware_rejects_mixed_inband_and_oob_targets() {
     let mockup = start_mockup().await;
     let (mut server, mut client) = start_server().await;
-    add_nodes(
-        &mut client,
-        vec![compute_node("c-01", "rack-01", mockup.ports()[0])],
-    )
-    .await;
+
     let image = server.make_synthetic_compute_fwpkg("mixed-fw.bin");
-    let filename = image.to_string_lossy().into_owned();
 
     let resp = client
-        .update_firmware(UpdateFirmwareRequest {
-            node_id: "c-01".into(),
-            rack_id: "rack-01".into(),
-            filename: String::new(),
-            target: String::new(),
+        .batch_update_firmware(BatchUpdateFirmwareRequest {
+            nodes: Some(NodeSet {
+                nodes: vec![compute_node("c-01", "rack-01", mockup.ports()[0])],
+            }),
+            firmware_targets: firmware_targets(
+                NodeType::ComputeGb200Nvidia,
+                &[
+                    ("CX7", image.to_str().unwrap()),
+                    ("BMC", image.to_str().unwrap()),
+                ],
+            ),
             activate: true,
-            force_update: false,
-            firmware_targets: vec![
-                FirmwareTarget {
-                    target: "CX7".to_owned(),
-                    filename: filename.clone(),
-                },
-                FirmwareTarget {
-                    target: "BMC".to_owned(),
-                    filename,
-                },
-            ],
+            ..Default::default()
         })
         .await
         .unwrap()
         .into_inner();
 
-    assert_eq!(resp.status, ReturnCode::Failure as i32);
-    assert!(resp.message.contains("cannot be mixed"));
-    assert!(resp.job_id.is_empty());
+    let common = batch_response(&resp.response);
+
+    assert_eq!(common.status, ReturnCode::Failure as i32);
+    assert!(common.message.contains("cannot be mixed"));
+    assert!(common.job_id.is_empty());
+    assert!(resp.jobs.is_empty());
 
     server.stop();
 }
 
 #[tokio::test]
-async fn compute_firmware_upload_guaranteed_failure() {
+async fn compute_batch_firmware_upload_reports_device_failure() {
     // Dedicated simulator instance with 100% failure rate, isolated from other tests.
     let fail_mockup = RedfishSimulator::builder()
         .with_task_delay(0.01)
@@ -2321,30 +2694,34 @@ async fn compute_firmware_upload_guaranteed_failure() {
         vec![],
         vec![],
     );
-    add_nodes(&mut client, vec![node]).await;
 
     let tmp = server.make_synthetic_compute_fwpkg("rms_test_compute_fw_fail.fwpkg");
 
     let resp = client
-        .update_firmware(UpdateFirmwareRequest {
-            node_id: "c-fail".into(),
-            rack_id: "rack-fail".into(),
-            filename: tmp.to_str().unwrap().into(),
-            target: String::new(),
-            activate: false,
-            force_update: false,
-            firmware_targets: vec![],
+        .batch_update_firmware(BatchUpdateFirmwareRequest {
+            nodes: Some(NodeSet { nodes: vec![node] }),
+            firmware_targets: firmware_targets(
+                NodeType::ComputeGb200Nvidia,
+                &[("HMC", tmp.to_str().unwrap())],
+            ),
+            ..Default::default()
         })
         .await
         .unwrap()
         .into_inner();
 
-    assert_eq!(resp.status, ReturnCode::Success as i32);
-
-    let job = poll_job_until_terminal(&mut client, &resp.job_id).await;
     assert_eq!(
-        job.job_state,
-        FirmwareJobState::Failed as i32,
+        batch_response(&resp.response).status,
+        ReturnCode::Success as i32
+    );
+
+    assert_eq!(resp.jobs.len(), 1);
+
+    let job = poll_job_until_terminal(&mut client, &resp.jobs[0].job_id).await;
+
+    assert_eq!(
+        job.execution_state,
+        JobExecutionState::Failed as i32,
         "job should fail (failure_rate=1.0)"
     );
 
@@ -2355,81 +2732,86 @@ async fn compute_firmware_upload_guaranteed_failure() {
 // ── Mixed rack: compute + powershelf ──
 
 #[tokio::test]
-async fn mixed_rack_inventory_and_power() {
+async fn batch_inventory_and_power_queries_support_mixed_node_types() {
     let mockup = start_mockup().await;
     let (mut server, mut client) = start_server().await;
-    add_nodes(
-        &mut client,
-        vec![
-            compute_node("c-01", "rack-01", mockup.ports()[0]),
-            powershelf_node("ps-01", "rack-01", mockup.ports()[1]),
-        ],
-    )
-    .await;
 
-    let inventory = client
-        .list_node_inventory(ListNodeInventoryRequest {})
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(inventory.nodes.len(), 2);
+    let nodes = vec![
+        compute_node("c-01", "rack-01", mockup.ports()[0]),
+        powershelf_node("ps-01", "rack-01", mockup.ports()[1]),
+    ];
 
-    let rack_fw = client
-        .get_rack_firmware_inventory(GetRackFirmwareInventoryRequest {
-            rack_id: "rack-01".into(),
+    let firmware = client
+        .batch_get_firmware_inventory(BatchGetFirmwareInventoryRequest {
+            nodes: Some(NodeSet {
+                nodes: nodes.clone(),
+            }),
         })
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(rack_fw.status, ReturnCode::Success as i32);
-    assert_eq!(rack_fw.nodes.len(), 2);
-    for node_fw in &rack_fw.nodes {
-        assert!(!node_fw.firmware_list.is_empty());
+
+    assert_eq!(
+        batch_response(&firmware.response).status,
+        ReturnCode::Success as i32
+    );
+
+    assert_eq!(firmware.nodes.len(), 2);
+
+    for node in &firmware.nodes {
+        assert!(!node.firmware_list.is_empty());
     }
 
-    for (node_id, expected_state) in [("c-01", "ON"), ("ps-01", "ON")] {
-        let resp = client
-            .get_power_state(GetPowerStateRequest {
-                node_id: node_id.into(),
-                rack_id: "rack-01".into(),
-            })
-            .await
-            .unwrap()
-            .into_inner();
-        assert_eq!(resp.pstate, expected_state, "power state for {node_id}");
+    let power = client
+        .batch_get_power_state(BatchGetPowerStateRequest {
+            nodes: Some(NodeSet { nodes }),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+
+    assert_eq!(
+        batch_response(&power.response).status,
+        ReturnCode::Success as i32
+    );
+
+    assert_eq!(power.node_power_states.len(), 2);
+
+    for node in &power.node_power_states {
+        assert_eq!(node.pstate, "ON", "power state for {}", node.node_id);
     }
 
     server.stop();
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
-//  GetNodeDeviceInfo / ListNodeDeviceInfoByNodeType — compute tray info
+//  BatchGetNodeDeviceInfo — compute tray info
 // ══════════════════════════════════════════════════════════════════════════════
 
 // MNNVLinkTopology in the mockup under
 // `.../Processors/GPU_0/index.json` contains:
-//   ChassisSerialNumber = "1784124020070"
+//   ChassisSerialNumber = "1000000000070"
 //   TraySlotNumber      = 69
 //   TraySlotIndex       = 103
 // These are the values get_mnnvlink_topology should surface.
-const COMPUTE_CHASSIS_SN: i64 = 1_784_124_020_070;
+const COMPUTE_CHASSIS_SN: i64 = 1_000_000_000_070;
 const COMPUTE_SLOT_NUMBER: u32 = 69;
 const COMPUTE_TRAY_INDEX: u32 = 103;
 
 #[tokio::test]
-async fn get_node_device_info_populates_compute_tray_fields() {
+async fn batch_get_node_device_info_populates_vrnvl72_compute_tray_fields() {
     let mockup = start_mockup().await;
     let (mut server, mut client) = start_server().await;
-    add_nodes(
-        &mut client,
-        vec![compute_node("c-01", "rack-01", mockup.ports()[0])],
-    )
-    .await;
 
     let resp = client
-        .get_node_device_info(GetNodeDeviceInfoRequest {
-            rack_id: "rack-01".into(),
-            node_id: "c-01".into(),
+        .batch_get_node_device_info(BatchGetNodeDeviceInfoRequest {
+            nodes: Some(NodeSet {
+                nodes: vec![vrnvl72_compute_node(
+                    "vr-c-01",
+                    "vr-rack-01",
+                    mockup.ports()[0],
+                )],
+            }),
         })
         .await
         .unwrap()
@@ -2442,104 +2824,16 @@ async fn get_node_device_info_populates_compute_tray_fields() {
         resp.status,
         resp.message,
     );
+
     let info = resp
-        .device_info
-        .expect("device_info must be populated for compute");
-    assert_eq!(info.node_id, "c-01");
-    assert_eq!(info.chassis_sn, Some(COMPUTE_CHASSIS_SN));
-    assert_eq!(info.slot_number, Some(COMPUTE_SLOT_NUMBER));
-    assert_eq!(info.tray_index, Some(COMPUTE_TRAY_INDEX));
+        .node_device_details
+        .first()
+        .expect("device info must be populated for VRNVL72 compute");
 
-    server.stop();
-}
-
-#[tokio::test]
-async fn get_node_device_info_populates_vrnvl72_compute_tray_fields() {
-    let mockup = start_mockup().await;
-    let (mut server, mut client) = start_server().await;
-    add_nodes(
-        &mut client,
-        vec![vrnvl72_compute_node(
-            "vr-c-01",
-            "vr-rack-01",
-            mockup.ports()[0],
-        )],
-    )
-    .await;
-
-    let resp = client
-        .get_node_device_info(GetNodeDeviceInfoRequest {
-            rack_id: "vr-rack-01".into(),
-            node_id: "vr-c-01".into(),
-        })
-        .await
-        .unwrap()
-        .into_inner();
-
-    assert_eq!(
-        resp.status,
-        ReturnCode::Success as i32,
-        "expected success, got {}: {}",
-        resp.status,
-        resp.message,
-    );
-    let info = resp
-        .device_info
-        .expect("device_info must be populated for VRNVL72 compute");
     assert_eq!(info.node_id, "vr-c-01");
     assert_eq!(info.chassis_sn, Some(COMPUTE_CHASSIS_SN));
     assert_eq!(info.slot_number, Some(COMPUTE_SLOT_NUMBER));
     assert_eq!(info.tray_index, Some(COMPUTE_TRAY_INDEX));
-
-    server.stop();
-}
-
-#[tokio::test]
-async fn list_node_device_info_by_node_type_populates_compute_tray_fields() {
-    let mockup = start_mockup().await;
-    let (mut server, mut client) = start_server().await;
-    add_nodes(
-        &mut client,
-        vec![
-            compute_node("c-01", "rack-01", mockup.ports()[0]),
-            compute_node("c-02", "rack-01", mockup.ports()[0]),
-        ],
-    )
-    .await;
-
-    let resp = client
-        .list_node_device_info_by_node_type(ListNodeDeviceInfoByNodeTypeRequest {
-            rack_id: "rack-01".into(),
-            node_type: NodeType::ComputeGb200Nvidia as i32,
-            ..Default::default()
-        })
-        .await
-        .unwrap()
-        .into_inner();
-
-    assert_eq!(
-        resp.status,
-        ReturnCode::Success as i32,
-        "expected success, got {}: {}",
-        resp.status,
-        resp.message,
-    );
-    assert_eq!(resp.node_device_details.len(), 2);
-    assert_stats(&resp.stats, 2, 2, 0);
-
-    let mut ids: Vec<&str> = resp
-        .node_device_details
-        .iter()
-        .map(|n| n.node_id.as_str())
-        .collect();
-    ids.sort();
-    assert_eq!(ids, vec!["c-01", "c-02"]);
-
-    for info in &resp.node_device_details {
-        assert_eq!(info.chassis_sn, Some(COMPUTE_CHASSIS_SN));
-        assert_eq!(info.slot_number, Some(COMPUTE_SLOT_NUMBER));
-        assert_eq!(info.tray_index, Some(COMPUTE_TRAY_INDEX));
-    }
 
     server.stop();
 }
@@ -2632,6 +2926,51 @@ async fn batch_update_firmware_rejects_empty_targets() {
 }
 
 #[tokio::test]
+async fn batch_update_firmware_deduplicates_only_after_child_creation_and_within_one_rack() {
+    let mockup = RedfishSimulator::builder()
+        .add_gb200_compute(0)
+        .add_gb200_compute(0)
+        .start()
+        .await;
+    let (mut server, mut client) = start_server().await;
+    let firmware = server.make_synthetic_compute_fwpkg("dedup.fwpkg");
+    let first = compute_node("c-01", "rack-01", mockup.ports()[0]);
+    let invalid = NodeInfo {
+        bmc_endpoint: None,
+        ..first.clone()
+    };
+    let other_rack = compute_node("c-01", "rack-02", mockup.ports()[1]);
+
+    let resp = client
+        .batch_update_firmware(BatchUpdateFirmwareRequest {
+            nodes: Some(NodeSet {
+                nodes: vec![invalid, first.clone(), first, other_rack],
+            }),
+            firmware_targets: firmware_targets(
+                NodeType::ComputeGb200Nvidia,
+                &[("HMC", firmware.to_str().unwrap())],
+            ),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+
+    let batch = batch_response(&resp.response);
+    assert_batch_stats(batch, 4, 2, 2);
+    assert_eq!(resp.jobs.len(), 2);
+    assert_ne!(resp.jobs[0].job_id, resp.jobs[1].job_id);
+    assert_eq!(batch.node_results.len(), 2);
+    assert!(batch.node_results[0].error_message.contains("credentials"));
+    assert!(
+        batch.node_results[1]
+            .error_message
+            .contains(&resp.jobs[0].job_id)
+    );
+    server.stop();
+}
+
+#[tokio::test]
 async fn batch_update_firmware_creates_jobs_for_compute_nodes() {
     let mockup = RedfishSimulator::builder()
         .add_gb200_compute(0)
@@ -2685,9 +3024,10 @@ async fn batch_update_firmware_creates_jobs_for_compute_nodes() {
     }
 
     let parent_job = poll_job_until_terminal(&mut client, &response.job_id).await;
+
     assert_eq!(
-        parent_job.job_state,
-        FirmwareJobState::Completed as i32,
+        parent_job.execution_state,
+        JobExecutionState::Completed as i32,
         "device-list parent job should complete successfully: {}",
         parent_job.error_message
     );
@@ -2906,7 +3246,9 @@ async fn apply_firmware_object_rejects_missing_channel_before_download() {
         Duration::from_secs(10),
     )
     .await;
-    assert_eq!(child.job_state, FirmwareJobState::Failed as i32);
+
+    assert_eq!(child.execution_state, JobExecutionState::Failed as i32);
+
     assert!(
         child.error_message.contains("Firmware[1].Type"),
         "{}",
@@ -2943,9 +3285,10 @@ async fn apply_firmware_object_defaults_type_and_downloads_without_access_token(
     let config_json = apply_firmware_object_http_config_json(&artifact_url);
 
     let mockup = start_mockup().await;
-    let (mut server, mut client) = start_server().await;
+    let (mut server, mut client) = start_server_with_fast_compute_firmware().await;
     let device = compute_node("c-01", "rack-01", mockup.ports()[0]);
-    add_nodes(&mut client, vec![device.clone()]).await;
+
+    add_nodes(&client, vec![device.clone()]);
 
     let resp = client
         .apply_firmware_object(ApplyFirmwareObjectRequest {
@@ -2982,17 +3325,16 @@ async fn apply_firmware_object_defaults_type_and_downloads_without_access_token(
     assert_eq!(resp.jobs.len(), 1);
     assert!(!resp.jobs[0].job_id.is_empty());
 
-    // ApplyFirmwareObject enables activation and the post-activation version
-    // check waits before reading inventory in the integration-test build.
     let parent_job = poll_job_until_terminal_within(
         &mut client,
         &response.job_id,
-        GB200_FIRMWARE_OBJECT_APPLY_TIMEOUT,
+        SIMULATED_FIRMWARE_OBJECT_APPLY_TIMEOUT,
     )
     .await;
+
     assert_eq!(
-        parent_job.job_state,
-        FirmwareJobState::Completed as i32,
+        parent_job.execution_state,
+        JobExecutionState::Completed as i32,
         "apply_firmware_object parent job should complete: {}",
         parent_job.error_message
     );
@@ -3004,6 +3346,10 @@ async fn apply_firmware_object_defaults_type_and_downloads_without_access_token(
         "job should not fail due to missing access_token: {}",
         parent_job.error_message
     );
+
+    let child_job = poll_job_until_terminal(&mut client, &resp.jobs[0].job_id).await;
+
+    assert_firmware_activation_and_verification_ran(&child_job);
 
     let requests = http_server
         .received_requests()
@@ -3056,9 +3402,10 @@ async fn apply_firmware_object_retries_a_transient_artifact_failure() {
 
     let artifact_url = format!("{}{}", http_server.uri(), artifact_path);
     let mockup = start_mockup().await;
-    let (mut server, mut client) = start_server().await;
+    let (mut server, mut client) = start_server_with_fast_compute_firmware().await;
     let device = compute_node("c-01", "rack-01", mockup.ports()[0]);
-    add_nodes(&mut client, vec![device.clone()]).await;
+
+    add_nodes(&client, vec![device.clone()]);
 
     let resp = client
         .apply_firmware_object(ApplyFirmwareObjectRequest {
@@ -3085,15 +3432,21 @@ async fn apply_firmware_object_retries_a_transient_artifact_failure() {
     let parent_job = poll_job_until_terminal_within(
         &mut client,
         &response.job_id,
-        GB200_FIRMWARE_OBJECT_APPLY_TIMEOUT,
+        SIMULATED_FIRMWARE_OBJECT_APPLY_TIMEOUT,
     )
     .await;
+
     assert_eq!(
-        parent_job.job_state,
-        FirmwareJobState::Completed as i32,
+        parent_job.execution_state,
+        JobExecutionState::Completed as i32,
         "one 503 must not fail the apply: {}",
         parent_job.error_message
     );
+
+    let child_job = poll_job_until_terminal(&mut client, &resp.jobs[0].job_id).await;
+
+    assert_firmware_activation_and_verification_ran(&child_job);
+
     http_server.verify().await;
     server.stop();
 }
@@ -3145,8 +3498,9 @@ async fn apply_firmware_object_stops_before_the_device_when_downloads_keep_faili
         Duration::from_secs(30),
     )
     .await;
-    assert_eq!(child.job_state, FirmwareJobState::Failed as i32);
-    assert_eq!(child.error_code, FirmwareUpdateError::ServerError as i32);
+
+    assert_eq!(child.execution_state, JobExecutionState::Failed as i32);
+    assert_eq!(child.error_code, rack_manager::JobError::ServerError as i32);
     artifacts.verify().await;
     assert!(
         tokio::time::timeout(Duration::from_millis(100), bmc.accept())
@@ -3245,7 +3599,8 @@ async fn apply_firmware_object_rejects_authenticated_http_without_transmitting_c
     let mockup = start_mockup().await;
     let (mut server, mut client) = start_server().await;
     let device = compute_node("c-01", "rack-01", mockup.ports()[0]);
-    add_nodes(&mut client, vec![device.clone()]).await;
+
+    add_nodes(&client, vec![device.clone()]);
 
     let resp = client
         .apply_firmware_object(ApplyFirmwareObjectRequest {
@@ -3279,9 +3634,10 @@ async fn apply_firmware_object_rejects_authenticated_http_without_transmitting_c
         GB200_FIRMWARE_OBJECT_APPLY_TIMEOUT,
     )
     .await;
+
     assert_eq!(
-        parent_job.job_state,
-        FirmwareJobState::Failed as i32,
+        parent_job.execution_state,
+        JobExecutionState::Failed as i32,
         "authenticated HTTP apply must fail: {}",
         parent_job.error_message
     );
@@ -3290,20 +3646,14 @@ async fn apply_firmware_object_rejects_authenticated_http_without_transmitting_c
     let child =
         poll_job_until_terminal_within(&mut client, &resp.jobs[0].job_id, Duration::from_secs(10))
             .await;
+
     assert!(child.error_message.contains("require HTTPS"));
-    assert_eq!(child.error_code, FirmwareUpdateError::ClientFailure as i32);
-    let generic = client
-        .get_job_status(GetJobStatusRequest {
-            job_id: child.job_id,
-            ..Default::default()
-        })
-        .await
-        .unwrap()
-        .into_inner();
+
     assert_eq!(
-        generic.job_states[0].error_code,
+        child.error_code,
         rack_manager::JobError::InvalidArgument as i32
     );
+
     server.stop();
 }
 
@@ -3384,7 +3734,7 @@ async fn signed_artifact_redirect_failure_redacts_job_errors_and_logs() {
     let (mut server, mut client) = start_server().await;
     let node = compute_node("c-01", "rack-01", mockup.ports()[0]);
 
-    add_nodes(&mut client, vec![node.clone()]).await;
+    add_nodes(&client, vec![node.clone()]);
 
     let response = client
         .apply_firmware_object(ApplyFirmwareObjectRequest {
@@ -3470,9 +3820,10 @@ async fn signed_artifact_redirect_failure_redacts_job_errors_and_logs() {
 #[tokio::test]
 async fn apply_firmware_object_downloads_local_file_artifact() {
     let mockup = start_mockup().await;
-    let (mut server, mut client) = start_server().await;
+    let (mut server, mut client) = start_server_with_fast_compute_firmware().await;
     let device = compute_node("c-01", "rack-01", mockup.ports()[0]);
-    add_nodes(&mut client, vec![device.clone()]).await;
+
+    add_nodes(&client, vec![device.clone()]);
 
     let fwpkg_path = server.make_synthetic_compute_fwpkg("compute-bmc.fwpkg");
     let config_json = apply_firmware_object_file_config_json(fwpkg_path.to_str().unwrap());
@@ -3506,15 +3857,20 @@ async fn apply_firmware_object_downloads_local_file_artifact() {
     let parent_job = poll_job_until_terminal_within(
         &mut client,
         &response.job_id,
-        GB200_FIRMWARE_OBJECT_APPLY_TIMEOUT,
+        SIMULATED_FIRMWARE_OBJECT_APPLY_TIMEOUT,
     )
     .await;
+
     assert_eq!(
-        parent_job.job_state,
-        FirmwareJobState::Completed as i32,
+        parent_job.execution_state,
+        JobExecutionState::Completed as i32,
         "local file download apply should complete: {}",
         parent_job.error_message
     );
+
+    let child_job = poll_job_until_terminal(&mut client, &resp.jobs[0].job_id).await;
+
+    assert_firmware_activation_and_verification_ran(&child_job);
 
     server.stop();
 }
@@ -3522,9 +3878,10 @@ async fn apply_firmware_object_downloads_local_file_artifact() {
 #[tokio::test]
 async fn apply_firmware_object_applies_all_component_locations_in_order() {
     let mockup = start_mockup().await;
-    let (mut server, mut client) = start_server().await;
+    let (mut server, mut client) = start_server_with_fast_compute_firmware().await;
     let device = compute_node("c-01", "rack-01", mockup.ports()[0]);
-    add_nodes(&mut client, vec![device.clone()]).await;
+
+    add_nodes(&client, vec![device.clone()]);
     let filenames = ["bmc-3.fwpkg", "bmc-1.fwpkg", "bmc-2.fwpkg"];
     let locations: Vec<_> = filenames
         .iter()
@@ -3564,19 +3921,15 @@ async fn apply_firmware_object_applies_all_component_locations_in_order() {
     let node_job = poll_job_until_terminal_within(
         &mut client,
         &response.jobs[0].job_id,
-        GB200_FIRMWARE_OBJECT_APPLY_TIMEOUT,
+        SIMULATED_FIRMWARE_OBJECT_APPLY_TIMEOUT,
     )
     .await;
 
-    assert_eq!(
-        node_job.job_state,
-        FirmwareJobState::Completed as i32,
-        "{}",
-        node_job.error_message
-    );
+    assert_firmware_activation_and_verification_ran(&node_job);
+
     let result: serde_json::Value = serde_json::from_str(&node_job.result_json).unwrap();
+
     assert_eq!(result["targets_completed"], 3);
-    assert_eq!(result["activated"], true);
     let targets = result["targets"].as_array().unwrap();
     assert_eq!(targets.len(), filenames.len());
     for (target, filename) in targets.iter().zip(filenames) {
@@ -3610,7 +3963,8 @@ async fn apply_firmware_object_download_failure_marks_job_failed() {
     let mockup = start_mockup().await;
     let (mut server, mut client) = start_server().await;
     let device = compute_node("c-01", "rack-01", mockup.ports()[0]);
-    add_nodes(&mut client, vec![device.clone()]).await;
+
+    add_nodes(&client, vec![device.clone()]);
 
     let resp = client
         .apply_firmware_object(ApplyFirmwareObjectRequest {
@@ -3641,14 +3995,15 @@ async fn apply_firmware_object_download_failure_marks_job_failed() {
     let child_job_id = resp.jobs[0].job_id.clone();
     let child_job =
         poll_job_until_terminal_within(&mut client, &child_job_id, Duration::from_secs(30)).await;
+
     assert_eq!(
-        child_job.job_state,
-        FirmwareJobState::Failed as i32,
+        child_job.execution_state,
+        JobExecutionState::Failed as i32,
         "missing artifact should fail the child job"
     );
     assert_eq!(
         child_job.error_code,
-        FirmwareUpdateError::FileNotFound as i32
+        rack_manager::JobError::FileNotFound as i32
     );
     assert!(
         child_job.error_message.to_lowercase().contains("download")
@@ -4031,16 +4386,17 @@ fn non_loopback_local_ip() -> Option<IpAddr> {
 #[tokio::test]
 async fn push_switch_firmware_rejects_existing_file_outside_firmware_dir() {
     let (mut server, mut client) = start_server().await;
+
     add_nodes(
-        &mut client,
+        &client,
         vec![switch_device(
             "sw-01",
             "rack-01",
             "10.0.0.11",
             "aa:bb:cc:00:00:11",
         )],
-    )
-    .await;
+    );
+
     let outside_dir = TempDir::new().expect("create outside firmware TempDir");
     let image = outside_dir.path().join("bmc-1.2.3.bin");
     std::fs::write(&image, vec![b'x'; 2048]).expect("write outside switch firmware");
@@ -4416,8 +4772,8 @@ async fn update_switch_system_image_accepts_nvue_without_ssh_detection() {
         let child = poll_job_until_terminal(&mut client, &response.jobs[0].job_id).await;
 
         assert_eq!(
-            child.job_state,
-            FirmwareJobState::Completed as i32,
+            child.execution_state,
+            JobExecutionState::Completed as i32,
             "{}",
             child.error_message
         );
@@ -4474,7 +4830,7 @@ async fn update_switch_system_image_tracks_an_unreachable_switch_setup_failure()
         poll_job_until_terminal_within(&mut client, &resp.jobs[0].job_id, Duration::from_secs(30))
             .await;
 
-    assert_eq!(child.job_state, FirmwareJobState::Failed as i32);
+    assert_eq!(child.execution_state, JobExecutionState::Failed as i32);
 
     assert!(
         child.error_message.contains("/nvue_v1/system"),
@@ -5197,52 +5553,8 @@ async fn switch_system_image_job_result_json_includes_timing_and_recovery_author
 //  gRPC client --force plumbing
 //
 //  End-to-end integration tests exercising the force_update field via the
-//  tonic client (update_firmware + batch_update_firmware).
+//  tonic client (batch_update_firmware).
 // ══════════════════════════════════════════════════════════════════════════════
-
-#[tokio::test]
-async fn update_firmware_with_force_update_true_succeeds() {
-    let mockup = start_mockup().await;
-    let (mut server, mut client) = start_server().await;
-    add_nodes(
-        &mut client,
-        vec![compute_node("c-01", "rack-01", mockup.ports()[0])],
-    )
-    .await;
-
-    let tmp = server.make_synthetic_compute_fwpkg("rms_test_force_update_fw.fwpkg");
-
-    let resp = client
-        .update_firmware(UpdateFirmwareRequest {
-            node_id: "c-01".into(),
-            rack_id: "rack-01".into(),
-            filename: tmp.to_str().unwrap().into(),
-            target: "BMC".into(),
-            activate: false,
-            firmware_targets: vec![],
-            force_update: true,
-        })
-        .await
-        .unwrap()
-        .into_inner();
-
-    assert_eq!(
-        resp.status,
-        ReturnCode::Success as i32,
-        "async FW update with force=true should be accepted: {}",
-        resp.message
-    );
-    assert!(!resp.job_id.is_empty());
-
-    let job = poll_job_until_terminal(&mut client, &resp.job_id).await;
-    assert_eq!(
-        job.job_state,
-        FirmwareJobState::Completed as i32,
-        "job should complete with force=true"
-    );
-
-    server.stop();
-}
 
 #[tokio::test]
 async fn batch_update_firmware_with_force_update_true_creates_jobs() {
@@ -5281,9 +5593,10 @@ async fn batch_update_firmware_with_force_update_true_creates_jobs() {
     assert!(!response.job_id.is_empty());
 
     let parent_job = poll_job_until_terminal(&mut client, &response.job_id).await;
+
     assert_eq!(
-        parent_job.job_state,
-        FirmwareJobState::Completed as i32,
+        parent_job.execution_state,
+        JobExecutionState::Completed as i32,
         "force-update device-list parent job should complete successfully: {}",
         parent_job.error_message
     );
@@ -5406,8 +5719,8 @@ async fn switch_firmware_preflight_skips_matching_packages_over_grpc() {
             poll_job_until_terminal_within(&mut client, &child_id, Duration::from_secs(10)).await;
 
         assert_eq!(
-            child.job_state,
-            FirmwareJobState::Completed as i32,
+            child.execution_state,
+            JobExecutionState::Completed as i32,
             "{}",
             child.error_message
         );
@@ -5427,8 +5740,8 @@ async fn switch_firmware_preflight_skips_matching_packages_over_grpc() {
             poll_job_until_terminal_within(&mut client, &parent_id, Duration::from_secs(10)).await;
 
         assert_eq!(
-            parent.job_state,
-            FirmwareJobState::Completed as i32,
+            parent.execution_state,
+            JobExecutionState::Completed as i32,
             "{}",
             parent.error_message
         );
@@ -5539,8 +5852,8 @@ async fn switch_erot_apply_skips_using_bios_bundle_version_over_grpc() {
         .await;
 
         assert_eq!(
-            child.job_state,
-            FirmwareJobState::Completed as i32,
+            child.execution_state,
+            JobExecutionState::Completed as i32,
             "{}",
             child.error_message
         );
@@ -5577,7 +5890,7 @@ async fn switch_erot_apply_skips_using_bios_bundle_version_over_grpc() {
         )
         .await;
 
-        assert_eq!(parent.job_state, FirmwareJobState::Completed as i32);
+        assert_eq!(parent.execution_state, JobExecutionState::Completed as i32);
     }
 
     assert!(
@@ -5844,6 +6157,68 @@ async fn configure_scale_up_fabric_manager_rejects_missing_topology_type() {
 }
 
 #[tokio::test]
+async fn configure_scale_up_fabric_manager_rejects_the_unknown_topology_sentinel() {
+    let (mut server, mut client) = start_server().await;
+
+    let resp = client
+        .configure_scale_up_fabric_manager(ConfigureScaleUpFabricManagerRequest {
+            node: Some(switch_newnodeinfo_host_only(
+                "sw-01",
+                "10.0.0.11",
+                "aa:bb:cc:00:00:11",
+            )),
+            topology_type: "unknown".into(),
+            domain: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+
+    assert_eq!(resp.status, ReturnCode::Failure as i32);
+
+    assert!(
+        resp.message.contains("must identify a configured topology"),
+        "expected an invalid-topology error, got: {}",
+        resp.message
+    );
+
+    // Admission runs before any switch work, so nothing was enabled.
+    assert!(!resp.scale_up_fabric_state_enabled);
+    assert!(!resp.grpc_enabled);
+
+    server.stop();
+}
+
+#[tokio::test]
+async fn configure_scale_up_fabric_manager_rejects_topology_type_carrying_a_second_directive() {
+    let (mut server, mut client) = start_server().await;
+
+    let resp = client
+        .configure_scale_up_fabric_manager(ConfigureScaleUpFabricManagerRequest {
+            node: Some(switch_newnodeinfo_host_only(
+                "sw-01",
+                "10.0.0.11",
+                "aa:bb:cc:00:00:11",
+            )),
+            topology_type: "nvl72\nLOG_LEVEL=DEBUG".into(),
+            domain: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+
+    assert_eq!(resp.status, ReturnCode::Failure as i32);
+
+    assert!(
+        resp.message.to_lowercase().contains("topology_type"),
+        "expected 'topology_type' in error, got: {}",
+        resp.message
+    );
+
+    server.stop();
+}
+
+#[tokio::test]
 async fn configure_scale_up_fabric_manager_rejects_missing_device() {
     let (mut server, mut client) = start_server().await;
 
@@ -5919,6 +6294,7 @@ async fn rack_manager_v2_configure_scale_up_fabric_manager_rejects_invalid_reque
         config: Some(rack_manager_v2::ScaleUpFabricConfig {
             topology_type: "gb200_nvl72r2_c2g4_topology".into(),
             extra_static_configs: vec![],
+            ha_config: None,
         }),
         ..Default::default()
     };
@@ -7018,6 +7394,8 @@ async fn batch_get_node_device_info_populates_compute_tray_fields() {
         assert_eq!(info.slot_number, Some(COMPUTE_SLOT_NUMBER));
         assert_eq!(info.tray_index, Some(COMPUTE_TRAY_INDEX));
     }
+
+    assert!(client.inventory.list_racks().is_empty());
 
     server.stop();
 }

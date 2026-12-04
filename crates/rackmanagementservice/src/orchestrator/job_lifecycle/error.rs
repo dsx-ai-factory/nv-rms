@@ -20,8 +20,7 @@ use std::fmt::Display;
 /// Domain-neutral classification of why an async job ended. These codes are
 /// generic (I/O, client/server failure, timeout, task failure, ...) rather
 /// than firmware-specific. `conversions.rs` maps them to the generic
-/// `pb::JobError` enum for `GetJobStatus` and to the legacy firmware-specific
-/// enum for `GetFirmwareJobStatus`.
+/// `pb::JobError` enum for `GetJobStatus`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobError {
     Unspecified,

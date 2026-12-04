@@ -23,8 +23,6 @@ use secrecy::{ExposeSecret, SecretString};
 use super::node::{ExpectedInventoryPolicy, Node, NodeRuntimeConfig, NodeType, RecoveryProfile};
 use crate::utilities::error::Result;
 
-pub(crate) const RACK_POWER_BUSY_MESSAGE: &str = "rack power operation in progress";
-
 // ── Node Config ──
 
 /// Network endpoint used to communicate with a node management interface.

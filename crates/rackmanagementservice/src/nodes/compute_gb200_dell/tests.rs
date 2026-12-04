@@ -64,6 +64,32 @@ async fn capture_server() -> HttpsInventory {
     server
 }
 
+#[tokio::test]
+async fn metadata_comparison_forwards_to_shared_compute_without_writes() {
+    let server = capture_server().await;
+    let node = DellGb200Compute::from_config(&config(server.port), "rack-01").unwrap();
+    let results = node
+        .compare_firmware_metadata(&[crate::domain::node::FirmwareVersionMetadata {
+            component: "BMC".into(),
+            bundle: "BMC".into(),
+            version: "proposed-test-version".into(),
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    assert!(!results.is_empty());
+    assert!(results.iter().any(|row| !row.installed.is_empty()));
+    assert!(
+        server
+            .server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|request| request.method == wiremock::http::Method::Get)
+    );
+}
+
 fn captured_update_service() -> serde_json::Value {
     let responses: BTreeMap<String, serde_json::Value> =
         serde_json::from_str(include_str!("../../../tests/fixtures/dell_gb200_ami.json")).unwrap();
@@ -269,6 +295,57 @@ async fn capture_inventory_power_and_raw_bmc_verification() {
 }
 
 #[tokio::test]
+async fn manifest_verification_defers_a_bmc_path_pending_external_ac() {
+    let server = capture_server().await;
+    let node = DellGb200Compute::from_config(&config(server.port), "rack-01").unwrap();
+
+    // The captured BMC still runs 25.07 because the operator's AC cycle is pending.
+    let mut pending = resolved("BMC", "ExampleBmcFwV250801000000.ima");
+
+    let mismatch = node
+        .verify_firmware_package_versions(std::slice::from_ref(&pending))
+        .await
+        .unwrap();
+
+    assert!(!mismatch.matched);
+
+    pending
+        .resolution
+        .as_mut()
+        .unwrap()
+        .post_activation_excluded_inventory =
+        std::sync::Arc::from([format!("{HOST_BMC_INVENTORY}/").parse().unwrap()]);
+
+    let deferred = node
+        .verify_firmware_package_versions(std::slice::from_ref(&pending))
+        .await
+        .unwrap();
+
+    assert!(deferred.matched, "{deferred:?}");
+    assert_eq!(deferred.details["status"], "unverified");
+    assert_eq!(deferred.details["checks"][0]["status"], "unverified");
+    assert_eq!(deferred.details["checks"][0]["components"], json!([]));
+
+    // An exclusion for another member leaves the BMC comparison in place.
+    pending
+        .resolution
+        .as_mut()
+        .unwrap()
+        .post_activation_excluded_inventory =
+        std::sync::Arc::from(["/redfish/v1/UpdateService/FirmwareInventory/HGX_FW_BMC_0"
+            .parse()
+            .unwrap()]);
+
+    let unrelated = node
+        .verify_firmware_package_versions(std::slice::from_ref(&pending))
+        .await
+        .unwrap();
+
+    assert!(!unrelated.matched);
+    assert_eq!(unrelated.details["status"], "mismatch");
+}
+
+#[tokio::test]
 async fn multipart_upload_uses_discovered_ami_endpoint_and_uft_parameters() {
     let server = capture_server().await;
     let service = allow_bmc_preservation(&server, captured_update_service()).await;
@@ -447,7 +524,7 @@ async fn force_option_is_scoped_to_the_task_and_restores_the_original_value() {
         assert!(node.poll_firmware_task("144").await.unwrap().completed);
         node.firmware_task_cleanup()
             .unwrap()
-            .finish("144")
+            .finish("144", None)
             .await
             .unwrap();
         assert_eq!(
@@ -488,13 +565,13 @@ async fn active_task_blocks_cleanup_and_a_second_upload_then_failure_restores_fo
         .unwrap();
     node.firmware_task_cleanup()
         .unwrap()
-        .finish("unrelated")
+        .finish("unrelated", None)
         .await
         .unwrap();
     let error = node
         .firmware_task_cleanup()
         .unwrap()
-        .finish("144")
+        .finish("144", None)
         .await
         .unwrap_err();
     assert!(error.message.contains("still active"), "{error}");
@@ -549,9 +626,11 @@ async fn persistently_unreadable_task_is_terminal_for_cleanup_so_the_node_recove
         .with_priority(1)
         .mount(&server.server)
         .await;
+
     let cleanup = node.firmware_task_cleanup().unwrap();
+
     for _ in 1..MAX_UNREADABLE_TASK_POLLS {
-        let error = cleanup.finish("144").await.unwrap_err();
+        let error = cleanup.finish("144", None).await.unwrap_err();
         assert!(error.message.contains("cleanup pending"), "{error}");
         assert_eq!(
             service.lock().unwrap().pointer(FORCE_UPDATE),
@@ -559,8 +638,10 @@ async fn persistently_unreadable_task_is_terminal_for_cleanup_so_the_node_recove
         );
         assert!(node.pending_update.lock().await.is_some());
     }
+
     // The next attempt gives up on the task and restores the setting.
-    cleanup.finish("144").await.unwrap();
+    cleanup.finish("144", None).await.unwrap();
+
     assert_eq!(
         service.lock().unwrap().pointer(FORCE_UPDATE),
         Some(&json!(false))
@@ -592,7 +673,7 @@ async fn quick_unreadable_retries_within_the_grace_period_keep_the_setting() {
     // Retries in quick succession, as while the BMC reboots, never reach the
     // grace period, so the task stays pending however many reads fail.
     for _ in 0..=MAX_UNREADABLE_TASK_POLLS {
-        let error = cleanup.finish("144").await.unwrap_err();
+        let error = cleanup.finish("144", None).await.unwrap_err();
         assert!(error.message.contains("cleanup pending"), "{error}");
     }
     assert_eq!(
@@ -622,15 +703,17 @@ async fn readable_active_task_is_never_treated_as_unreadable() {
     // A task that can be read and is still running never becomes terminal,
     // however many times cleanup runs.
     for _ in 0..=MAX_UNREADABLE_TASK_POLLS {
-        let error = cleanup.finish("144").await.unwrap_err();
+        let error = cleanup.finish("144", None).await.unwrap_err();
         assert!(error.message.contains("still active"), "{error}");
     }
     assert_eq!(
         service.lock().unwrap().pointer(FORCE_UPDATE),
         Some(&json!(true))
     );
+
     *task.lock().unwrap() = "Completed".to_owned();
-    cleanup.finish("144").await.unwrap();
+    cleanup.finish("144", None).await.unwrap();
+
     assert_eq!(
         service.lock().unwrap().pointer(FORCE_UPDATE),
         Some(&json!(false))
@@ -778,7 +861,8 @@ async fn restore_failure_is_reported_and_the_original_value_is_retained_for_retr
     );
     // finish() retries the restore and reports the remaining failure.
     let cleanup = node.firmware_task_cleanup().unwrap();
-    let error = cleanup.finish("144").await.unwrap_err();
+    let error = cleanup.finish("144", None).await.unwrap_err();
+
     assert!(
         error.message.contains("cleanup pending (restore false)"),
         "{error}"
@@ -787,13 +871,189 @@ async fn restore_failure_is_reported_and_the_original_value_is_retained_for_retr
         service.lock().unwrap().pointer(FORCE_UPDATE),
         Some(&json!(true))
     );
+
     assert!(node.pending_update.lock().await.is_some());
-    cleanup.finish("144").await.unwrap();
+    cleanup.finish("144", None).await.unwrap();
+
     assert_eq!(
         service.lock().unwrap().pointer(FORCE_UPDATE),
         Some(&json!(false))
     );
     assert!(node.pending_update.lock().await.is_none());
+}
+
+#[tokio::test]
+async fn terminal_status_refetch_preserves_force_update_restore_attempts() {
+    let server = capture_server().await;
+    let service = allow_force_updates(&server, captured_update_service()).await;
+
+    allow_upload_and_task(&server, "Exception").await;
+    Mock::given(method("PATCH"))
+        .and(path(UPDATE_SERVICE))
+        .and(body_json(
+            json!({"HttpPushUriOptions":{"ForceUpdate":false}}),
+        ))
+        .respond_with(ResponseTemplate::new(503))
+        .with_priority(1)
+        .expect(2)
+        .up_to_n_times(2)
+        .mount(&server.server)
+        .await;
+
+    let node = DellGb200Compute::from_config(&config(server.port), "rack-01").unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("compute_nosbios.fwpkg");
+
+    std::fs::write(&file, b"opaque firmware fixture").unwrap();
+
+    node.update_firmware(
+        &resolved("HMC", file.to_str().unwrap()),
+        true,
+        FirmwareUpdateOptions::default(),
+    )
+    .await
+    .unwrap();
+
+    let cleanup = node.firmware_task_cleanup().unwrap();
+
+    assert!(cleanup.poll_before_cleanup("144").await.unwrap().completed);
+    assert!(cleanup.poll_before_cleanup("144").await.unwrap().completed);
+
+    assert_eq!(
+        service.lock().unwrap().pointer(FORCE_UPDATE),
+        Some(&json!(true)),
+    );
+
+    cleanup.finish("144", None).await.unwrap();
+
+    assert_eq!(
+        service.lock().unwrap().pointer(FORCE_UPDATE),
+        Some(&json!(false)),
+    );
+
+    assert!(node.pending_update.lock().await.is_none());
+    server.server.verify().await;
+}
+
+#[tokio::test]
+async fn only_a_failed_task_restores_force_update_at_its_first_observation() {
+    for (task_state, restored_at_observation) in [("Exception", true), ("Completed", false)] {
+        let server = capture_server().await;
+        let service = allow_force_updates(&server, captured_update_service()).await;
+
+        allow_upload_and_task(&server, task_state).await;
+
+        if task_state == "Completed" {
+            Mock::given(method("PATCH"))
+                .and(path(UPDATE_SERVICE))
+                .and(body_json(
+                    json!({"HttpPushUriOptions":{"ForceUpdate":false}}),
+                ))
+                .respond_with(ResponseTemplate::new(503))
+                .with_priority(1)
+                .expect(1)
+                .up_to_n_times(1)
+                .mount(&server.server)
+                .await;
+        }
+
+        let node = DellGb200Compute::from_config(&config(server.port), "rack-01").unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("compute_nosbios.fwpkg");
+
+        std::fs::write(&file, b"opaque firmware fixture").unwrap();
+
+        node.update_firmware(
+            &resolved("HMC", file.to_str().unwrap()),
+            true,
+            FirmwareUpdateOptions::default(),
+        )
+        .await
+        .unwrap();
+
+        let cleanup = node.firmware_task_cleanup().unwrap();
+
+        assert!(cleanup.poll_before_cleanup("144").await.unwrap().completed);
+
+        // A completed task keeps the forced setting until finish() runs.
+        assert_eq!(
+            service.lock().unwrap().pointer(FORCE_UPDATE),
+            Some(&json!(!restored_at_observation)),
+            "{task_state}"
+        );
+
+        assert_eq!(
+            node.pending_update.lock().await.is_none(),
+            restored_at_observation,
+            "{task_state}"
+        );
+
+        cleanup.finish("144", None).await.unwrap();
+
+        assert_eq!(
+            service.lock().unwrap().pointer(FORCE_UPDATE),
+            Some(&json!(false)),
+            "{task_state}"
+        );
+
+        assert!(node.pending_update.lock().await.is_none());
+        server.server.verify().await;
+    }
+}
+
+#[tokio::test]
+async fn cleanup_reports_a_completed_task_before_a_failed_restore() {
+    let server = capture_server().await;
+    let service = allow_force_updates(&server, captured_update_service()).await;
+
+    allow_upload_and_task(&server, "Completed").await;
+
+    Mock::given(method("PATCH"))
+        .and(path(UPDATE_SERVICE))
+        .and(body_json(
+            json!({"HttpPushUriOptions":{"ForceUpdate":false}}),
+        ))
+        .respond_with(ResponseTemplate::new(503))
+        .with_priority(1)
+        .expect(1)
+        .mount(&server.server)
+        .await;
+
+    let node = DellGb200Compute::from_config(&config(server.port), "rack-01").unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("compute_nosbios.fwpkg");
+
+    std::fs::write(&file, b"opaque firmware fixture").unwrap();
+
+    node.update_firmware(
+        &resolved("HMC", file.to_str().unwrap()),
+        true,
+        FirmwareUpdateOptions::default(),
+    )
+    .await
+    .unwrap();
+
+    let mut observed = Vec::new();
+    let mut observer = |status: &FirmwareTaskStatus| observed.push(status.state.clone());
+
+    let error = node
+        .firmware_task_cleanup()
+        .unwrap()
+        .finish("144", Some(&mut observer))
+        .await
+        .unwrap_err();
+
+    // The confirmed write is reported even though ForceUpdate remains pending.
+    assert_eq!(observed, ["Completed"]);
+    assert!(error.message.contains("cleanup pending"), "{error}");
+
+    assert_eq!(
+        service.lock().unwrap().pointer(FORCE_UPDATE),
+        Some(&json!(true))
+    );
+
+    assert!(node.pending_update.lock().await.is_some());
+    server.server.verify().await;
 }
 
 #[tokio::test]
@@ -1067,6 +1327,22 @@ async fn sbios_manifest_version_checks_both_cpus_and_requires_exact_inventory_ve
             .unwrap()
             .matched
     );
+}
+
+#[test]
+fn only_a_host_bmc_without_a_destination_names_its_inventory_member() {
+    let bmc = resolved("BMC", "ExampleBmcFwV250729001500.ima");
+    let hmc = resolved("HMC", "compute_nosbios.fwpkg");
+    let bios = resolved("BIOS", "Dell_SBIOS.fwpkg");
+
+    assert_eq!(
+        implicit_host_bmc_inventory(&bmc).as_deref(),
+        Some(HOST_BMC_INVENTORY)
+    );
+
+    // An opaque package and an explicit destination name no implicit member.
+    assert_eq!(implicit_host_bmc_inventory(&hmc), None);
+    assert_eq!(implicit_host_bmc_inventory(&bios), None);
 }
 
 #[test]

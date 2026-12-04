@@ -38,5 +38,8 @@ mod tests;
 /// SSH client, endpoint settings, and upload tunables used by switch workflows.
 pub use client::{SSH_UPLOAD_BUFFER_SIZE_BYTES, SshClient, SshEndpoint, SshUploadOptions};
 
+/// How an interactive expired-password change ended.
+pub use password::PasswordChangeOutcome;
+
 /// Strip a command from transport error text bound for a client.
 pub(crate) use logging::strip_ssh_command_text;

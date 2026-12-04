@@ -1,38 +1,121 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use super::super::server::SwitchTlsRoots;
 use super::*;
+use crate::api::grpc::node_type_resolver::resolve_node_type;
+use crate::config::hardware_profiles::HardwareProfileCatalog;
 use crate::orchestrator::job_lifecycle::{JobLifecycleState, JobSpec};
 use crate::orchestrator::job_tracker::{JobTracker, RmsJobDomain};
-use crate::orchestrator::rack_manager::RackManager;
-use crate::persistence::Backends;
 
-pub(super) fn test_service() -> RackManagerServiceImpl {
-    RackManagerServiceImpl {
-        rack_manager: Arc::new(RackManager::new()),
-        job_tracker: Arc::new(JobTracker::new()),
-        firmware_download_cancellations: Arc::new(Mutex::new(HashMap::new())),
-        backends: Backends::memory(),
-        firmware_dir: PathBuf::from("firmware"),
-        artifact_require_sha256: false,
-        insecure_bmc: true,
-        artifact_download_policy:
-            crate::api::grpc::artifact_download::ArtifactDownloadPolicy::default(),
-        switch_tls_roots: SwitchTlsRoots::default(),
-        sftp_upload_options: crate::transport::ssh::SshUploadOptions::default(),
-        nmx_gateway_id: crate::libnmxc::DEFAULT_NMX_C_GATEWAY_ID.to_owned(),
-        expected_inventory_catalog: crate::config::ExpectedInventoryCatalog::default(),
-        workflow_timings: crate::config::WorkflowTimings::default(),
-        recovery_profiles: crate::config::RecoveryProfiles::default(),
-        fabric_operations: std::sync::Arc::new(Default::default()),
-        fabric_layout_catalog: std::sync::Arc::new(
-            crate::config::fabric_layout::FabricLayoutCatalog::default(),
-        ),
-        hardware_profiles: std::sync::Arc::new(
-            crate::config::hardware_profiles::HardwareProfileCatalog::built_in().unwrap(),
-        ),
+#[tokio::test]
+async fn compare_accepts_stored_metadata_without_prepared_artifacts() {
+    let service = RackManagerServiceImpl::new_for_test();
+
+    let object = service
+        .backends
+        .firmware_objects
+        .create(
+            "stored-compare",
+            RackHardwareType("GB300".into()),
+            release_catalog(serde_json::json!([{
+                "Type":"Compute Node", "Components":{"Firmware":[
+                    {"Component":"BMC", "Type":"Prod", "Version":"1.0"}
+                ]}
+            }])),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!object.available);
+    let result = service
+        .handle_compare_firmware_object(Request::new(rm::CompareFirmwareObjectRequest {
+            object_id: object.id.clone(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(result.object_id, object.id);
+    assert!(!result.matches_manifest); // Empty node sets never prove compliance.
+    assert!(
+        !service
+            .backends
+            .firmware_objects
+            .find_by_id(&object.id)
+            .await
+            .unwrap()
+            .available
+    );
+}
+
+#[tokio::test]
+async fn compare_rejects_ambiguous_sources_and_reports_missing_objects() {
+    let service = RackManagerServiceImpl::new_for_test();
+    for request in [
+        rm::CompareFirmwareObjectRequest::default(),
+        rm::CompareFirmwareObjectRequest {
+            config_json: "{}".into(),
+            object_id: "existing".into(),
+            ..Default::default()
+        },
+    ] {
+        assert_eq!(
+            service
+                .handle_compare_firmware_object(Request::new(request))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
     }
+    assert_eq!(
+        service
+            .handle_compare_firmware_object(Request::new(rm::CompareFirmwareObjectRequest {
+                object_id: "missing".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::NotFound
+    );
+}
+
+#[test]
+fn inventory_selectors_are_exact_and_do_not_silently_ignore_typos() {
+    let matched = rm::FirmwareManifestComponentComparison {
+        component: "CX9_MT_123".into(),
+        installed_component: "FW_CX_0".into(),
+        inventory_path: "/redfish/v1/UpdateService/FirmwareInventory/FW_CX_0".into(),
+        status: rm::FirmwareComparisonStatus::Matched as i32,
+        ..Default::default()
+    };
+    let base = rm::NodeFirmwareManifestComparison {
+        node_id: "compute".into(),
+        matches_manifest: false,
+        components: vec![
+            matched,
+            rm::FirmwareManifestComponentComparison {
+                component: "BMC".into(),
+                status: rm::FirmwareComparisonStatus::Mismatched as i32,
+                ..Default::default()
+            },
+        ],
+    };
+    for selector in [
+        "fw_cx_0",
+        "CX9_MT_123",
+        "/redfish/v1/UpdateService/FirmwareInventory/FW_CX_0",
+    ] {
+        let mut result = base.clone();
+        filter_comparison_instances(&mut result, &[selector.into()]).unwrap();
+        assert_eq!(result.components.len(), 1);
+        assert!(result.matches_manifest);
+    }
+    assert!(filter_comparison_instances(&mut base.clone(), &["FW_CX".into()]).is_err());
+    assert!(
+        filter_comparison_instances(&mut base.clone(), &["FW_CX_0".into(), "typo".into()]).is_err()
+    );
 }
 
 #[test]
@@ -87,21 +170,6 @@ fn vr_liteon_power_shelf_accepts_pmc_and_all_psu_firmware_components() {
 }
 
 #[test]
-fn vr_liteon_power_shelf_uses_power_shelf_lookup_and_device_type() {
-    assert_eq!(
-        device_type_for_node_type(NodeType::PowershelfVrnvl72Liteon),
-        Some(DeviceType::PowerShelf)
-    );
-    assert_eq!(
-        firmware_node_type_lookup_keys()
-            .iter()
-            .find(|(node_type, _)| *node_type == NodeType::PowershelfVrnvl72Liteon)
-            .map(|(_, key)| *key),
-        Some(POWER_SHELF_LOOKUP_KEY)
-    );
-}
-
-#[test]
 fn vr_delta_power_shelf_accepts_only_delta_firmware_components() {
     for component in ["DeltaPMC", "DeltaPSU"] {
         assert!(firmware_component_allowed_for_node_type(
@@ -121,22 +189,7 @@ fn vr_delta_power_shelf_accepts_only_delta_firmware_components() {
     );
 }
 
-#[test]
-fn vr_delta_power_shelf_uses_power_shelf_lookup_and_device_type() {
-    assert_eq!(
-        device_type_for_node_type(NodeType::PowershelfVrnvl72Delta),
-        Some(DeviceType::PowerShelf)
-    );
-    assert_eq!(
-        firmware_node_type_lookup_keys()
-            .iter()
-            .find(|(node_type, _)| *node_type == NodeType::PowershelfVrnvl72Delta)
-            .map(|(_, key)| *key),
-        Some(POWER_SHELF_LOOKUP_KEY)
-    );
-}
-
-fn release_catalog(board_skus: serde_json::Value) -> serde_json::Value {
+pub(super) fn release_catalog(board_skus: serde_json::Value) -> serde_json::Value {
     serde_json::json!({
         "ProductName": "TestProduct",
         "Milestones": [{
@@ -169,6 +222,61 @@ pub(super) fn linkx_manifest() -> FirmwareManifest {
 }
 
 #[test]
+fn catalog_metadata_preserves_device_order_roles_and_descriptor_only_platforms() {
+    let component =
+        |name: &str| serde_json::json!({"Component": name, "Type": "Prod", "Version": "1.0"});
+
+    let catalog = release_catalog(serde_json::json!([
+        {"Type": "Switch Tray", "Components": {"Firmware": [
+            component("BMC+FPGA+EROT"), component("BMC+CPLD+SMA+ERoT+SBIOS")
+        ]}},
+        {"Type": "Power Shelf", "Components": {"Firmware": [
+            component("Delta-PMC"), component("LiteOn PMC")
+        ]}},
+        {"Type": "Compute Node", "Components": {"Firmware": [component("BMC")]}}
+    ]));
+
+    let manifest = FirmwareManifest::try_from(&catalog).unwrap();
+
+    let profiles = HardwareProfileCatalog::default();
+
+    let metadata = metadata::from_manifest_with_profiles(&manifest, Some(&profiles)).unwrap();
+
+    let devices = metadata
+        .device_components
+        .iter()
+        .map(|device| {
+            let node_type = resolve_node_type(None, device.node_descriptor.as_ref()).unwrap();
+            let descriptor_only = device.node_type == rm::NodeType::Unspecified as i32;
+
+            (node_type, device.device_type.as_str(), descriptor_only)
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        devices,
+        [
+            (NodeType::ComputeGb200Nvidia, "Compute Node", false),
+            (NodeType::ComputeGb200Wiwynn, "Compute Node", true),
+            (NodeType::ComputeGb200Dell, "Compute Node", true),
+            (NodeType::ComputeGb300Nvidia, "Compute Node", false),
+            (NodeType::ComputeGb300Lenovo, "Compute Node", false),
+            (NodeType::ComputeGb300Supermicro, "Compute Node", true),
+            (NodeType::ComputeVrnvl72Nvidia, "Compute Node", false),
+            (NodeType::PowershelfGb200Liteon, "Power Shelf", false),
+            (NodeType::PowershelfGb200Delta, "Power Shelf", false),
+            (NodeType::PowershelfGb300Liteon, "Power Shelf", false),
+            (NodeType::PowershelfGb300Delta, "Power Shelf", false),
+            (NodeType::PowershelfVrnvl72Liteon, "Power Shelf", true),
+            (NodeType::PowershelfVrnvl72Delta, "Power Shelf", true),
+            (NodeType::SwitchGb200Nvidia, "Switch Tray", false),
+            (NodeType::SwitchGb300Nvidia, "Switch Tray", false),
+            (NodeType::SwitchVrnvl72Nvidia, "Switch Tray", false),
+        ]
+    );
+}
+
+#[test]
 fn linkx_metadata_is_vr_only_and_comparison_requires_host_inspection() {
     let manifest = linkx_manifest();
     let metadata = metadata::from_manifest(&manifest).unwrap();
@@ -196,9 +304,12 @@ fn linkx_metadata_is_vr_only_and_comparison_requires_host_inspection() {
     .unwrap();
     let comparison = compare_firmware_object_for_node(
         "vr".to_owned(),
-        NodeType::ComputeVrnvl72Nvidia,
-        &expectations,
-        &[],
+        vec![FirmwareMetadataComparison {
+            metadata: expectations[0].clone(),
+            installed: vec![],
+            status: nvfwupd::workflow::FirmwareMetadataStatus::Unverified,
+            reason: "host-side Flint inventory is not included".to_owned(),
+        }],
     );
     assert!(!comparison.matches_manifest);
     assert_eq!(comparison.components.len(), 1);
@@ -305,7 +416,7 @@ fn nvos_metadata_keeps_board_candidates_even_when_apply_is_ambiguous() {
 #[tokio::test]
 async fn object_add_get_and_list_expose_metadata_only_optional_nvos() {
     let temp = tempfile::tempdir().unwrap();
-    let mut service = test_service();
+    let mut service = RackManagerServiceImpl::new_for_test();
     service.firmware_dir = temp.path().to_path_buf();
     let mut config = nvos_manifest();
     config["Milestones"][0]["BoardSKUs"][0]["Components"]["Software"][0]["Locations"][0]["Location"] =
@@ -342,6 +453,22 @@ async fn object_add_get_and_list_expose_metadata_only_optional_nvos() {
         .chain(listed)
     {
         assert!(!object.available);
+
+        let status = object.artifact_status.unwrap();
+
+        match status.state() {
+            rm::FirmwareObjectPreparationState::Preparing => {
+                assert!(status.error_summary.is_empty());
+            }
+            rm::FirmwareObjectPreparationState::Failed => {
+                assert!(!status.error_summary.is_empty());
+            }
+            state => panic!("unexpected preparation state {state:?}"),
+        }
+
+        assert_eq!(status.total_artifacts, 0);
+        assert_eq!(status.downloaded_artifacts, 0);
+
         let metadata = object.metadata.unwrap();
         let [image] = metadata.switch_system_images.as_slice() else {
             panic!("expected NVOS metadata");
@@ -351,9 +478,160 @@ async fn object_add_get_and_list_expose_metadata_only_optional_nvos() {
     }
 }
 
+#[test]
+fn firmware_object_proto_reports_stored_state_and_eligible_artifact_counts() {
+    use rm::FirmwareObjectPreparationState as State;
+
+    let mut config = nvos_manifest();
+
+    let locations =
+        config["Milestones"][0]["BoardSKUs"][0]["Components"]["Software"][0]["Locations"]
+            .as_array_mut()
+            .unwrap();
+
+    let duplicate = locations[0].clone();
+    locations.push(duplicate);
+
+    locations.push(serde_json::json!({"FileName": "nvos-amd64-25.02.4440.bin"}));
+
+    locations.push(serde_json::json!({
+        "Location": "https://example.test/notes.pdf", "LocationType": "https", "FileName": "notes.pdf"
+    }));
+
+    let artifacts = plan::catalog_artifacts(&FirmwareManifest::try_from(&config).unwrap()).unwrap();
+    let ready_id = artifacts.first().unwrap().id.clone();
+
+    for (stored_state, version, expected) in [
+        (
+            Some("preparing"),
+            artifacts::CATALOG_VERSION,
+            State::Preparing,
+        ),
+        (Some("ready"), artifacts::CATALOG_VERSION, State::Ready),
+        (Some("failed"), artifacts::CATALOG_VERSION, State::Failed),
+        (None, artifacts::CATALOG_VERSION, State::Unspecified),
+        (
+            Some("unknown"),
+            artifacts::CATALOG_VERSION,
+            State::Unspecified,
+        ),
+        (
+            Some("ready"),
+            artifacts::CATALOG_VERSION + 1,
+            State::Unspecified,
+        ),
+    ] {
+        let parsed_components = stored_state.map(|state| {
+            serde_json::json!({
+                "format_version": version,
+                "revision": "test-revision",
+                "preparation": {"state": state, "message": "stored failure"},
+                "ready_artifacts": [ready_id, "unrelated-artifact"],
+            })
+        });
+
+        let now = chrono::Utc::now();
+
+        let firmware = FirmwareObject {
+            id: "state-test".to_owned(),
+            rack_hardware_type: RackHardwareType::from("gb200"),
+            available: expected == State::Ready,
+            is_default: false,
+            config: config.clone(),
+            parsed_components,
+            created: now,
+            updated: now,
+        };
+
+        let response = firmware_object_to_proto_with_profiles(firmware, None);
+        let status = response.artifact_status.unwrap();
+
+        assert_eq!(
+            status.state(),
+            expected,
+            "{stored_state:?}, version {version}"
+        );
+
+        let readable = expected != State::Unspecified;
+
+        let expected_summary = if expected == State::Failed {
+            "stored failure"
+        } else {
+            ""
+        };
+
+        assert_eq!(status.total_artifacts, if readable { 2 } else { 0 });
+        assert_eq!(status.downloaded_artifacts, u32::from(readable));
+        assert_eq!(status.error_summary, expected_summary);
+    }
+}
+
+#[test]
+fn firmware_object_error_summary_is_bounded_and_preserves_utf8() {
+    use crate::api::grpc::artifact_download::ArtifactError;
+
+    let combined = ArtifactError::Multiple(vec![
+        ArtifactError::Cache("download failed".to_owned()).context("BMC".to_owned()),
+        ArtifactError::Integrity("checksum mismatch".to_owned()).context("HMC".to_owned()),
+    ])
+    .to_string();
+
+    let suffix = "... [truncated]";
+    let prefix_limit = FIRMWARE_OBJECT_ERROR_SUMMARY_MAX_BYTES - suffix.len();
+    let config = nvos_manifest();
+    let now = chrono::Utc::now();
+
+    for (message, expected) in [
+        (String::new(), String::new()),
+        (
+            combined,
+            "artifact preparation failed: BMC: download failed; HMC: checksum mismatch".to_owned(),
+        ),
+        (
+            "x".repeat(FIRMWARE_OBJECT_ERROR_SUMMARY_MAX_BYTES),
+            "x".repeat(FIRMWARE_OBJECT_ERROR_SUMMARY_MAX_BYTES),
+        ),
+        (
+            "x".repeat(FIRMWARE_OBJECT_ERROR_SUMMARY_MAX_BYTES + 1),
+            format!("{}{suffix}", "x".repeat(prefix_limit)),
+        ),
+        (
+            format!("{}🦀{}", "x".repeat(prefix_limit - 1), "x".repeat(32)),
+            format!("{}{suffix}", "x".repeat(prefix_limit - 1)),
+        ),
+        (
+            "é".repeat(FIRMWARE_OBJECT_ERROR_SUMMARY_MAX_BYTES),
+            format!("{}{suffix}", "é".repeat(prefix_limit / 2)),
+        ),
+    ] {
+        let firmware = FirmwareObject {
+            id: "error-summary-test".to_owned(),
+            rack_hardware_type: RackHardwareType::from("gb200"),
+            available: false,
+            is_default: false,
+            config: config.clone(),
+            parsed_components: Some(serde_json::json!({
+                "format_version": artifacts::CATALOG_VERSION,
+                "revision": "test-revision",
+                "preparation": {"state": "failed", "message": message},
+                "ready_artifacts": [],
+            })),
+            created: now,
+            updated: now,
+        };
+
+        let response = firmware_object_to_proto_with_profiles(firmware, None);
+        let status = response.artifact_status.unwrap();
+
+        assert_eq!(status.state(), rm::FirmwareObjectPreparationState::Failed);
+        assert_eq!(status.error_summary, expected);
+        assert!(status.error_summary.len() <= FIRMWARE_OBJECT_ERROR_SUMMARY_MAX_BYTES);
+    }
+}
+
 #[tokio::test]
 async fn add_object_rejects_wrong_field_types_before_persistence() {
-    let service = test_service();
+    let service = RackManagerServiceImpl::new_for_test();
     let mut config = nvos_manifest();
     config["Milestones"][0]["BoardSKUs"][0]["Components"]["Software"][0]["Locations"][0]["Sha256"] =
         serde_json::json!(17);
@@ -381,7 +659,8 @@ async fn add_object_rejects_wrong_field_types_before_persistence() {
 #[tokio::test]
 async fn ingestion_rejects_duplicate_known_fields_before_value_conversion() {
     let config = r#"{"ProductName":"first","ProductName":"second","Milestones":[{"Name":"1.0","BoardSKUs":[]}]}"#;
-    let error = test_service()
+
+    let error = RackManagerServiceImpl::new_for_test()
         .handle_add_firmware_object(Request::new(rm::AddFirmwareObjectRequest {
             config_json: config.to_owned(),
             hardware_type: "gb200".to_owned(),
@@ -395,283 +674,228 @@ async fn ingestion_rejects_duplicate_known_fields_before_value_conversion() {
     assert!(error.to_string().contains("duplicate field"));
 }
 
-fn installed_firmware(name: &str, version: &str, target: &str, sku: &str) -> FirmwareInfo {
-    FirmwareInfo {
-        name: name.to_owned(),
-        version: version.to_owned(),
-        firmware_type: crate::domain::node::FirmwareType::Unknown,
-        updateable: true,
-        target: target.to_owned(),
-        health: "OK".to_owned(),
-        state: "Enabled".to_owned(),
-        sku: sku.to_owned(),
-    }
-}
-
 #[test]
-fn firmware_manifest_comparison_reports_match_mismatch_and_missing() {
-    let expectations = vec![
-        FirmwareManifestExpectation {
-            component: "HMC_SKU_179".to_owned(),
-            version: "1.2.3".to_owned(),
-            target: "/redfish/v1/Chassis/HGX_Chassis_0".to_owned(),
-            sku_id: String::new(),
-        },
-        FirmwareManifestExpectation {
-            component: "SBIOS_C03_2P_894".to_owned(),
-            version: "2.0".to_owned(),
-            target: String::new(),
-            sku_id: String::new(),
-        },
-        FirmwareManifestExpectation {
-            component: "CPLD".to_owned(),
-            version: "3.0".to_owned(),
-            target: String::new(),
-            sku_id: String::new(),
-        },
-    ];
-    let inventory = vec![
-        installed_firmware(
-            "HGX_FW_BMC_0",
-            "1.2.3",
-            "/redfish/v1/UpdateService/FirmwareInventory/HGX_FW_BMC_0",
-            "",
-        ),
-        installed_firmware(
-            "HGX_FW_CPU_0",
-            "1.9",
-            "/redfish/v1/UpdateService/FirmwareInventory/HGX_FW_CPU_0",
-            "",
-        ),
-    ];
-
-    let comparison = compare_firmware_object_for_node(
-        "compute-1".to_owned(),
-        NodeType::ComputeGb200Nvidia,
-        &expectations,
-        &inventory,
-    );
-
-    assert!(!comparison.matches_manifest);
-    assert_eq!(comparison.components.len(), 3);
-    assert_eq!(
-        comparison.components[0].status,
-        rm::FirmwareComparisonStatus::Matched as i32
-    );
-    assert_eq!(
-        comparison.components[1].status,
-        rm::FirmwareComparisonStatus::Mismatched as i32
-    );
-    assert_eq!(
-        comparison.components[2].status,
-        rm::FirmwareComparisonStatus::Missing as i32
-    );
-}
-
-#[test]
-fn switch_bmc_manifest_comparison_resolves_raw_inventory_names() {
-    for (component, name, installed, proposed) in [
-        ("BMC", "MGX_FW_BMC_0", "88.1", "88.1"),
-        ("SBIOS", "MGX_FW_CPU_0", "1.0", "1.0"),
-        ("EROT", "MGX_FW_ERoT_BMC_0", "2.0", "2.0"),
-        ("FPGA", "MGX_FW_FPGA_0", "3.0", "3.0"),
-        ("SMA", "MGX_FW_NVSwitch_SMA_0", "4.0", "4.0"),
+fn firmware_metadata_results_preserve_statuses_versions_and_identifiers() {
+    use nvfwupd::workflow::{FirmwareComponent, FirmwareMetadataStatus};
+    for (status, expected) in [
         (
-            "CPLD",
-            "CPLD_0",
-            "CPLD000472_REV0006_CPLD000450_REV0009",
-            "000472_REV0006_000450_REV0009",
+            FirmwareMetadataStatus::Matched,
+            rm::FirmwareComparisonStatus::Matched,
+        ),
+        (
+            FirmwareMetadataStatus::Mismatched,
+            rm::FirmwareComparisonStatus::Mismatched,
+        ),
+        (
+            FirmwareMetadataStatus::Missing,
+            rm::FirmwareComparisonStatus::Missing,
+        ),
+        (
+            FirmwareMetadataStatus::Unverified,
+            rm::FirmwareComparisonStatus::Unverified,
         ),
     ] {
-        let expectation = FirmwareManifestExpectation {
-            component: component.to_owned(),
-            version: proposed.to_owned(),
-            target: component.to_owned(),
-            sku_id: String::new(),
-        };
-        let inventory = [installed_firmware(
-            name,
-            installed,
-            &format!("/redfish/v1/UpdateService/FirmwareInventory/{name}"),
-            "",
-        )];
-        let result = compare_firmware_object_component(
-            NodeType::SwitchVrnvl72Nvidia,
-            &expectation,
-            &inventory,
-        );
-        assert_eq!(
-            result.status,
-            rm::FirmwareComparisonStatus::Matched as i32,
-            "{result:?}"
-        );
-        assert_eq!(result.installed_component, name);
+        let result = firmware_metadata_comparison_to_proto(FirmwareMetadataComparison {
+            metadata: FirmwareManifestExpectation {
+                component: "BMC_SKU-A".into(),
+                version: "2.0.0".into(),
+                sku_id: "0xe7010e70".into(),
+                target: "BMC".into(),
+                bundle: "BMC".into(),
+                matching_bundle: String::new(),
+            },
+            installed: vec![FirmwareComponent {
+                name: "FW_BMC_0".into(),
+                version: Some("1.0.0".into()),
+                device_class: None,
+                inventory_path: Some("/redfish/v1/UpdateService/FirmwareInventory/FW_BMC_0".into()),
+                details: serde_json::json!({}),
+            }],
+            status,
+            reason: "platform evidence".into(),
+        });
+        assert_eq!(result.status, expected as i32);
+        assert_eq!(result.component, "BMC_SKU-A");
+        assert_eq!(result.sku_id, "0xe7010e70");
+        assert_eq!(result.installed_component, "FW_BMC_0");
+        assert_eq!(result.installed_version, "1.0.0");
+        assert_eq!(result.proposed_version, "2.0.0");
+        assert_eq!(result.reason, "platform evidence");
     }
 }
 
 #[test]
-fn switch_bmc_manifest_comparison_checks_every_erot_and_does_not_invent_nvos() {
-    let inventory = [
-        installed_firmware("MGX_FW_BMC_0", "88.1", "", ""),
-        installed_firmware("MGX_FW_ERoT_BMC_0", "2.0", "", ""),
-        installed_firmware("MGX_FW_ERoT_CPU_0", "old", "", ""),
-    ];
-    let expectation = FirmwareManifestExpectation {
-        component: "EROT".to_owned(),
-        version: "2.0".to_owned(),
-        target: "EROT".to_owned(),
-        sku_id: String::new(),
+fn firmware_metadata_comparison_omits_blank_installed_versions() {
+    use nvfwupd::workflow::{FirmwareComponent, FirmwareMetadataStatus};
+    let installed = |name: &str, version: Option<&str>| FirmwareComponent {
+        name: name.into(),
+        version: version.map(str::to_owned),
+        device_class: None,
+        inventory_path: None,
+        details: serde_json::json!({}),
     };
-    let result =
-        compare_firmware_object_component(NodeType::SwitchVrnvl72Nvidia, &expectation, &inventory);
-    assert_eq!(
-        result.status,
-        rm::FirmwareComparisonStatus::Mismatched as i32
-    );
-    assert!(result.installed_component.contains("MGX_FW_ERoT_BMC_0"));
-    assert!(result.installed_component.contains("MGX_FW_ERoT_CPU_0"));
+    let result = firmware_metadata_comparison_to_proto(FirmwareMetadataComparison {
+        metadata: FirmwareManifestExpectation {
+            component: "BMC".into(),
+            version: "1.0".into(),
+            ..Default::default()
+        },
+        installed: vec![installed("FW_BMC_0", Some(" "))],
+        status: FirmwareMetadataStatus::Unverified,
+        reason: String::new(),
+    });
+
+    assert_eq!(result.installed_version, "");
+
+    let result = firmware_metadata_comparison_to_proto(FirmwareMetadataComparison {
+        metadata: FirmwareManifestExpectation {
+            component: "BMC".into(),
+            version: "1.0".into(),
+            ..Default::default()
+        },
+        installed: vec![installed("FW_BMC_0", Some(""))],
+        status: FirmwareMetadataStatus::Unverified,
+        reason: String::new(),
+    });
+
+    assert_eq!(result.installed_version, "");
+}
+
+#[test]
+fn firmware_metadata_aggregate_requires_every_component_to_be_matched() {
+    use nvfwupd::workflow::FirmwareMetadataStatus;
+    let comparison = |status| FirmwareMetadataComparison {
+        metadata: FirmwareManifestExpectation {
+            component: "BMC".into(),
+            version: "1".into(),
+            ..Default::default()
+        },
+        installed: vec![],
+        status,
+        reason: String::new(),
+    };
+    assert!(!compare_firmware_object_for_node("compute".into(), vec![]).matches_manifest);
     assert!(
-        !result
-            .installed_component
-            .split(',')
-            .any(|name| name.trim() == "MGX_FW_BMC_0")
+        compare_firmware_object_for_node(
+            "compute".into(),
+            vec![comparison(FirmwareMetadataStatus::Matched)]
+        )
+        .matches_manifest
     );
-    let result = compare_firmware_object_component(
-        NodeType::SwitchVrnvl72Nvidia,
-        &FirmwareManifestExpectation {
-            component: "NVOS".to_owned(),
-            version: "25.02".to_owned(),
-            target: "NVOS".to_owned(),
-            sku_id: String::new(),
-        },
-        &inventory,
-    );
-    assert_eq!(result.status, rm::FirmwareComparisonStatus::Missing as i32);
+    for status in [
+        FirmwareMetadataStatus::Mismatched,
+        FirmwareMetadataStatus::Missing,
+        FirmwareMetadataStatus::Unverified,
+    ] {
+        assert!(
+            !compare_firmware_object_for_node(
+                "compute".into(),
+                vec![
+                    comparison(FirmwareMetadataStatus::Matched),
+                    comparison(status)
+                ]
+            )
+            .matches_manifest
+        );
+    }
 }
 
 #[test]
-fn firmware_manifest_comparison_uses_sku_to_disambiguate_fungible_components() {
-    let expectation = FirmwareManifestExpectation {
-        component: "GPU".to_owned(),
-        version: "96.00.5E.00.01".to_owned(),
-        target: String::new(),
-        sku_id: "GPU-SKU-B".to_owned(),
-    };
-    let inventory = vec![
-        installed_firmware("HGX_FW_GPU_0", "old", "", "GPU-SKU-A"),
-        installed_firmware("HGX_FW_GPU_1", "96.00.5E.00.01", "", "GPU-SKU-B"),
-    ];
-
-    let comparison =
-        compare_firmware_object_component(NodeType::ComputeGb200Nvidia, &expectation, &inventory);
-
-    assert_eq!(
-        comparison.status,
-        rm::FirmwareComparisonStatus::Matched as i32
+fn metadata_plan_preserves_bmc_and_hmc_scope_for_identical_subcomponents() {
+    let manifest: FirmwareManifest = serde_json::from_value(release_catalog(serde_json::json!([{
+        "Type":"Compute Tray", "Components":{"Firmware":[
+            {"Component":"BMC","Type":"Prod","SubComponents":[{"Component":"EROT","Version":"1","SKUID":"0x1"}]},
+            {"Component":"HMC","Type":"Prod","SubComponents":[{"Component":"EROT","Version":"2","SKUID":"0x1"}]}
+        ]}
+    }]))).unwrap();
+    let expectations = plan::expectations(
+        &manifest,
+        NodeType::ComputeVrnvl72Nvidia,
+        "prod",
+        &FirmwareObjectComponentSelection::all(),
+    )
+    .unwrap();
+    assert_eq!(expectations.len(), 2);
+    assert!(
+        expectations
+            .iter()
+            .any(|entry| entry.bundle == "BMC" && entry.version == "1")
     );
-    assert_eq!(comparison.installed_component, "HGX_FW_GPU_1");
-}
-
-#[test]
-fn firmware_manifest_comparison_reports_only_candidates_without_sku_as_unverified() {
-    let expectation = FirmwareManifestExpectation {
-        component: "GPU".to_owned(),
-        version: "96.00.5E.00.01".to_owned(),
-        target: String::new(),
-        sku_id: "GPU-SKU-B".to_owned(),
-    };
-    let inventory = vec![
-        installed_firmware("HGX_FW_GPU_0", "old", "", "GPU-SKU-A"),
-        installed_firmware("HGX_FW_GPU_1", "96.00.5E.00.01", "", ""),
-    ];
-
-    let comparison =
-        compare_firmware_object_component(NodeType::ComputeGb200Nvidia, &expectation, &inventory);
-
-    assert_eq!(
-        comparison.status,
-        rm::FirmwareComparisonStatus::Unverified as i32
-    );
-    assert_eq!(comparison.installed_component, "HGX_FW_GPU_1");
-    assert_eq!(comparison.installed_version, "96.00.5E.00.01");
-}
-
-#[test]
-fn firmware_manifest_comparison_does_not_match_a_sibling_inventory_target() {
-    let comparison = compare_firmware_object_component(
-        NodeType::ComputeGb200Nvidia,
-        &FirmwareManifestExpectation {
-            component: "GPU_0".to_owned(),
-            version: "97.00.F8.00.1F".to_owned(),
-            target: "/redfish/v1/UpdateService/FirmwareInventory/HGX_FW_GPU_0".to_owned(),
-            sku_id: String::new(),
-        },
-        &[installed_firmware(
-            "HGX_FW_GPU_1",
-            "97.00.F8.00.1F",
-            "/redfish/v1/UpdateService/FirmwareInventory/HGX_FW_GPU_1",
-            "",
-        )],
-    );
-
-    assert_eq!(
-        comparison.status,
-        rm::FirmwareComparisonStatus::Missing as i32
+    assert!(
+        expectations
+            .iter()
+            .any(|entry| entry.bundle == "HMC" && entry.version == "2")
     );
 }
 
 #[test]
-fn aggregate_hmc_comparison_keeps_indexed_inventory_instances_separate() {
-    let comparison = compare_firmware_object_component(
-        NodeType::ComputeGb200Nvidia,
-        &FirmwareManifestExpectation {
-            component: "GPU_0".to_owned(),
-            version: "97.00.F8.00.1F".to_owned(),
-            target: "/redfish/v1/Chassis/HGX_Chassis_0".to_owned(),
-            sku_id: String::new(),
-        },
-        &[
-            installed_firmware(
-                "HGX_FW_GPU_0",
-                "old",
-                "/redfish/v1/UpdateService/FirmwareInventory/HGX_FW_GPU_0",
-                "",
-            ),
-            installed_firmware(
-                "HGX_FW_GPU_1",
-                "97.00.F8.00.1F",
-                "/redfish/v1/UpdateService/FirmwareInventory/HGX_FW_GPU_1",
-                "",
-            ),
-        ],
-    );
-
-    assert_eq!(
-        comparison.status,
-        rm::FirmwareComparisonStatus::Mismatched as i32
-    );
-    assert_eq!(comparison.installed_component, "HGX_FW_GPU_0");
-    assert_eq!(comparison.installed_version, "old");
+fn metadata_plan_preserves_subcomponents_without_versions() {
+    for known_version in ["1.0", ""] {
+        let manifest: FirmwareManifest =
+            serde_json::from_value(release_catalog(serde_json::json!([{
+                "Type":"Compute Tray", "Components":{"Firmware":[{
+                    "Component":"BMC", "Type":"Prod", "Version":"package-label",
+                    "SubComponents":[
+                        {"Component":"BMC", "Version":known_version},
+                        {"Component":"CX9", "Version":" \t "}
+                    ]
+                }]}
+            }])))
+            .unwrap();
+        let expectations = plan::expectations(
+            &manifest,
+            NodeType::ComputeVrnvl72Nvidia,
+            "prod",
+            &FirmwareObjectComponentSelection::all(),
+        )
+        .unwrap();
+        assert_eq!(expectations.len(), 2, "{expectations:?}");
+        assert_eq!(expectations[0].component, "BMC");
+        assert_eq!(expectations[0].version, known_version);
+        assert_eq!(expectations[1].component, "CX9");
+        assert!(expectations[1].version.is_empty());
+    }
 }
 
 #[test]
-fn firmware_manifest_comparison_marks_flint_components_unverified() {
-    let comparison = compare_firmware_object_component(
-        NodeType::ComputeGb200Nvidia,
-        &FirmwareManifestExpectation {
-            component: "CX7".to_owned(),
-            version: "28.49.1118".to_owned(),
-            target: "CX7".to_owned(),
-            sku_id: String::new(),
-        },
-        &[],
-    );
+fn metadata_plan_preserves_selected_bundles_without_versions() {
+    for version in [
+        serde_json::Value::Null,
+        serde_json::json!(""),
+        serde_json::json!(" \t "),
+    ] {
+        let manifest: FirmwareManifest =
+            serde_json::from_value(release_catalog(serde_json::json!([{
+                "Type":"Compute Tray", "Components":{"Firmware":[
+                    {"Component":"BMC", "Type":"Prod", "Version":"1.0"},
+                    {"Component":"HMC", "Type":"Prod", "Version":version}
+                ]}
+            }])))
+            .unwrap();
+        let expectations = plan::expectations(
+            &manifest,
+            NodeType::ComputeVrnvl72Nvidia,
+            "prod",
+            &FirmwareObjectComponentSelection::all(),
+        )
+        .unwrap();
+        assert_eq!(expectations.len(), 2, "{expectations:?}");
+        let hmc = expectations
+            .iter()
+            .find(|entry| entry.component == "HMC")
+            .unwrap();
+        assert!(hmc.version.is_empty());
 
-    assert_eq!(
-        comparison.status,
-        rm::FirmwareComparisonStatus::Unverified as i32
-    );
-    assert!(comparison.reason.contains("Flint"));
+        let filtered = plan::expectations(
+            &manifest,
+            NodeType::ComputeVrnvl72Nvidia,
+            "prod",
+            &FirmwareObjectComponentSelection::components(vec!["BMC".to_owned()]),
+        )
+        .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].component, "BMC");
+    }
 }
 
 #[test]
@@ -725,7 +949,8 @@ fn accepted_batch_counts_admitted_nodes_not_completed_successes() {
 
 #[tokio::test]
 async fn apply_firmware_object_stats_count_created_and_rejected_jobs() {
-    let service = test_service();
+    let service = RackManagerServiceImpl::new_for_test();
+
     let mut nodes = Vec::new();
     let mut active_jobs = Vec::new();
     for idx in 0..3 {
@@ -789,7 +1014,8 @@ async fn apply_firmware_object_stats_count_created_and_rejected_jobs() {
 
 #[tokio::test]
 async fn apply_switch_system_image_reports_rejected_switches() {
-    let service = test_service();
+    let service = RackManagerServiceImpl::new_for_test();
+
     let mut nodes = Vec::new();
     let mut active_jobs = Vec::new();
 
@@ -858,7 +1084,8 @@ async fn apply_switch_system_image_reports_rejected_switches() {
 
 #[tokio::test]
 async fn apply_switch_system_image_rejects_duplicate_switch_targets() {
-    let service = test_service();
+    let service = RackManagerServiceImpl::new_for_test();
+
     let device = rm::NodeInfo {
         node_id: "sw-1".to_owned(),
         rack_id: "rack-1".to_owned(),
@@ -899,28 +1126,8 @@ async fn apply_switch_system_image_rejects_duplicate_switch_targets() {
 #[tokio::test]
 async fn apply_firmware_object_reports_parent_creation_failure_when_tracker_full() {
     let service = RackManagerServiceImpl {
-        rack_manager: Arc::new(RackManager::new()),
         job_tracker: Arc::new(JobTracker::builder().max_tracked_jobs(1).build().unwrap()),
-        firmware_download_cancellations: Arc::new(Mutex::new(HashMap::new())),
-        backends: Backends::memory(),
-        firmware_dir: PathBuf::from("firmware"),
-        artifact_require_sha256: false,
-        insecure_bmc: true,
-        artifact_download_policy:
-            crate::api::grpc::artifact_download::ArtifactDownloadPolicy::default(),
-        switch_tls_roots: SwitchTlsRoots::default(),
-        sftp_upload_options: crate::transport::ssh::SshUploadOptions::default(),
-        nmx_gateway_id: crate::libnmxc::DEFAULT_NMX_C_GATEWAY_ID.to_owned(),
-        expected_inventory_catalog: crate::config::ExpectedInventoryCatalog::default(),
-        workflow_timings: crate::config::WorkflowTimings::default(),
-        recovery_profiles: crate::config::RecoveryProfiles::default(),
-        fabric_operations: std::sync::Arc::new(Default::default()),
-        fabric_layout_catalog: std::sync::Arc::new(
-            crate::config::fabric_layout::FabricLayoutCatalog::default(),
-        ),
-        hardware_profiles: std::sync::Arc::new(
-            crate::config::hardware_profiles::HardwareProfileCatalog::built_in().unwrap(),
-        ),
+        ..RackManagerServiceImpl::new_for_test()
     };
 
     let occupant = service
@@ -965,28 +1172,8 @@ async fn apply_firmware_object_reports_parent_creation_failure_when_tracker_full
 #[tokio::test]
 async fn apply_switch_system_image_reports_parent_creation_failure_when_tracker_full() {
     let service = RackManagerServiceImpl {
-        rack_manager: Arc::new(RackManager::new()),
         job_tracker: Arc::new(JobTracker::builder().max_tracked_jobs(1).build().unwrap()),
-        firmware_download_cancellations: Arc::new(Mutex::new(HashMap::new())),
-        backends: Backends::memory(),
-        firmware_dir: PathBuf::from("firmware"),
-        artifact_require_sha256: false,
-        insecure_bmc: true,
-        artifact_download_policy:
-            crate::api::grpc::artifact_download::ArtifactDownloadPolicy::default(),
-        switch_tls_roots: SwitchTlsRoots::default(),
-        sftp_upload_options: crate::transport::ssh::SshUploadOptions::default(),
-        nmx_gateway_id: crate::libnmxc::DEFAULT_NMX_C_GATEWAY_ID.to_owned(),
-        expected_inventory_catalog: crate::config::ExpectedInventoryCatalog::default(),
-        workflow_timings: crate::config::WorkflowTimings::default(),
-        recovery_profiles: crate::config::RecoveryProfiles::default(),
-        fabric_operations: std::sync::Arc::new(Default::default()),
-        fabric_layout_catalog: std::sync::Arc::new(
-            crate::config::fabric_layout::FabricLayoutCatalog::default(),
-        ),
-        hardware_profiles: std::sync::Arc::new(
-            crate::config::hardware_profiles::HardwareProfileCatalog::built_in().unwrap(),
-        ),
+        ..RackManagerServiceImpl::new_for_test()
     };
 
     let occupant = service
@@ -1028,7 +1215,8 @@ async fn apply_switch_system_image_reports_parent_creation_failure_when_tracker_
 
 #[test]
 fn precreate_firmware_jobs_rejects_active_node_job() {
-    let service = test_service();
+    let service = RackManagerServiceImpl::new_for_test();
+
     let active = service
         .job_tracker
         .create_job("rack-1", "node-1", JobType::FirmwareUpdate)
@@ -1069,7 +1257,8 @@ fn precreate_firmware_jobs_rejects_active_node_job() {
 
 #[test]
 fn precreate_firmware_jobs_rejects_unresolved_profiles_without_child_jobs() {
-    let service = test_service();
+    let service = RackManagerServiceImpl::new_for_test();
+
     let unknown_device = rm::NodeInfo {
         node_id: "node-1".to_owned(),
         rack_id: "rack-1".to_owned(),
@@ -1129,7 +1318,8 @@ fn precreate_firmware_jobs_rejects_unresolved_profiles_without_child_jobs() {
 
 #[test]
 fn failing_precreated_firmware_jobs_seals_handles_and_refreshes_parent() {
-    let service = test_service();
+    let service = RackManagerServiceImpl::new_for_test();
+
     let parent_job_id = service
         .job_tracker
         .create_parent_job("rack-1", JobType::FirmwareUpdate)
@@ -1180,7 +1370,8 @@ fn failing_precreated_firmware_jobs_seals_handles_and_refreshes_parent() {
 
 #[test]
 fn failing_precreated_switch_jobs_seals_handles_and_refreshes_parent() {
-    let service = test_service();
+    let service = RackManagerServiceImpl::new_for_test();
+
     let parent_job_id = service
         .job_tracker
         .create_parent_job("rack-1", JobType::SwitchSystemImageUpdate)

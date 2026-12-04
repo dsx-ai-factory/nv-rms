@@ -38,6 +38,7 @@ use crate::api::grpc::node_type_resolver::{
 use crate::api::grpc::switch_scope::{
     request_switch_scopes, require_no_fabric_operation, switch_scopes_for_mutation,
 };
+use crate::config::fabric_layout::{validate_static_config_key, validate_static_config_value};
 use crate::domain::node::{NodeKind, NodeType};
 use crate::libnmxc::{
     NMX_C_FM_CONFIG_FILE, NMX_C_SM_CONFIG_FILE, NMX_C_TOPOLOGY_KEY, Nmxc, static_config_file_values,
@@ -61,7 +62,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::super::server::RackManagerServiceImpl;
 use super::{
-    EphemeralSwitch, NMX_TOPOLOGY_UNKNOWN, build_ephemeral_switch,
+    EphemeralSwitch, NMX_TOPOLOGY_UNKNOWN, NmxControllerConnectError, build_ephemeral_switch,
     disable_insecure_nmx_controller_mtls,
 };
 
@@ -72,6 +73,12 @@ const NMX_CONTROLLER_CONFIGURED_TIMEOUT: Duration =
 
 const NMX_CONTROLLER_CONFIGURED_POLL_DELAY: Duration =
     Duration::from_secs(config::DEFAULT_POLL_INTERVAL_SECONDS);
+
+/// Smallest NMX-C HA cluster size (NVOS quorum).
+const NMX_C_HA_MIN_SIZE: u32 = 3;
+
+/// Largest NMX-C HA cluster size (NVOS quorum).
+const NMX_C_HA_MAX_SIZE: u32 = 255;
 
 /// Normalizes V2 nodes while preserving scoped descriptor-backed FM config.
 ///
@@ -116,9 +123,9 @@ struct NodeIpSnapshot {
     prepared_switch: EphemeralSwitch,
     node_ips: ClusterNodeServerAddresses,
     secondary_node_ips: Option<ClusterNodeServerAddresses>,
-    /// Present when this snapshot reads or clears the secondary interface.
-    /// `None` means the job did not probe `/cluster/node/secondary`.
-    capabilities: Option<NvBridge>,
+
+    /// Secondary interface support discovered before capturing address state.
+    capabilities: NvBridge,
 }
 
 /// Captures the original cluster state and optional node-interface state.
@@ -134,7 +141,6 @@ async fn prepare_node_ip_snapshot(
     service: &RackManagerServiceImpl,
     node: &rm::NodeInfo,
     request_domain: Option<&str>,
-    include_secondary_interface: bool,
     require_secondary_interface: bool,
 ) -> std::result::Result<NodeIpSnapshot, String> {
     let mut normalized = node.clone();
@@ -159,20 +165,15 @@ async fn prepare_node_ip_snapshot(
         )
     })?;
 
-    // A primary-only selected switch never reads this answer. Probing it
-    // anyway turns a 5xx, 401, or timeout into a preparation failure.
-    let capabilities = if include_secondary_interface {
-        Some(NvBridge::discover(switch).await.map_err(|error| {
-            format!(
-                "failed to probe NVBridge secondary cluster-node interface on '{}': {}",
-                node.node_id, error.message
-            )
-        })?)
-    } else {
-        None
-    };
+    // An omitted secondary list still needs a snapshot before clearing.
+    let capabilities = NvBridge::discover(switch).await.map_err(|error| {
+        format!(
+            "failed to probe NVBridge secondary cluster-node interface on '{}': {}",
+            node.node_id, error.message
+        )
+    })?;
 
-    if require_secondary_interface && !capabilities.is_some_and(NvBridge::is_supported) {
+    if require_secondary_interface && !capabilities.is_supported() {
         return Err(format!(
             "NVBridge secondary cluster-node interface is not available on '{}': \
              GET /nvue_v1/cluster/node/secondary returned 404",
@@ -180,7 +181,7 @@ async fn prepare_node_ip_snapshot(
         ));
     }
 
-    if matches!(capabilities, Some(NvBridge::Unsupported)) {
+    if matches!(capabilities, NvBridge::Unsupported) {
         tracing::warn!(
             node_id = %node.node_id,
             "NVBridge secondary interface is absent; skipping secondary node-IP read and clear"
@@ -197,7 +198,7 @@ async fn prepare_node_ip_snapshot(
             )
         })?;
 
-    let secondary_node_ips = if capabilities.is_some_and(NvBridge::is_supported) {
+    let secondary_node_ips = if capabilities.is_supported() {
         Some(
             switch
                 .get_node_ips(InterfaceType::Secondary)
@@ -536,13 +537,11 @@ async fn set_scale_up_fabric_state_for_device(
     }
 }
 
-/// Reads whether the switch currently exposes the `nmx-controller` external gRPC
-/// port (its administrative `summary.grpc_enabled` state).
+/// Reads the primary's external gRPC manager setting before configuration.
 ///
 /// Used to snapshot the primary before V2 opens the port so the job rollback can
-/// return it to the pre-request state. An unreadable state is reported as
-/// disabled so rollback fails closed: it never reports the port as open when it
-/// may still be exposed, and never leaves it exposed on a best-effort teardown.
+/// return it to the pre-request state. An unreadable state selects disabled as
+/// the best-effort rollback target; it does not establish that the port is closed.
 async fn read_external_grpc_enabled(
     switch: &dyn SwitchScaleUpManagement,
     switch_target: &str,
@@ -560,8 +559,7 @@ async fn read_external_grpc_enabled(
             tracing::warn!(
                 switch_target,
                 error = %error.message,
-                "failed to read external-client gRPC state before enforcing primary NMX \
-                 Controller security; assuming disabled so rollback fails closed"
+                "failed to read external-client gRPC state; using disabled as the rollback target"
             );
 
             false
@@ -669,9 +667,36 @@ fn validate_scale_up_fabric_config(
 
     config.topology_type = topology_type;
 
+    validate_static_config_value(&config.topology_type).map_err(|error| {
+        tonic::Status::invalid_argument(format!("config.topology_type: {error}"))
+    })?;
+
+    // The API accepts `ha_config`, but reconciliation cannot yet configure an HA
+    // cluster. Reject it here, before any switch write, instead of ignoring it.
+    if let Some(ha_config) = &config.ha_config {
+        let strategy = rm::HaSelectionStrategy::try_from(ha_config.selection_strategy).ok();
+
+        if matches!(strategy, None | Some(rm::HaSelectionStrategy::Unspecified)) {
+            return Err(tonic::Status::invalid_argument(
+                "config.ha_config.selection_strategy must name a supported strategy",
+            ));
+        }
+
+        if !(NMX_C_HA_MIN_SIZE..=NMX_C_HA_MAX_SIZE).contains(&ha_config.size) {
+            return Err(tonic::Status::invalid_argument(format!(
+                "config.ha_config.size must be {NMX_C_HA_MIN_SIZE} to {NMX_C_HA_MAX_SIZE}; got {}",
+                ha_config.size
+            )));
+        }
+
+        return Err(tonic::Status::unimplemented(
+            "config.ha_config is not supported yet: NMX-C HA configuration is not implemented",
+        ));
+    }
+
     let mut keys = HashSet::with_capacity(config.extra_static_configs.len());
 
-    for entry in &mut config.extra_static_configs {
+    for (index, entry) in config.extra_static_configs.iter_mut().enumerate() {
         entry.config_file_name = entry.config_file_name.trim().to_owned();
         entry.key = entry.key.trim().to_owned();
         entry.value = entry.value.trim().to_owned();
@@ -687,6 +712,22 @@ fn validate_scale_up_fabric_config(
                 "extra static config {NMX_C_FM_CONFIG_FILE}/{NMX_C_TOPOLOGY_KEY} conflicts with config.topology_type"
             )));
         }
+
+        // The controller sink accepts only validated entries, so reject here to
+        // fail admission instead of partway through a multi-entry write. Locate
+        // the entry by index: the name and key have just failed validation, so
+        // repeating them would put unvetted text in the error and the logs.
+        validate_static_config_key(&entry.config_file_name, &entry.key).map_err(|error| {
+            tonic::Status::invalid_argument(format!(
+                "config.extra_static_configs[{index}]: {error}"
+            ))
+        })?;
+
+        validate_static_config_value(&entry.value).map_err(|error| {
+            tonic::Status::invalid_argument(format!(
+                "config.extra_static_configs[{index}].value: {error}"
+            ))
+        })?;
 
         let key = (entry.config_file_name.clone(), entry.key.clone());
 
@@ -1116,14 +1157,11 @@ impl RackManagerServiceImpl {
                 let is_selected = snapshot.node.node_id == primary.node_id;
 
                 if snapshot.enabled || is_selected {
-                    let include_secondary_interface = !is_selected || configure_secondary_interface;
-
                     snapshot.node_ip = Some(
                         prepare_node_ip_snapshot(
                             self,
                             &snapshot.node,
                             request_domain,
-                            include_secondary_interface,
                             is_selected && configure_secondary_interface,
                         )
                         .await?,
@@ -1168,6 +1206,9 @@ impl RackManagerServiceImpl {
             None => None,
         };
 
+        // Omitting secondary endpoints requests an empty list on supporting switches.
+        let empty_secondary_addresses = ClusterNodeServerAddresses::new();
+
         // Captured before the security step opens the primary's external-client
         // gRPC port, and consumed by the failure rollback below. `None` until
         // the job reaches that step, so a failure before any exposure skips the
@@ -1203,19 +1244,8 @@ impl RackManagerServiceImpl {
                         },
                     )?;
 
-                    let capabilities = node_ip.capabilities.ok_or_else(|| {
-                        JobFailure::new(
-                            JobError::Internal,
-                            format!(
-                                "node IP snapshot for switch '{}' is missing its NVBridge \
-                                 classification",
-                                snapshot.node.node_id
-                            ),
-                        )
-                    })?;
-
                     switch
-                        .clear_node_ips_and_disable_cluster(capabilities)
+                        .clear_node_ips_and_disable_cluster(node_ip.capabilities)
                         .await
                         .map_err(|error| {
                             JobFailure::new(
@@ -1309,11 +1339,12 @@ impl RackManagerServiceImpl {
                         )
                     })?;
 
-                if snapshot
-                    .capabilities
-                    .is_some_and(NvBridge::is_supported)
-                    && let Some(secondary) = &desired_addresses.secondary
-                {
+                if snapshot.capabilities.is_supported() {
+                    let secondary = desired_addresses
+                        .secondary
+                        .as_ref()
+                        .unwrap_or(&empty_secondary_addresses);
+
                     switch
                         .reconcile_node_ips(InterfaceType::Secondary, secondary)
                         .await
@@ -1454,10 +1485,9 @@ impl RackManagerServiceImpl {
             // Node IP verification still applies to VR NVL72 only (see
             // get_node_ips_for_request). Secondary/eth1 node IPs run only
             // when NVUE exposes `/cluster/node/secondary`. That probe ran
-            // during snapshot preparation when this switch will read or clear
-            // the secondary interface. A selected switch with no secondary
-            // addresses leaves the classification unset. A 404 skips those
-            // secondary-address steps instead of consulting an NVOS version
+            // during snapshot preparation, including when the desired secondary
+            // list is empty. A 404 skips secondary-address steps instead of
+            // consulting an NVOS version
             // table; requesting secondary addresses on that image fails at
             // session init. The nv-bridge SDN report is not that probe: it
             // checks primary-server peers over SSH and still runs when the
@@ -1474,17 +1504,11 @@ impl RackManagerServiceImpl {
 
                 let capabilities = node_ip_update
                     .as_ref()
-                    .and_then(|(snapshot, _)| snapshot.capabilities);
+                    .map(|(snapshot, _)| snapshot.capabilities);
+
                 let secondary_requested = node_ip_update
                     .as_ref()
                     .is_some_and(|(_, addresses)| addresses.secondary.is_some());
-
-                if secondary_requested && capabilities.is_none() {
-                    return Err(JobFailure::new(
-                        JobError::Internal,
-                        "selected switch node IP snapshot is missing NVBridge classification",
-                    ));
-                }
 
                 if secondary_requested && !capabilities.is_some_and(NvBridge::is_supported) {
                     return Err(JobFailure::new(
@@ -1532,8 +1556,12 @@ impl RackManagerServiceImpl {
 
                 if capabilities.is_some_and(NvBridge::is_supported)
                     && let Some((_, expected_addresses)) = &node_ip_update
-                    && let Some(expected_secondary) = &expected_addresses.secondary
                 {
+                    let expected_secondary = expected_addresses
+                        .secondary
+                        .as_ref()
+                        .unwrap_or(&empty_secondary_addresses);
+
                     let observed_secondary = fabric_switch
                         .get_node_ips(InterfaceType::Secondary)
                         .await
@@ -2028,14 +2056,39 @@ impl RackManagerServiceImpl {
             .await
             .map_err(|error| error.message)?;
 
-        let nvue = ephemeral.switch.nvue_client().ok_or_else(|| {
-            format!(
-                "NVUE client is unavailable for switch '{}'",
-                primary.node_id
-            )
-        })?;
-
         let switch_target = ephemeral.target_ip.to_string();
+
+        let connection = self.connect_nmx_controller(
+            &switch_target,
+            &ephemeral.tls_server_name,
+            request_domain,
+            retry_unavailable_hello,
+        );
+
+        self.reconcile_scale_up_fabric_primary_with_switch(
+            &primary.node_id,
+            &ephemeral,
+            config,
+            request_domain,
+            connection,
+        )
+        .await
+    }
+
+    /// Reconciles a prepared switch, allowing tests to control connection failures.
+    /// The connection future stays unpolled until manager security is enforced.
+    async fn reconcile_scale_up_fabric_primary_with_switch(
+        &self,
+        node_id: &str,
+        ephemeral: &EphemeralSwitch,
+        config: &rm_v2::ScaleUpFabricConfig,
+        request_domain: Option<&str>,
+        connection: impl Future<Output = std::result::Result<Box<dyn Nmxc>, NmxControllerConnectError>>,
+    ) -> std::result::Result<(), String> {
+        let nvue = ephemeral
+            .switch
+            .nvue_client()
+            .ok_or_else(|| format!("NVUE client is unavailable for switch '{}'", node_id))?;
 
         let primary_enabled = Self::cluster_state_is_enabled(ephemeral.switch.as_ref())
             .await
@@ -2055,34 +2108,34 @@ impl RackManagerServiceImpl {
             .map_err(|error| format!("failed to disable NMX-C mTLS: {}", error.message))?;
         }
 
-        if primary_enabled
-            && let Ok(mut client) = self
-                .connect_nmx_controller(
-                    &switch_target,
-                    &ephemeral.tls_server_name,
-                    request_domain,
-                    retry_unavailable_hello,
-                )
-                .await
-            && Self::nmx_config_matches(client.as_mut(), config, &self.nmx_gateway_id).await
-        {
-            tracing::info!(
-                node = %primary.node_id,
-                "NVLink fabric already matches requested state"
-            );
+        if primary_enabled {
+            let connection = connection.await;
 
-            return wait_for_nmx_controller_configured(
-                ephemeral.switch.as_ref(),
-                nvue.as_ref(),
-                &primary.node_id,
-            )
-            .await;
+            if let Err(error @ NmxControllerConnectError::HelloVersionMismatch(_)) = &connection {
+                return Err(error.to_string());
+            }
+
+            if let Ok(mut client) = connection
+                && Self::nmx_config_matches(client.as_mut(), config, &self.nmx_gateway_id).await
+            {
+                tracing::info!(
+                    node = node_id,
+                    "NVLink fabric already matches requested state"
+                );
+
+                return wait_for_nmx_controller_configured(
+                    ephemeral.switch.as_ref(),
+                    nvue.as_ref(),
+                    node_id,
+                )
+                .await;
+            }
         }
 
         let response = self
             .configure_scale_up_fabric_manager_on_switch(
-                &primary.node_id,
-                &ephemeral,
+                node_id,
+                ephemeral,
                 &config.topology_type,
                 &config.extra_static_configs,
                 request_domain,
@@ -2092,16 +2145,11 @@ impl RackManagerServiceImpl {
         if response.status != rm::ReturnCode::Success as i32 {
             return Err(format!(
                 "failed to configure primary switch '{}': {}",
-                primary.node_id, response.message
+                node_id, response.message
             ));
         }
 
-        wait_for_nmx_controller_configured(
-            ephemeral.switch.as_ref(),
-            nvue.as_ref(),
-            &primary.node_id,
-        )
-        .await
+        wait_for_nmx_controller_configured(ephemeral.switch.as_ref(), nvue.as_ref(), node_id).await
     }
 
     /// Reads switch state concurrently, then reads config from enabled primary.
@@ -2145,7 +2193,7 @@ impl RackManagerServiceImpl {
                 let mut client = self
                     .connect_nmx_controller(&switch_target, &tls_server_name, request_domain, false)
                     .await
-                    .map_err(|message| (message, partial_status()))?;
+                    .map_err(|error| (error.to_string(), partial_status()))?;
 
                 read_nmx_fabric_config(client.as_mut(), extra_config_files, &self.nmx_gateway_id)
                     .await
@@ -2244,6 +2292,8 @@ mod tests {
     use std::collections::{HashMap, VecDeque};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use crate::libnmxc::managed_config::StaticConfigEntry;
+
     use nvue_client::{
         ClientConfig as NvueClientConfig, ClientCredentials as NvueClientCredentials,
         ClientEndpoint as NvueClientEndpoint, SharedClient as SharedNvueClient,
@@ -2255,10 +2305,13 @@ mod tests {
 
     use serde_json::Value;
 
-    use super::super::{NmxSetStaticConfigResult, hello_nmx_controller, set_nmx_static_config};
+    use super::super::{
+        NmxHelloVersionMismatch, NmxSetStaticConfigResult, hello_nmx_controller,
+        set_nmx_static_config,
+    };
     use super::*;
     use crate::domain::node::Node;
-    use crate::libnmxc::test_support::FakeNmxc;
+    use crate::libnmxc::{NmxcError, test_support::FakeNmxc};
 
     /// Minimal `SwitchScaleUpManagement` fake for the external-client gRPC
     /// snapshot/rollback helpers.
@@ -2398,16 +2451,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_external_grpc_enabled_fails_closed_on_missing_or_unreadable_state() {
-        // A missing field cannot prove the port is open, so report disabled.
+    async fn read_external_grpc_enabled_selects_disabled_on_missing_or_unreadable_state() {
+        // A missing field selects disabled as the rollback target.
         let missing = FakeExternalGrpcSwitch::with_status(Some(serde_json::json!({
             "summary": {},
         })));
 
         assert!(!read_external_grpc_enabled(&missing, "192.0.2.10").await);
 
-        // An unreachable switch fails closed so a later rollback still tears the
-        // port down rather than trusting it was already closed.
+        // An unreachable switch selects a best-effort disable during rollback.
         let unreadable = FakeExternalGrpcSwitch::with_status(None);
 
         assert!(!read_external_grpc_enabled(&unreadable, "192.0.2.10").await);
@@ -2464,15 +2516,15 @@ mod tests {
     async fn hello_retries_transient_controller_startup_failure() {
         let mut client = FakeNmxc {
             hello_results: VecDeque::from([
-                Err(crate::libnmxc::NmxcError::Status(
-                    tonic::Status::unavailable("REST server is not initialized"),
-                )),
+                Err(NmxcError::Status(tonic::Status::unavailable(
+                    "REST server is not initialized",
+                ))),
                 Ok(FakeNmxc::hello_response()),
             ]),
             ..FakeNmxc::default()
         };
 
-        hello_nmx_controller(&mut client, "test-gateway", true)
+        hello_nmx_controller(&mut client, "switch-01", "test-gateway", true)
             .await
             .expect("transient Hello failure should be retried");
 
@@ -2483,40 +2535,98 @@ mod tests {
     async fn hello_does_not_retry_permanent_failure() {
         let mut client = FakeNmxc {
             hello_results: VecDeque::from([
-                Err(crate::libnmxc::NmxcError::Status(
-                    tonic::Status::unauthenticated("invalid credentials"),
-                )),
+                Err(NmxcError::Status(tonic::Status::unauthenticated(
+                    "invalid credentials",
+                ))),
                 Ok(FakeNmxc::hello_response()),
             ]),
             ..FakeNmxc::default()
         };
 
-        let error = hello_nmx_controller(&mut client, "test-gateway", true)
+        let error = hello_nmx_controller(&mut client, "switch-01", "test-gateway", true)
             .await
             .expect_err("permanent Hello failure should not be retried");
 
-        assert!(error.contains("invalid credentials"));
+        assert!(error.to_string().contains("invalid credentials"));
         assert_eq!(client.hello_calls.len(), 1);
     }
 
     #[tokio::test]
-    async fn hello_preserves_single_attempt_when_retry_is_disabled() {
+    async fn hello_does_not_retry_or_expose_controller_error_when_retry_is_disabled() {
         let mut client = FakeNmxc {
             hello_results: VecDeque::from([
-                Err(crate::libnmxc::NmxcError::invalid_response(
+                Err(NmxcError::Status(tonic::Status::unavailable(
                     "REST server is not initialized",
-                )),
+                ))),
                 Ok(FakeNmxc::hello_response()),
             ]),
             ..FakeNmxc::default()
         };
 
-        let error = hello_nmx_controller(&mut client, "test-gateway", false)
+        let error = hello_nmx_controller(&mut client, "switch-01", "test-gateway", false)
             .await
             .expect_err("Hello should not retry when retry is disabled");
 
-        assert_eq!(error, "NMX Controller Hello failed");
+        assert_eq!(error.to_string(), "NMX Controller Hello failed");
         assert_eq!(client.hello_calls.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn hello_logs_and_reports_version_mismatch_without_retrying() {
+        let log = tempfile::NamedTempFile::new().unwrap();
+
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(log.reopen().unwrap())
+            .with_ansi(false)
+            .without_time()
+            .with_target(false)
+            .finish();
+
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+
+        for retry_unavailable in [false, true] {
+            let mut client = FakeNmxc {
+                hello_results: VecDeque::from([
+                    Err(NmxcError::HelloVersionMismatch {
+                        major_version: 2,
+                        minor_version: 60,
+                    }),
+                    Ok(FakeNmxc::hello_response()),
+                ]),
+                ..FakeNmxc::default()
+            };
+
+            let error =
+                hello_nmx_controller(&mut client, "switch-01", "test-gateway", retry_unavailable)
+                    .await
+                    .expect_err("version mismatch should fail immediately");
+
+            assert!(matches!(
+                &error,
+                NmxControllerConnectError::HelloVersionMismatch(NmxHelloVersionMismatch {
+                    major_version: 2,
+                    minor_version: 60,
+                })
+            ));
+
+            assert_eq!(
+                error.to_string(),
+                "NMX Controller Hello failed: NMX-C Hello version mismatch (sent 2.60)"
+            );
+
+            assert_eq!(client.hello_calls, ["test-gateway"]);
+        }
+
+        let warnings = std::fs::read_to_string(log.path()).unwrap();
+
+        assert_eq!(warnings.lines().count(), 2);
+
+        for warning in warnings.lines() {
+            assert!(warning.contains("WARN NMX-C Hello version mismatch"));
+            assert!(warning.contains("switch_target=switch-01"));
+            assert!(warning.contains("sent_major_version=2"));
+            assert!(warning.contains("sent_minor_version=60"));
+        }
     }
 
     fn node_with_ip(node_id: &str, address: &str, descriptor_only: bool) -> rm::NodeInfo {
@@ -2968,6 +3078,7 @@ mod tests {
                 key: " ROUTING_MODE ".into(),
                 value: " value ".into(),
             }],
+            ha_config: None,
         };
 
         let validated =
@@ -3017,12 +3128,198 @@ mod tests {
         let config = rm_v2::ScaleUpFabricConfig {
             topology_type: "topology-a".into(),
             extra_static_configs: vec![entry.clone(), entry],
+            ha_config: None,
         };
 
         let error = validate_scale_up_fabric_config(config)
             .expect_err("duplicate static config should be rejected");
 
         assert!(error.message().contains("duplicate extra static config"));
+    }
+
+    #[test]
+    fn config_validation_rejects_ha_until_reconciliation_supports_it() {
+        let config = rm_v2::ScaleUpFabricConfig {
+            topology_type: "topology-a".into(),
+            extra_static_configs: Vec::new(),
+            ha_config: Some(rm::HaConfig {
+                selection_strategy: rm::HaSelectionStrategy::DiagonalPerRack as i32,
+                size: 9,
+            }),
+        };
+
+        let error = validate_scale_up_fabric_config(config)
+            .expect_err("HA configuration is not implemented yet");
+
+        assert_eq!(error.code(), tonic::Code::Unimplemented);
+        assert!(error.message().contains("config.ha_config"));
+    }
+
+    #[test]
+    fn config_validation_rejects_ha_size_outside_nmxc_range() {
+        for size in [0, 1, 2, 256, u32::MAX] {
+            let config = rm_v2::ScaleUpFabricConfig {
+                topology_type: "topology-a".into(),
+                extra_static_configs: Vec::new(),
+                ha_config: Some(rm::HaConfig {
+                    selection_strategy: rm::HaSelectionStrategy::SingleRack as i32,
+                    size,
+                }),
+            };
+
+            let error = validate_scale_up_fabric_config(config)
+                .expect_err("HA size outside 3 to 255 must be rejected");
+
+            assert_eq!(error.code(), tonic::Code::InvalidArgument, "size {size}");
+            assert!(error.message().contains("config.ha_config.size"));
+        }
+    }
+
+    #[test]
+    fn config_validation_accepts_ha_size_at_nmxc_bounds() {
+        for size in [3, 255] {
+            let config = rm_v2::ScaleUpFabricConfig {
+                topology_type: "topology-a".into(),
+                extra_static_configs: Vec::new(),
+                ha_config: Some(rm::HaConfig {
+                    selection_strategy: rm::HaSelectionStrategy::Default as i32,
+                    size,
+                }),
+            };
+
+            // Bounds pass validation and reach the not-yet-implemented HA guard.
+            let error = validate_scale_up_fabric_config(config)
+                .expect_err("HA reconciliation is not implemented yet");
+
+            assert_eq!(error.code(), tonic::Code::Unimplemented, "size {size}");
+        }
+    }
+
+    #[test]
+    fn config_validation_rejects_ha_without_selection_strategy() {
+        let config = rm_v2::ScaleUpFabricConfig {
+            topology_type: "topology-a".into(),
+            extra_static_configs: Vec::new(),
+            ha_config: Some(rm::HaConfig {
+                selection_strategy: rm::HaSelectionStrategy::Unspecified as i32,
+                size: 9,
+            }),
+        };
+
+        let error =
+            validate_scale_up_fabric_config(config).expect_err("HA selection strategy must be set");
+
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert!(error.message().contains("selection_strategy"));
+    }
+
+    #[test]
+    fn config_validation_rejects_unknown_ha_selection_strategy() {
+        let config = rm_v2::ScaleUpFabricConfig {
+            topology_type: "topology-a".into(),
+            extra_static_configs: Vec::new(),
+            ha_config: Some(rm::HaConfig {
+                selection_strategy: 99,
+                size: 9,
+            }),
+        };
+
+        let error = validate_scale_up_fabric_config(config)
+            .expect_err("unknown HA selection strategy must be rejected");
+
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    }
+
+    #[test]
+    fn config_validation_accepts_absent_ha() {
+        let config = rm_v2::ScaleUpFabricConfig {
+            topology_type: "topology-a".into(),
+            extra_static_configs: Vec::new(),
+            ha_config: None,
+        };
+
+        let validated = validate_scale_up_fabric_config(config).expect("absent HA is valid");
+
+        assert!(validated.ha_config.is_none());
+    }
+
+    #[test]
+    fn config_validation_rejects_a_value_carrying_a_second_directive() {
+        let valid = rm::ScaleUpFabricStaticConfig {
+            config_file_name: NMX_C_SM_CONFIG_FILE.into(),
+            key: "ROUTING_MODE".into(),
+            value: "0".into(),
+        };
+
+        let config = rm_v2::ScaleUpFabricConfig {
+            topology_type: "topology-a".into(),
+            extra_static_configs: vec![
+                valid,
+                rm::ScaleUpFabricStaticConfig {
+                    config_file_name: NMX_C_SM_CONFIG_FILE.into(),
+                    key: "LOG_FLAGS".into(),
+                    value: "0\nMNNVL_TOPOLOGY = injected".into(),
+                },
+            ],
+            ha_config: None,
+        };
+
+        let error = validate_scale_up_fabric_config(config)
+            .expect_err("an embedded newline must fail admission");
+
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert!(error.message().contains("control characters"));
+
+        // The caller should not have to diff the list to find the entry.
+        assert!(
+            error
+                .message()
+                .contains("config.extra_static_configs[1].value"),
+            "expected the failing entry to be located, got: {}",
+            error.message()
+        );
+    }
+
+    #[test]
+    fn config_validation_rejects_a_file_name_escaping_its_directory() {
+        let config = rm_v2::ScaleUpFabricConfig {
+            topology_type: "topology-a".into(),
+            extra_static_configs: vec![rm::ScaleUpFabricStaticConfig {
+                config_file_name: "../fm_config".into(),
+                key: "ROUTING_MODE".into(),
+                value: "0".into(),
+            }],
+            ha_config: None,
+        };
+
+        let error = validate_scale_up_fabric_config(config)
+            .expect_err("a path-bearing file name must fail admission");
+
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert!(error.message().contains("file basename"));
+        assert!(error.message().contains("config.extra_static_configs[0]"));
+
+        // The rejected name is unvetted text; it must not reach the message.
+        assert!(
+            !error.message().contains(".."),
+            "the submitted file name must not be echoed, got: {}",
+            error.message()
+        );
+    }
+
+    #[test]
+    fn config_validation_rejects_a_topology_type_carrying_a_second_directive() {
+        let config = rm_v2::ScaleUpFabricConfig {
+            topology_type: "topology-a\nROUTING_MODE = 0".into(),
+            extra_static_configs: Vec::new(),
+            ha_config: None,
+        };
+
+        let error = validate_scale_up_fabric_config(config)
+            .expect_err("an embedded newline must fail admission");
+
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert!(error.message().contains("config.topology_type"));
     }
 
     #[test]
@@ -3041,6 +3338,7 @@ mod tests {
                 key: "KEY_A".into(),
                 value: "0".into(),
             }],
+            ha_config: None,
         };
 
         let error = validate_primary_scale_up_fabric_config(&mut primary, config)
@@ -3096,6 +3394,7 @@ mod tests {
             rm_v2::ScaleUpFabricConfig {
                 topology_type: "topology-a".into(),
                 extra_static_configs: Vec::new(),
+                ha_config: None,
             },
         )
         .expect("scoped primary config should map to static config");
@@ -3131,6 +3430,7 @@ mod tests {
             rm_v2::ScaleUpFabricConfig {
                 topology_type: "topology-a".into(),
                 extra_static_configs: Vec::new(),
+                ha_config: None,
             },
         )
         .expect_err("empty descriptor-backed keys must be rejected");
@@ -3173,6 +3473,7 @@ mod tests {
                 key: "ROUTING_MODE".into(),
                 value: "expected".into(),
             }],
+            ha_config: None,
         };
 
         let mut status = rm::ScaleUpFabricStatus {
@@ -3208,6 +3509,7 @@ mod tests {
         let config = rm_v2::ScaleUpFabricConfig {
             topology_type: "topology-a".into(),
             extra_static_configs: Vec::new(),
+            ha_config: None,
         };
         let status = rm::ScaleUpFabricStatus {
             topology_type: config.topology_type.clone(),
@@ -3231,6 +3533,75 @@ mod tests {
 
         assert!(error.contains("sw-02"));
         assert!(error.contains("NVUE timeout"));
+    }
+
+    #[tokio::test]
+    async fn static_config_with_embedded_equals_matches_and_passes_readback() {
+        let config = rm_v2::ScaleUpFabricConfig {
+            topology_type: "topology-a".into(),
+            extra_static_configs: vec![rm::ScaleUpFabricStaticConfig {
+                config_file_name: "custom_config".into(),
+                key: "owned".into(),
+                value: "a=b".into(),
+            }],
+            ha_config: None,
+        };
+
+        for (content, matches) in [("owned a=b\n", true), ("owned a=c\n", false)] {
+            let response = FakeNmxc::static_config_files_response(&[
+                (
+                    NMX_C_FM_CONFIG_FILE,
+                    &format!("{NMX_C_TOPOLOGY_KEY} topology-a\n"),
+                ),
+                (NMX_C_SM_CONFIG_FILE, ""),
+                ("custom_config", content),
+            ]);
+
+            let mut client = FakeNmxc {
+                get_static_config_results: VecDeque::from([Ok(response.clone()), Ok(response)]),
+                ..FakeNmxc::default()
+            };
+
+            let matched =
+                RackManagerServiceImpl::nmx_config_matches(&mut client, &config, "test-gateway")
+                    .await;
+
+            let (topology_type, extra_static_configs) =
+                read_nmx_fabric_config(&mut client, &["custom_config"], "test-gateway")
+                    .await
+                    .expect("configuration files should be readable");
+
+            assert_eq!(matched, matches, "{content:?}");
+            assert_eq!(extra_static_configs.len(), 1);
+            assert_eq!(extra_static_configs[0].config_file_name, "custom_config");
+            assert_eq!(extra_static_configs[0].key, "owned");
+
+            assert_eq!(
+                extra_static_configs[0].value,
+                if matches { "a=b" } else { "a=c" }
+            );
+
+            let status = rm::ScaleUpFabricStatus {
+                topology_type,
+                extra_static_configs,
+                switches: vec![rm::ScaleUpFabricSwitchStatus {
+                    node_id: "sw-01".into(),
+                    enabled: true,
+                    ..Default::default()
+                }],
+            };
+
+            let result = validate_reconciled_scale_up_fabric_status(&status, "sw-01", &config);
+
+            if matches {
+                result.expect("matching parsed configuration should pass readback");
+            } else {
+                assert_eq!(
+                    result.unwrap_err(),
+                    "NMX Controller static config readback mismatch for custom_config/owned"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -3289,14 +3660,10 @@ mod tests {
             ..FakeNmxc::default()
         };
 
-        let result = set_nmx_static_config(
-            &mut client,
-            NMX_C_SM_CONFIG_FILE,
-            "ROUTING_MODE",
-            "new",
-            "test-gateway",
-        )
-        .await;
+        let entry = StaticConfigEntry::new(NMX_C_SM_CONFIG_FILE, "ROUTING_MODE", "new")
+            .expect("valid static config entry");
+
+        let result = set_nmx_static_config(&mut client, &entry, "test-gateway").await;
 
         assert_eq!(result, NmxSetStaticConfigResult::SetSucceeded);
         assert_eq!(client.set_calls[0].2, "new");

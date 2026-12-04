@@ -130,6 +130,28 @@ pub(crate) fn supermicro_bmc_target(target: &FirmwareTarget) -> bool {
         || (component.is_empty() && supermicro_bmc_filename(&target.firmware_file))
 }
 
+/// The top-level BIOS is inventoried as `HGX_FW_CPU_n`, which NVFWUPD matches
+/// only against the HGX package. Scope BIOS-target entries to the HMC bundle so
+/// a manifest `BIOS` component is not reported missing.
+fn supermicro_comparison_metadata(
+    metadata: &[FirmwareVersionMetadata],
+) -> Vec<FirmwareVersionMetadata> {
+    metadata
+        .iter()
+        .map(|entry| {
+            let mut entry = entry.clone();
+            if entry
+                .target
+                .trim()
+                .eq_ignore_ascii_case(SUPERMICRO_BIOS_TARGET)
+            {
+                entry.matching_bundle = "HMC".to_owned();
+            }
+            entry
+        })
+        .collect()
+}
+
 fn supermicro_version_check_targets(targets: &[FirmwareTarget]) -> Vec<FirmwareTarget> {
     targets
         .iter()
@@ -261,6 +283,21 @@ impl Node for SupermicroGb300Compute {
         self.inner.set_power_state(op, target).await
     }
 
+    async fn compare_firmware_packages(
+        &self,
+        firmware_files: &[String],
+    ) -> Result<crate::domain::node::FirmwareVersionCheckSummary> {
+        self.inner.compare_firmware_packages(firmware_files).await
+    }
+
+    async fn compare_firmware_metadata(
+        &self,
+        metadata: &[crate::domain::node::FirmwareVersionMetadata],
+    ) -> Result<Vec<crate::domain::node::FirmwareMetadataComparison>> {
+        let scoped = supermicro_comparison_metadata(metadata);
+        self.inner.compare_firmware_metadata(&scoped).await
+    }
+
     async fn get_firmware_inventory(&self) -> Result<Vec<FirmwareInfo>> {
         self.inner.get_firmware_inventory().await
     }
@@ -389,6 +426,131 @@ mod tests {
             state: "Enabled".to_owned(),
             sku: String::new(),
         }
+    }
+
+    #[test]
+    fn comparison_metadata_scopes_only_bios_target_to_hmc() {
+        let entry = |component: &str, target: &str, bundle: &str| FirmwareVersionMetadata {
+            component: component.to_owned(),
+            version: "1".to_owned(),
+            target: target.to_owned(),
+            bundle: bundle.to_owned(),
+            ..FirmwareVersionMetadata::default()
+        };
+        let scoped = supermicro_comparison_metadata(&[
+            entry("BIOS", SUPERMICRO_BIOS_TARGET, "BIOS"),
+            entry("BIOS", SUPERMICRO_BIOS_TARGET, "HMC"),
+            entry("HMC", SUPERMICRO_HGX_TARGET, "HMC"),
+            entry("BMC", "", "BMC"),
+        ]);
+
+        let bundles: Vec<_> = scoped.iter().map(|entry| entry.bundle.as_str()).collect();
+        assert_eq!(bundles, ["BIOS", "HMC", "HMC", "BMC"]);
+        let scopes: Vec<_> = scoped
+            .iter()
+            .map(|entry| entry.matching_bundle.as_str())
+            .collect();
+        assert_eq!(scopes, ["HMC", "HMC", "", ""]);
+    }
+
+    #[tokio::test]
+    async fn comparison_preserves_original_bundles_for_every_cpu_instance() {
+        use crate::nodes::compute_verification_tests::HttpsInventory;
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let server = HttpsInventory::start().await;
+        let inventory = "/redfish/v1/UpdateService/FirmwareInventory";
+        let instances = [
+            ("HGX_FW_CPU_0", "1"),
+            ("HGX_FW_CPU_1", "1"),
+            ("FW_BMC_0", "2"),
+        ];
+        Mock::given(method("GET"))
+            .and(path(inventory))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "Members": instances.iter().map(|(id, _)| json!({
+                    "@odata.id": format!("{inventory}/{id}")
+                })).collect::<Vec<_>>()
+            })))
+            .mount(&server.server)
+            .await;
+        for (id, version) in instances {
+            Mock::given(method("GET"))
+                .and(path(format!("{inventory}/{id}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "Id": id, "Name": id, "Version": version
+                })))
+                .mount(&server.server)
+                .await;
+        }
+        let mut config = config();
+        let endpoint = config.bmc_endpoint.as_mut().unwrap();
+        endpoint.endpoint.ip_address = "127.0.0.1".into();
+        endpoint.endpoint.port = server.port;
+        let node = SupermicroGb300Compute::from_config(&config, "rack-01").unwrap();
+        let results = node
+            .compare_firmware_metadata(&[
+                FirmwareVersionMetadata {
+                    component: "SBIOS".into(),
+                    version: "1".into(),
+                    target: SUPERMICRO_BIOS_TARGET.into(),
+                    bundle: "BIOS".into(),
+                    ..Default::default()
+                },
+                FirmwareVersionMetadata {
+                    component: "SBIOS".into(),
+                    version: "1".into(),
+                    target: SUPERMICRO_BIOS_TARGET.into(),
+                    bundle: "HMC".into(),
+                    ..Default::default()
+                },
+                FirmwareVersionMetadata {
+                    component: "BMC".into(),
+                    version: "2".into(),
+                    target: SUPERMICRO_BMC_TARGET.into(),
+                    bundle: "BMC".into(),
+                    ..Default::default()
+                },
+            ])
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 5, "{results:?}");
+        for bundle in ["BIOS", "HMC"] {
+            assert_eq!(
+                results
+                    .iter()
+                    .filter(|row| row.metadata.bundle == bundle)
+                    .count(),
+                2
+            );
+        }
+        for row in results {
+            assert_eq!(
+                row.status,
+                nvfwupd::workflow::FirmwareMetadataStatus::Matched
+            );
+            assert_eq!(row.installed.len(), 1);
+            if row.installed[0].name.starts_with("HGX_FW_CPU") {
+                assert_eq!(row.metadata.component, "SBIOS");
+                assert!(["BIOS", "HMC"].contains(&row.metadata.bundle.as_str()));
+                assert_eq!(row.metadata.version, "1");
+            } else {
+                assert_eq!(row.metadata.component, "BMC");
+                assert_eq!(row.metadata.bundle, "BMC");
+                assert_eq!(row.metadata.version, "2");
+            }
+        }
+        assert!(
+            server
+                .server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .all(|request| request.method == wiremock::http::Method::Get)
+        );
     }
 
     #[test]

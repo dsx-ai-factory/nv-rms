@@ -510,6 +510,16 @@ def check_metadata(model: Model, metadata: dict) -> list[str]:
             problems.append(f"{rpc.key}: invalid execution `{execution}`.")
         if entry.get("target") not in TARGET_MODES:
             problems.append(f"{rpc.key}: invalid target `{entry.get('target')}`.")
+        omit_fields = entry.get("example_omit_fields", [])
+        if not isinstance(omit_fields, list) or not all(
+            isinstance(name, str) for name in omit_fields
+        ):
+            problems.append(f"{rpc.key}: `example_omit_fields` must be a list of field names.")
+        else:
+            request_fields = {fld.name for fld in model.messages[rpc.input_type].fields}
+            for name in omit_fields:
+                if name not in request_fields:
+                    problems.append(f"{rpc.key}: example omits unknown request field `{name}`.")
 
         description = comment_text(rpc.description)
         if execution in ASYNC_MODES:
@@ -669,7 +679,10 @@ def example_message(
 
 
 def render_example(model: Model, rpc: Rpc, entry: dict) -> list[str]:
-    payload = json.dumps(example_message(model, rpc.input_type), indent=2)
+    request = example_message(model, rpc.input_type)
+    for name in entry.get("example_omit_fields", []):
+        request.pop(name, None)
+    payload = json.dumps(request, indent=2)
     intro = (
         "Replace each `<placeholder>` with a real value. Define "
         if "<" in payload

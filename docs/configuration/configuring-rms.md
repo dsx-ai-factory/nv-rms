@@ -13,8 +13,8 @@ A documented template ships at
 [`docker/config.example.toml`](https://github.com/dsx-ai-factory/nv-rms/blob/main/docker/config.example.toml).
 
 Beyond the top-level `port`, configuration is grouped into sections:
-`[metrics]`, `[tls]`, `[switches]`, `[bmc]`, `[postgres]`, `[workflows]`, `[logging]`,
-and `[tracing]`.
+`[metrics]`, `[tls]`, `[switches]`, `[bmc]`, `[postgres]`, `[workflows]`,
+`[log_collection]`, `[logging]`, and `[tracing]`.
 
 ## Environment overrides
 
@@ -116,6 +116,12 @@ Set `insecure_bmc = false` only after BMC certificates are issued by a CA the
 RMS process trusts. Until then, BMC Basic credentials still travel over HTTPS
 to an unverified peer, so the management network must remain segmented.
 
+Log collection follows the same setting: with `insecure_bmc = false`, nvdebug
+verifies the BMC certificate too. When it doesn't trust the certificate,
+nvdebug collects nothing, and the job's collection ends `incomplete`. Only
+nvdebug's own log in the bundle names the cause, `CERTIFICATE_VERIFY_FAILED`.
+See [`[log_collection]`](#log_collection).
+
 ## `[postgres]`
 
 | Key | Default | Purpose |
@@ -158,6 +164,7 @@ docker compose exec postgres psql -U postgres -d rms_test \
 | `compute_power_on_poll_interval_seconds` | `5` | Delay (seconds) between power-state reads during that wait. Must be ≤ the compute power-on timeout. |
 | `onie_recovery_timeout_seconds` | `900` | Non-zero wait after ONIE starts installing until NVOS SSH is ready. |
 | `recovered_credential_save_timeout_seconds` | `300` | Non-zero wait for NVUE to save credentials after ONIE recovery. |
+| `password_recovery_timeout_seconds` | `600` | Non-zero upper bound on how long RMS waits for NVOS to confirm a replacement admin password during factory-default recovery. Older NVOS builds can stay silent for minutes before committing it. RMS returns as soon as NVOS confirms. Switch nodes do not read this setting yet and always use the default, so changing it has no effect until a later release wires it in. |
 | `apply_history_timeout_seconds` | `86400` | Non-zero observation deadline for stored firmware/NVOS apply history. Records completed nodes only on expiry; does not cancel hardware jobs. |
 | `max_tracked_jobs` | `10000` | Max async job records the tracker retains, to bound resource usage. |
 | `terminal_job_ttl_seconds` | `86400` | Retention period (seconds) for completed and failed job records before eviction. Age is monotonic elapsed time, not wall-clock. |
@@ -178,8 +185,8 @@ RMS loads and validates all directly contained `.yaml` and `.yml` files once
 before accepting requests. Invalid profiles and an unreadable or missing explicitly
 configured directory prevent startup. Empty and partial directories are valid:
 platforms without an enabled override use their default implementation. Dell GB200
-uses its embedded profile for those defaults, including its two activation stages;
-other platforms retain their legacy fallback behavior. No external platform
+and NVIDIA LP30 use their embedded profiles to preserve firmware update ordering
+and activation; other platforms retain their legacy fallback behavior. No external platform
 profile is mandatory, including NVIDIA GB200.
 
 The compiled catalog stays fixed for the life of the process: disk edits affect
@@ -310,7 +317,7 @@ host.
 
 Local `file` locations are not host allow-listed and are not required to include
 a digest. Direct firmware RPCs that stage files under `firmware_dir`
-(`UpdateFirmware`, `BatchUpdateFirmware`, `PushSwitchFirmware`, path-based
+(`BatchUpdateFirmware`, `PushSwitchFirmware`, path-based
 `ApplySwitchSystemImage`) never use this downloader.
 
 ```toml
@@ -329,9 +336,9 @@ a node selects its recovery profile with the same
 `NodeDescriptor.attributes["inventory_profile"]` it uses for expected
 inventory. RMS itself keeps a recovery profile opaque. At startup it only
 checks that each profile is a non-empty name mapping to a table. The node
-type that binds to the profile at `add_nodes` parses the fields it
+type that constructs a node for a firmware request parses the fields it
 understands and rejects everything else, so a mistyped or misplaced field
-fails node registration, before any update job can run. A node without a
+fails node construction before device updates start. A node without a
 profile, or whose profile has no recovery table, gets no recovery detection.
 A node type without a recovery flow rejects any recovery profile bound to it.
 
@@ -373,6 +380,25 @@ recovery bundle can restore belong only in the expected-inventory profile;
 the tray BMC (`FW_BMC_0`) is one, as the Redfish endpoint the whole flow talks
 through. RMS does not cross-check the two profiles, so keeping such
 components out of the recovery lists is the operator's responsibility.
+
+## `[log_collection]`
+
+Log collection runs nvdebug after a failed firmware or switch image job. RMS
+loads and checks this section at startup. For now it collects from GB200 NVIDIA
+compute trays, GB200 switch trays, GB200 power shelves and VR NVL72 compute
+trays, into one directory per collection under `output_root`. With `enabled` set
+to `true`, jobs on other node types show no `log_collection` key.
+
+| Key | Default | Purpose |
+| --- | --- | --- |
+| `enabled` | `false` | Collect after a failed firmware or switch image job. Off until collection covers the node types it applies to, not only GB200 nodes. The default then flips to `true`. |
+| `nvdebug_path` | - | Absolute path of the nvdebug executable. Required when `enabled` is `true`. |
+| `output_root` | `/var/lib/rms/log-bundles` | Absolute directory that holds one directory per log bundle, named by the bundle's `id` in the job status. RMS creates it, owner-only, when it is missing. Not through a symlink: nvdebug refuses such an output path, and every collection then ends `failed`, with `internal`. |
+| `timeout_seconds` | `600` | Seconds one nvdebug run may take before RMS stops it. nvdebug bounds each request and some collectors, but not a whole run. The default is the objective for one tray, not a measurement. |
+
+RMS refuses to start when `nvdebug_path` or `output_root` is a relative path,
+when `timeout_seconds` is `0`, or when `enabled` is `true` without
+`nvdebug_path`.
 
 ## `[logging]`
 

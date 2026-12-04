@@ -45,6 +45,10 @@ pub struct NvlVrnvl72Rack {
     inner: NvlGb200Rack,
 }
 
+pub struct NvlLp30Rack {
+    inner: NvlGb200Rack,
+}
+
 struct RackState {
     nodes: HashMap<String, Arc<NodeInstance>>,
 }
@@ -70,8 +74,14 @@ impl NvlGb200Rack {
         }
     }
 
-    fn supports_node_type(&self, node_type: NodeType) -> bool {
-        self.rack_type == node_type.product_family().rack_type()
+    fn validate_node_type(&self, node_type: NodeType) -> Result<()> {
+        if self.rack_type != node_type.product_family().rack_type() {
+            return Err(RmsError::invalid_argument(format!(
+                "rack type {} does not support node type {node_type}",
+                self.rack_type
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -99,6 +109,18 @@ impl NvlVrnvl72Rack {
     }
 }
 
+impl NvlLp30Rack {
+    pub fn new(id: String) -> Self {
+        Self {
+            inner: NvlGb200Rack::new_with_profile(
+                id,
+                ProductFamily::Lp30.rack_type(),
+                ProductFamily::Lp30.model(),
+            ),
+        }
+    }
+}
+
 impl Rack for NvlGb200Rack {
     type Node = NodeInstance;
 
@@ -120,13 +142,7 @@ impl Rack for NvlGb200Rack {
 
     fn create_node(&self, config: &NodeConfig) -> Result<Arc<NodeInstance>> {
         let node_type = config.node_type;
-        if !self.supports_node_type(node_type) {
-            return Err(RmsError::invalid_argument(format!(
-                "rack type {} does not support node type {}",
-                self.rack_type, node_type
-            )));
-        }
-
+        self.validate_node_type(node_type)?;
         validate_node_config(config)?;
         validate_credentials(config, node_type.kind())?;
 
@@ -151,6 +167,7 @@ impl Rack for NvlGb200Rack {
                 "node ID mismatch: requested {node_id}, node id {canonical_node_id}"
             )));
         }
+        self.validate_node_type(node.node_type())?;
 
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
         if state.nodes.contains_key(node_id) {
@@ -237,6 +254,48 @@ impl Rack for NvlGb300Rack {
 }
 
 impl Rack for NvlVrnvl72Rack {
+    type Node = NodeInstance;
+
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+
+    fn rack_type(&self) -> &'static str {
+        self.inner.rack_type()
+    }
+
+    fn get_info(&self) -> HashMap<String, String> {
+        self.inner.get_info()
+    }
+
+    fn create_node(&self, config: &NodeConfig) -> Result<Arc<NodeInstance>> {
+        self.inner.create_node(config)
+    }
+
+    fn add_node(&self, node_id: &str, node: Arc<NodeInstance>) -> Result<()> {
+        self.inner.add_node(node_id, node)
+    }
+
+    fn remove_node(&self, node_id: &str) -> Result<()> {
+        self.inner.remove_node(node_id)
+    }
+
+    fn find_node(&self, node_id: &str) -> Option<Arc<NodeInstance>> {
+        self.inner.find_node(node_id)
+    }
+
+    fn list_nodes(&self) -> Vec<Arc<NodeInstance>> {
+        self.inner.list_nodes()
+    }
+
+    fn try_power_operation_guard(
+        &self,
+    ) -> std::result::Result<tokio::sync::OwnedMutexGuard<()>, tokio::sync::TryLockError> {
+        self.inner.try_power_operation_guard()
+    }
+}
+
+impl Rack for NvlLp30Rack {
     type Node = NodeInstance;
 
     fn id(&self) -> &str {
@@ -581,6 +640,17 @@ mod tests {
     }
 
     #[test]
+    fn create_node_lp30_compute() {
+        let rack = NvlLp30Rack::new("rack-01".into());
+        let node = rack
+            .create_node(&test_config("c-01", NodeType::ComputeLp30Nvidia))
+            .unwrap();
+
+        assert_eq!(node.node_type(), NodeType::ComputeLp30Nvidia);
+        assert_eq!(node.get_info()["type"], "compute_lp30_nvidia");
+    }
+
+    #[test]
     fn create_node_switch() {
         let rack = NvlGb200Rack::new("rack-01".into());
         let node = rack
@@ -729,6 +799,23 @@ mod tests {
     }
 
     #[test]
+    fn lp30_add_node_rejects_a_prebuilt_gb200_node() -> Result<()> {
+        let rack = NvlLp30Rack::new("rack-01".into());
+        let node = NodeInstance::create(
+            &test_config("c-01", NodeType::ComputeGb200Nvidia),
+            rack.id(),
+        )?;
+        let err = rack.add_node("c-01", node).unwrap_err();
+        assert_eq!(
+            err.code,
+            crate::utilities::error::ErrorCode::InvalidArgument
+        );
+        assert!(err.message.contains("compute_gb200_nvidia"));
+        assert!(rack.list_nodes().is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn add_and_find_node() {
         let rack = NvlGb200Rack::new("rack-01".into());
         let node = rack
@@ -838,6 +925,8 @@ mod tests {
         assert_eq!(ProductFamily::Gb200.rack_type(), "NVL_GB200");
         assert_eq!(ProductFamily::Gb300.rack_type(), "NVL_GB300");
         assert_eq!(ProductFamily::Vrnvl72.rack_type(), "NVL_VRNVL72");
+        assert_eq!(ProductFamily::Lp30.rack_type(), "NVL_LP30");
+        assert_eq!(ProductFamily::Lp30.model(), "LP30");
     }
 
     #[test]
@@ -874,6 +963,30 @@ mod tests {
 
         assert!(err.message.contains("rack type NVL_VRNVL72"));
         assert!(err.message.contains("compute_gb200_nvidia"));
+    }
+
+    #[test]
+    fn lp30_rack_rejects_gb200_node_type() {
+        let rack = NvlLp30Rack::new("rack-01".into());
+        let err = rack
+            .create_node(&test_config("c-01", NodeType::ComputeGb200Nvidia))
+            .err()
+            .unwrap();
+
+        assert!(err.message.contains("rack type NVL_LP30"));
+        assert!(err.message.contains("compute_gb200_nvidia"));
+    }
+
+    #[test]
+    fn gb200_rack_rejects_lp30_node_type() {
+        let rack = NvlGb200Rack::new("rack-01".into());
+        let error = rack
+            .create_node(&test_config("c-01", NodeType::ComputeLp30Nvidia))
+            .err()
+            .unwrap();
+
+        assert!(error.message.contains("rack type NVL_GB200"));
+        assert!(error.message.contains("compute_lp30_nvidia"));
     }
 
     #[test]

@@ -37,7 +37,7 @@ pub struct ComputeFirmwareTiming {
     pub activation_command_retries: u32,
     /// Delay between activation command retries.
     pub activation_command_retry_interval: Duration,
-    /// Maximum BMC readiness checks after auxiliary power cycling.
+    /// Maximum BMC readiness checks after a Manager reset or auxiliary power cycling.
     pub bmc_recovery_attempts: u32,
     /// Wait before each BMC readiness check.
     pub bmc_recovery_interval: Duration,

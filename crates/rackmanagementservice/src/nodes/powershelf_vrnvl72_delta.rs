@@ -120,6 +120,20 @@ impl Node for PowershelfVrnvl72Delta {
         self.inner.get_firmware_inventory().await
     }
 
+    async fn compare_firmware_packages(
+        &self,
+        firmware_files: &[String],
+    ) -> Result<crate::domain::node::FirmwareVersionCheckSummary> {
+        self.inner.compare_firmware_packages(firmware_files).await
+    }
+
+    async fn compare_firmware_metadata(
+        &self,
+        metadata: &[crate::domain::node::FirmwareVersionMetadata],
+    ) -> Result<Vec<crate::domain::node::FirmwareMetadataComparison>> {
+        self.inner.compare_firmware_metadata(metadata).await
+    }
+
     async fn update_firmware(
         &self,
         target: &FirmwareTarget,
@@ -558,6 +572,7 @@ mod tests {
         );
     }
 
+    /// Unsupported reset operations must not send a chassis POST to a VR power shelf.
     #[tokio::test]
     async fn set_power_state_rejects_unsupported_operations() {
         let server = MockServer::start().await;
@@ -570,6 +585,7 @@ mod tests {
 
         for op in [
             PowerOp::PowerCycle,
+            PowerOp::AuxPowerCycle,
             PowerOp::GracefulRestart,
             PowerOp::ForceRestart,
             PowerOp::Nmi,

@@ -197,65 +197,20 @@ impl RackManagerApi {
 #[allow(clippy::too_many_arguments, dead_code)]
 #[async_trait::async_trait]
 pub trait RmsApi: Send + Sync + 'static {
-    async fn set_power_state(
-        &self,
-        cmd: rms::SetPowerStateRequest,
-    ) -> Result<rms::SetPowerStateResponse, RackManagerError>;
-
     async fn batch_set_power_state(
         &self,
         cmd: rms::BatchSetPowerStateRequest,
     ) -> Result<rms::BatchSetPowerStateResponse, RackManagerError>;
-
-    async fn get_power_state(
-        &self,
-        cmd: rms::GetPowerStateRequest,
-    ) -> Result<rms::GetPowerStateResponse, RackManagerError>;
 
     async fn batch_get_power_state(
         &self,
         cmd: rms::BatchGetPowerStateRequest,
     ) -> Result<rms::BatchGetPowerStateResponse, RackManagerError>;
 
-    async fn list_node_inventory(&self)
-    -> Result<rms::ListNodeInventoryResponse, RackManagerError>;
-
-    async fn create_nodes(
-        &self,
-        cmd: rms::CreateNodesRequest,
-    ) -> Result<rms::CreateNodesResponse, RackManagerError>;
-
-    async fn update_node(
-        &self,
-        cmd: rms::UpdateNodeRequest,
-    ) -> Result<rms::UpdateNodeResponse, RackManagerError>;
-
-    async fn delete_node(
-        &self,
-        cmd: rms::DeleteNodeRequest,
-    ) -> Result<rms::DeleteNodeResponse, RackManagerError>;
-
-    async fn list_racks(&self) -> Result<rms::ListRacksResponse, RackManagerError>;
-
-    async fn get_node_device_info(
-        &self,
-        cmd: rms::GetNodeDeviceInfoRequest,
-    ) -> Result<rms::GetNodeDeviceInfoResponse, RackManagerError>;
-
-    async fn list_node_device_info_by_node_type(
-        &self,
-        cmd: rms::ListNodeDeviceInfoByNodeTypeRequest,
-    ) -> Result<rms::ListNodeDeviceInfoByNodeTypeResponse, RackManagerError>;
-
     async fn batch_get_node_device_info(
         &self,
         cmd: rms::BatchGetNodeDeviceInfoRequest,
     ) -> Result<rms::BatchGetNodeDeviceInfoResponse, RackManagerError>;
-
-    async fn get_node_firmware_inventory(
-        &self,
-        cmd: rms::GetNodeFirmwareInventoryRequest,
-    ) -> Result<rms::GetNodeFirmwareInventoryResponse, RackManagerError>;
 
     async fn batch_get_firmware_inventory(
         &self,
@@ -267,20 +222,11 @@ pub trait RmsApi: Send + Sync + 'static {
         cmd: rms::CompareFirmwareObjectRequest,
     ) -> Result<rms::CompareFirmwareObjectResponse, RackManagerError>;
 
-    async fn get_rack_firmware_inventory(
+    /// Compare installed firmware with the PLDM packages selected by an object.
+    async fn compare_firmware_object_by_pldm(
         &self,
-        cmd: rms::GetRackFirmwareInventoryRequest,
-    ) -> Result<rms::GetRackFirmwareInventoryResponse, RackManagerError>;
-
-    async fn update_firmware(
-        &self,
-        cmd: rms::UpdateFirmwareRequest,
-    ) -> Result<rms::UpdateFirmwareResponse, RackManagerError>;
-
-    async fn batch_update_firmware_by_node_type(
-        &self,
-        cmd: rms::BatchUpdateFirmwareByNodeTypeRequest,
-    ) -> Result<rms::BatchUpdateFirmwareByNodeTypeResponse, RackManagerError>;
+        cmd: rms::CompareFirmwareObjectByPldmRequest,
+    ) -> Result<rms::CompareFirmwareObjectByPldmResponse, RackManagerError>;
 
     async fn batch_update_firmware(
         &self,
@@ -407,8 +353,11 @@ pub trait RmsApi: Send + Sync + 'static {
         .into())
     }
 
-    /// Reads live fabric members, controller state, and sampled component status.
+    /// Reads live fabric members, controller state, and observations grouped by node.
     ///
+    /// Device and port details are grouped under the caller's node ID. Devices
+    /// without a matching caller node appear in `unassociated_devices`.
+    /// Compute entries are optional; without them, GPU observations have no caller node ID.
     /// Collection failures retain successful observations. A normal component
     /// status does not establish end-to-end connectivity or bandwidth.
     /// Implementors may omit this method; the default returns `Unimplemented`.
@@ -431,6 +380,32 @@ pub trait RmsApi: Send + Sync + 'static {
         &self,
         cmd: rms::BatchSetScaleUpFabricStateRequest,
     ) -> Result<rms::BatchSetScaleUpFabricStateResponse, RackManagerError>;
+
+    /// Sets and saves explicit administrative link states on each supplied switch.
+    ///
+    /// Implementors may omit this method; the default returns `Unimplemented`.
+    async fn batch_set_scale_up_fabric_link_config(
+        &self,
+        _cmd: rms::BatchSetScaleUpFabricLinkConfigRequest,
+    ) -> Result<rms::BatchSetScaleUpFabricLinkConfigResponse, RackManagerError> {
+        Err(tonic::Status::unimplemented(
+            "BatchSetScaleUpFabricLinkConfig is not implemented by this RmsApi",
+        )
+        .into())
+    }
+
+    /// Reads effective administrative link states without changing switch configuration.
+    ///
+    /// Implementors may omit this method; the default returns `Unimplemented`.
+    async fn batch_get_scale_up_fabric_link_config(
+        &self,
+        _cmd: rms::BatchGetScaleUpFabricLinkConfigRequest,
+    ) -> Result<rms::BatchGetScaleUpFabricLinkConfigResponse, RackManagerError> {
+        Err(tonic::Status::unimplemented(
+            "BatchGetScaleUpFabricLinkConfig is not implemented by this RmsApi",
+        )
+        .into())
+    }
 
     async fn batch_get_scale_up_fabric_service_status(
         &self,
@@ -489,38 +464,33 @@ pub trait RmsApi: Send + Sync + 'static {
 
     async fn get_version(&self) -> Result<rms::GetVersionResponse, RackManagerError>;
 
-    async fn get_firmware_job_status(
-        &self,
-        cmd: rms::GetFirmwareJobStatusRequest,
-    ) -> Result<rms::GetFirmwareJobStatusResponse, RackManagerError>;
-
     async fn get_job_status(
         &self,
         cmd: rms::GetJobStatusRequest,
     ) -> Result<rms::GetJobStatusResponse, RackManagerError>;
+
+    async fn list_active_jobs(
+        &self,
+        _cmd: rms::ListJobsRequest,
+    ) -> Result<rms::ListJobsResponse, RackManagerError> {
+        Err(tonic::Status::unimplemented("active job listing is not implemented").into())
+    }
+
+    async fn list_job_history(
+        &self,
+        _cmd: rms::ListJobsRequest,
+    ) -> Result<rms::ListJobsResponse, RackManagerError> {
+        Err(tonic::Status::unimplemented("job history listing is not implemented").into())
+    }
 }
 
 #[async_trait::async_trait]
 impl RmsApi for RackManagerApi {
-    async fn set_power_state(
-        &self,
-        cmd: rms::SetPowerStateRequest,
-    ) -> Result<rms::SetPowerStateResponse, RackManagerError> {
-        Ok(self.client.set_power_state(cmd).await?)
-    }
-
     async fn batch_set_power_state(
         &self,
         cmd: rms::BatchSetPowerStateRequest,
     ) -> Result<rms::BatchSetPowerStateResponse, RackManagerError> {
         Ok(self.client.batch_set_power_state(cmd).await?)
-    }
-
-    async fn get_power_state(
-        &self,
-        cmd: rms::GetPowerStateRequest,
-    ) -> Result<rms::GetPowerStateResponse, RackManagerError> {
-        Ok(self.client.get_power_state(cmd).await?)
     }
 
     async fn batch_get_power_state(
@@ -530,63 +500,11 @@ impl RmsApi for RackManagerApi {
         Ok(self.client.batch_get_power_state(cmd).await?)
     }
 
-    async fn list_node_inventory(
-        &self,
-    ) -> Result<rms::ListNodeInventoryResponse, RackManagerError> {
-        Ok(self.client.list_node_inventory().await?)
-    }
-
-    async fn create_nodes(
-        &self,
-        cmd: rms::CreateNodesRequest,
-    ) -> Result<rms::CreateNodesResponse, RackManagerError> {
-        Ok(self.client.create_nodes(cmd).await?)
-    }
-
-    async fn update_node(
-        &self,
-        cmd: rms::UpdateNodeRequest,
-    ) -> Result<rms::UpdateNodeResponse, RackManagerError> {
-        Ok(self.client.update_node(cmd).await?)
-    }
-
-    async fn delete_node(
-        &self,
-        cmd: rms::DeleteNodeRequest,
-    ) -> Result<rms::DeleteNodeResponse, RackManagerError> {
-        Ok(self.client.delete_node(cmd).await?)
-    }
-
-    async fn list_racks(&self) -> Result<rms::ListRacksResponse, RackManagerError> {
-        Ok(self.client.list_racks().await?)
-    }
-
-    async fn get_node_device_info(
-        &self,
-        cmd: rms::GetNodeDeviceInfoRequest,
-    ) -> Result<rms::GetNodeDeviceInfoResponse, RackManagerError> {
-        Ok(self.client.get_node_device_info(cmd).await?)
-    }
-
-    async fn list_node_device_info_by_node_type(
-        &self,
-        cmd: rms::ListNodeDeviceInfoByNodeTypeRequest,
-    ) -> Result<rms::ListNodeDeviceInfoByNodeTypeResponse, RackManagerError> {
-        Ok(self.client.list_node_device_info_by_node_type(cmd).await?)
-    }
-
     async fn batch_get_node_device_info(
         &self,
         cmd: rms::BatchGetNodeDeviceInfoRequest,
     ) -> Result<rms::BatchGetNodeDeviceInfoResponse, RackManagerError> {
         Ok(self.client.batch_get_node_device_info(cmd).await?)
-    }
-
-    async fn get_node_firmware_inventory(
-        &self,
-        cmd: rms::GetNodeFirmwareInventoryRequest,
-    ) -> Result<rms::GetNodeFirmwareInventoryResponse, RackManagerError> {
-        Ok(self.client.get_node_firmware_inventory(cmd).await?)
     }
 
     async fn batch_get_firmware_inventory(
@@ -603,25 +521,11 @@ impl RmsApi for RackManagerApi {
         Ok(self.client.compare_firmware_object(cmd).await?)
     }
 
-    async fn get_rack_firmware_inventory(
+    async fn compare_firmware_object_by_pldm(
         &self,
-        cmd: rms::GetRackFirmwareInventoryRequest,
-    ) -> Result<rms::GetRackFirmwareInventoryResponse, RackManagerError> {
-        Ok(self.client.get_rack_firmware_inventory(cmd).await?)
-    }
-
-    async fn update_firmware(
-        &self,
-        cmd: rms::UpdateFirmwareRequest,
-    ) -> Result<rms::UpdateFirmwareResponse, RackManagerError> {
-        Ok(self.client.update_firmware(cmd).await?)
-    }
-
-    async fn batch_update_firmware_by_node_type(
-        &self,
-        cmd: rms::BatchUpdateFirmwareByNodeTypeRequest,
-    ) -> Result<rms::BatchUpdateFirmwareByNodeTypeResponse, RackManagerError> {
-        Ok(self.client.batch_update_firmware_by_node_type(cmd).await?)
+        cmd: rms::CompareFirmwareObjectByPldmRequest,
+    ) -> Result<rms::CompareFirmwareObjectByPldmResponse, RackManagerError> {
+        Ok(self.client.compare_firmware_object_by_pldm(cmd).await?)
     }
 
     async fn batch_update_firmware(
@@ -797,6 +701,26 @@ impl RmsApi for RackManagerApi {
         Ok(self.client.batch_set_scale_up_fabric_state(cmd).await?)
     }
 
+    async fn batch_set_scale_up_fabric_link_config(
+        &self,
+        cmd: rms::BatchSetScaleUpFabricLinkConfigRequest,
+    ) -> Result<rms::BatchSetScaleUpFabricLinkConfigResponse, RackManagerError> {
+        Ok(self
+            .client
+            .batch_set_scale_up_fabric_link_config(cmd)
+            .await?)
+    }
+
+    async fn batch_get_scale_up_fabric_link_config(
+        &self,
+        cmd: rms::BatchGetScaleUpFabricLinkConfigRequest,
+    ) -> Result<rms::BatchGetScaleUpFabricLinkConfigResponse, RackManagerError> {
+        Ok(self
+            .client
+            .batch_get_scale_up_fabric_link_config(cmd)
+            .await?)
+    }
+
     async fn batch_get_scale_up_fabric_service_status(
         &self,
         cmd: rms::BatchGetScaleUpFabricServiceStatusRequest,
@@ -883,18 +807,25 @@ impl RmsApi for RackManagerApi {
         Ok(self.client.get_version().await?)
     }
 
-    async fn get_firmware_job_status(
-        &self,
-        cmd: rms::GetFirmwareJobStatusRequest,
-    ) -> Result<rms::GetFirmwareJobStatusResponse, RackManagerError> {
-        Ok(self.client.get_firmware_job_status(cmd).await?)
-    }
-
     async fn get_job_status(
         &self,
         cmd: rms::GetJobStatusRequest,
     ) -> Result<rms::GetJobStatusResponse, RackManagerError> {
         Ok(self.client.get_job_status(cmd).await?)
+    }
+
+    async fn list_active_jobs(
+        &self,
+        cmd: rms::ListJobsRequest,
+    ) -> Result<rms::ListJobsResponse, RackManagerError> {
+        Ok(self.client.list_active_jobs(cmd).await?)
+    }
+
+    async fn list_job_history(
+        &self,
+        cmd: rms::ListJobsRequest,
+    ) -> Result<rms::ListJobsResponse, RackManagerError> {
+        Ok(self.client.list_job_history(cmd).await?)
     }
 }
 

@@ -60,6 +60,7 @@ const DESCRIPTOR_RULES: &[DescriptorRule] = &[
     descriptor_rule!(ROLE_COMPUTE, "lenovo", Gb300, ComputeGb300Lenovo),
     descriptor_rule!(ROLE_COMPUTE, "supermicro", Gb300, ComputeGb300Supermicro),
     descriptor_rule!(ROLE_COMPUTE, "nvidia", Vrnvl72, ComputeVrnvl72Nvidia),
+    descriptor_rule!(ROLE_COMPUTE, "nvidia", Lp30, ComputeLp30Nvidia),
     descriptor_rule!(ROLE_SWITCH, "nvidia", Gb200, SwitchGb200Nvidia),
     descriptor_rule!(ROLE_SWITCH, "nvidia", Gb300, SwitchGb300Nvidia),
     descriptor_rule!(ROLE_SWITCH, "nvidia", Vrnvl72, SwitchVrnvl72Nvidia),
@@ -157,19 +158,6 @@ pub fn normalize_node_set(nodes: &mut Option<pb::NodeSet>) -> Result<(), NodeTyp
     }
 
     Ok(())
-}
-
-/// Normalizes a request-level node type selector in place.
-pub fn normalize_node_type_selector(
-    node_type: &mut i32,
-    descriptor: &mut Option<pb::NodeDescriptor>,
-) -> Result<DomainNodeType, NodeTypeResolutionError> {
-    let resolved = resolve_node_type(Some(*node_type), descriptor.as_ref())?;
-    let proto_type = domain_node_type_to_proto(resolved);
-    *node_type = proto_type as i32;
-    *descriptor =
-        (proto_type == pb::NodeType::Unspecified).then(|| domain_node_type_to_descriptor(resolved));
-    Ok(resolved)
 }
 
 /// Normalizes descriptor-keyed firmware target entries into enum-keyed entries.
@@ -420,6 +408,7 @@ fn parse_product_family(value: &str) -> Option<ProductFamily> {
         "gb200" => Some(ProductFamily::Gb200),
         "gb300" => Some(ProductFamily::Gb300),
         "vrnvl72" => Some(ProductFamily::Vrnvl72),
+        "lp30" | "lpx30" => Some(ProductFamily::Lp30),
         _ => None,
     }
 }
@@ -429,6 +418,7 @@ fn product_family_name(product_family: ProductFamily) -> &'static str {
         ProductFamily::Gb200 => "gb200",
         ProductFamily::Gb300 => "gb300",
         ProductFamily::Vrnvl72 => "vrnvl72",
+        ProductFamily::Lp30 => "lp30",
     }
 }
 
@@ -439,7 +429,8 @@ fn descriptor_vendor(node_type: DomainNodeType) -> &'static str {
         | DomainNodeType::SwitchGb200Nvidia
         | DomainNodeType::SwitchGb300Nvidia
         | DomainNodeType::ComputeVrnvl72Nvidia
-        | DomainNodeType::SwitchVrnvl72Nvidia => "nvidia",
+        | DomainNodeType::SwitchVrnvl72Nvidia
+        | DomainNodeType::ComputeLp30Nvidia => "nvidia",
         DomainNodeType::PowershelfGb200Liteon
         | DomainNodeType::PowershelfGb300Liteon
         | DomainNodeType::PowershelfVrnvl72Liteon => "liteon",
@@ -504,6 +495,10 @@ mod tests {
             (
                 descriptor("compute", "NVIDIA", "vr_nvl72"),
                 DomainNodeType::ComputeVrnvl72Nvidia,
+            ),
+            (
+                descriptor("compute", "NVIDIA", "lp30"),
+                DomainNodeType::ComputeLp30Nvidia,
             ),
             (
                 descriptor("switch", "NVIDIA", "gb200"),
@@ -686,25 +681,54 @@ mod tests {
     }
 
     #[test]
-    fn node_type_selector_resolves_descriptor_and_honors_enum_override() {
-        let mut node_type = pb::NodeType::Unspecified as i32;
-        let mut node_descriptor = Some(descriptor("compute", "NVIDIA", "gb200"));
+    fn lpx30_descriptor_alias_dispatches_to_lp30_compute() {
+        assert_eq!(
+            resolve_node_type(None, Some(&descriptor("compute", "NVIDIA", "lpx30"))),
+            Ok(DomainNodeType::ComputeLp30Nvidia)
+        );
+    }
+
+    #[test]
+    fn lp30_descriptor_alias_normalizes_to_descriptor_only_selector() {
+        let mut node = pb::NodeInfo {
+            node_descriptor: Some(descriptor("compute", "NVIDIA", "LPX30")),
+            ..Default::default()
+        };
 
         assert_eq!(
-            normalize_node_type_selector(&mut node_type, &mut node_descriptor),
-            Ok(DomainNodeType::ComputeGb200Nvidia)
+            normalize_node_info(&mut node),
+            Ok(DomainNodeType::ComputeLp30Nvidia)
         );
-
-        let mut node_type = pb::NodeType::SwitchGb200Nvidia as i32;
-        let mut node_descriptor = Some(descriptor("compute", "Lenovo", "gb300"));
-
+        assert_eq!(node.r#type, Some(pb::NodeType::Unspecified as i32));
         assert_eq!(
-            normalize_node_type_selector(&mut node_type, &mut node_descriptor),
-            Ok(DomainNodeType::SwitchGb200Nvidia)
+            node.node_descriptor,
+            Some(descriptor("compute", "nvidia", "lp30"))
         );
+    }
 
-        assert_eq!(node_type, pb::NodeType::SwitchGb200Nvidia as i32);
-        assert!(node_descriptor.is_none());
+    #[test]
+    fn lp30_and_supermicro_firmware_selectors_remain_distinct() {
+        let mut firmware_targets = HashMap::new();
+        let mut descriptor_targets = vec![
+            pb::NodeDescriptorFirmwareTargetList {
+                node_descriptor: Some(descriptor("compute", "NVIDIA", "LPX30")),
+                firmware_targets: Some(pb::FirmwareTargetList::default()),
+            },
+            pb::NodeDescriptorFirmwareTargetList {
+                node_descriptor: Some(descriptor("compute", "supermicro", "gb300")),
+                firmware_targets: Some(pb::FirmwareTargetList::default()),
+            },
+        ];
+
+        normalize_firmware_target_selectors(&mut firmware_targets, &mut descriptor_targets)
+            .unwrap();
+        let resolved =
+            resolve_firmware_target_selectors(&firmware_targets, &descriptor_targets).unwrap();
+
+        assert!(firmware_targets.is_empty());
+        assert_eq!(resolved.len(), 2);
+        assert!(resolved.contains_key(&DomainNodeType::ComputeLp30Nvidia));
+        assert!(resolved.contains_key(&DomainNodeType::ComputeGb300Supermicro));
     }
 
     #[test]

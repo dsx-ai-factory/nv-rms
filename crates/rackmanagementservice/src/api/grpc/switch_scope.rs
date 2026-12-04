@@ -16,7 +16,7 @@ use crate::utilities::error::{ErrorCode, Result, RmsError};
 use librms::protos::rack_manager as rm;
 use nvue_client::{ClientEndpoint, DEFAULT_TIMEOUT, SharedClient};
 
-/// SSH recovery uses the fixed destination port in `SshClient::connect`.
+/// Switch SSH recovery is restricted to port 22.
 const SWITCH_SSH_PORT: u16 = 22;
 
 /// Encodes normalized typed aliases for the process-local operation registry.

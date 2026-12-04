@@ -21,6 +21,7 @@ use crate::domain::node::PowerOp;
 use crate::transport::redfish_client::ResetType as RedfishResetType;
 use crate::utilities::error::{Result, RmsError};
 
+/// Map system resets, rejecting unsupported NMI and OEM-only auxiliary cycles.
 pub(super) fn switch_redfish_reset_type(op: PowerOp) -> Result<RedfishResetType> {
     match op {
         PowerOp::On => Ok(RedfishResetType::On),
@@ -33,6 +34,9 @@ pub(super) fn switch_redfish_reset_type(op: PowerOp) -> Result<RedfishResetType>
         PowerOp::ForceRestart => Ok(RedfishResetType::ForceRestart),
         PowerOp::Nmi => Err(RmsError::invalid_argument(
             "switch nodes do not support NMI reset",
+        )),
+        PowerOp::AuxPowerCycle => Err(RmsError::invalid_argument(
+            "auxiliary power cycle requires the BMC OEM action",
         )),
     }
 }

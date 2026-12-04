@@ -259,6 +259,11 @@ fn nvswitch_reachability_body_diagnostic(trace: TraceFlags, body: &str) -> Optio
 #[cfg(test)]
 static LAST_TEST_DISPATCH_GET_TIMEOUT_SECS: AtomicU64 = AtomicU64::new(0);
 
+// Tests register a unique mock URL to inspect the timeout on the built request.
+#[cfg(test)]
+pub(crate) static TEST_UPLOAD_REQUEST_TIMEOUTS: LazyLock<Mutex<HashMap<String, Option<Duration>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 // NUL cannot come from CLI arguments, so only the validated workflow builder
 // can select session-token authentication without changing the public struct.
 // It is set only from `WorkflowTargetBuilder::build_bmc_access`, driven by
@@ -611,7 +616,7 @@ impl BmcAccess {
     /// port as `base_url`. Relative Redfish paths and same-origin absolute URLs
     /// are accepted; authority-like, off-origin, userinfo-bearing, and
     /// control-character-containing values are rejected.
-    fn same_origin_request_url(&self, uri: &str, label: &str) -> Result<String, String> {
+    pub(crate) fn same_origin_request_url(&self, uri: &str, label: &str) -> Result<String, String> {
         let uri = uri.trim();
         if uri.is_empty() || uri.starts_with("//") || uri.chars().any(char::is_control) {
             return Err(format!(
@@ -657,7 +662,11 @@ impl BmcAccess {
 
     /// Resolve a device/config URI to the path/query form expected by callers
     /// that still append the result to `base_url` themselves.
-    fn same_origin_request_path(&self, uri: &str, label: &str) -> Result<String, String> {
+    pub(crate) fn same_origin_request_path(
+        &self,
+        uri: &str,
+        label: &str,
+    ) -> Result<String, String> {
         let resolved = Url::parse(&self.same_origin_request_url(uri, label)?).map_err(|e| {
             format!(
                 "Invalid resolved {label} {}: {e}",
@@ -862,8 +871,24 @@ impl BmcAccess {
     ///
     /// Disable reqwest's default 30-second `TCP_USER_TIMEOUT` on Linux to avoid
     /// premature firmware-upload failures. HTTP deadlines remain unchanged.
+    /// Reject HTTPS-to-HTTP redirects while retaining explicit HTTP access and
+    /// reqwest's default policy for other redirects.
     pub(crate) fn client_builder(timeout_secs: u64) -> reqwest::ClientBuilder {
-        let builder = Client::builder().timeout(Duration::from_secs(timeout_secs));
+        let builder = Client::builder()
+            .timeout(Duration::from_secs(timeout_secs))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt
+                    .previous()
+                    .last()
+                    .is_some_and(|previous| previous.scheme() == "https")
+                    && attempt.url().scheme() == "http"
+                {
+                    attempt.error("redirect from HTTPS to HTTP is not allowed")
+                } else {
+                    reqwest::redirect::Policy::default().redirect(attempt)
+                }
+            }));
+
         #[cfg(target_os = "linux")]
         let builder = builder.tcp_user_timeout(None);
         builder
@@ -1902,17 +1927,28 @@ impl BmcAccess {
     // Request dispatch
     // -----------------------------------------------------------------
 
-    /// GET a same-origin Redfish resource without discarding its HTTP status.
-    /// Callers must distinguish a missing task from transport or JSON failures.
-    pub(crate) async fn dispatch_get_response(
+    /// Dispatch one same-origin Redfish request, retaining status and task headers.
+    pub(crate) async fn dispatch_response(
         &self,
+        method: reqwest::Method,
         url: &str,
+        payload: Option<&Value>,
         timeout: Duration,
     ) -> Result<reqwest::Response, String> {
         let url = self.same_origin_request_url(url, "Redfish request URI")?;
-        self.apply_auth(self.client.get(url))
+
+        let request = self
+            .apply_auth(self.client.request(method, url))
             .header("Content-Type", "application/json")
-            .timeout(timeout)
+            .timeout(timeout);
+
+        let request = if let Some(payload) = payload {
+            request.json(payload)
+        } else {
+            request
+        };
+
+        request
             .send()
             .await
             .map_err(|error| NvUtils::sanitize_log(&error_chain_message(&error)))
@@ -2201,7 +2237,8 @@ impl BmcAccess {
         }
     }
 
-    /// Async PATCH request dispatch.
+    /// Dispatches PATCH, accepting HTTP 400 only for `PatchValueAlreadyExists`.
+    /// Retries HTTP 412 once without `If-Match`.
     async fn dispatch_patch_async(
         &self,
         url: &str,
@@ -2234,27 +2271,20 @@ impl BmcAccess {
                     let body = resp.text().await.unwrap_or_default();
 
                     if [200, 201, 204, 400].contains(&status_code) {
-                        let mut my_dict = empty.clone();
-                        let mut status = true;
-                        if !body.trim().is_empty() {
-                            if let Ok(val) = serde_json::from_str::<Value>(&body) {
-                                my_dict = val.clone();
-                                if status_code == 400 {
-                                    if let Some(err_code) =
-                                        val.pointer("/error/code").and_then(Value::as_str)
-                                    {
-                                        if !err_code.contains("PatchValueAlreadyExists") {
-                                            status = false;
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        let my_dict =
+                            serde_json::from_str::<Value>(&body).unwrap_or_else(|_| empty.clone());
+
+                        let status = status_code != 400
+                            || my_dict
+                                .pointer("/error/code")
+                                .and_then(Value::as_str)
+                                .is_some_and(|code| code.contains("PatchValueAlreadyExists"));
+
                         return (status, my_dict);
                     }
 
-                    if status_code == 412 {
-                        // Retry without If-Match header.
+                    if status_code == 412 && headers_with_match {
+                        // Retry once without If-Match to handle BMCs that reject the header.
                         headers_with_match = false;
                         continue;
                     }
@@ -2626,7 +2656,23 @@ impl BmcAccess {
             }
         }
 
-        match req.send().await {
+        let response = match req.build() {
+            Ok(request) => {
+                #[cfg(test)]
+                if let Some(timeout) = TEST_UPLOAD_REQUEST_TIMEOUTS
+                    .lock()
+                    .unwrap()
+                    .get_mut(&full_url)
+                {
+                    *timeout = request.timeout().copied();
+                }
+
+                self.client.execute(request).await
+            }
+            Err(error) => Err(error),
+        };
+
+        match response {
             Ok(resp) => {
                 let status_code = resp.status().as_u16();
                 let body = resp.text().await.unwrap_or_default();
@@ -5011,6 +5057,140 @@ mod tests {
             LAST_TEST_DISPATCH_GET_TIMEOUT_SECS.load(Ordering::SeqCst),
             TEST_TIMEOUT_SENTINEL_SECS
         );
+    }
+
+    #[tokio::test]
+    async fn patch_bad_request_requires_recognized_string_error_code() {
+        for (body, expected_status) in [
+            ("<html>Bad Request</html>", false),
+            ("Bad Request", false),
+            ("", false),
+            ("{", false),
+            (r#"{"error":{}}"#, false),
+            (r#"{"error":{"code":null}}"#, false),
+            (r#"{"error":{"code":42}}"#, false),
+            (r#"{"error":{"code":"Base.PropertyNotWritable"}}"#, false),
+            (
+                r#"{"error":{"code":"Base.1.0.PatchValueAlreadyExists","message":"Already set"}}"#,
+                true,
+            ),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("PATCH"))
+                .and(path("/update"))
+                .respond_with(ResponseTemplate::new(400).set_body_string(body))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let access = BmcAccess::mock_with_base_url(server.uri(), "mock");
+
+            let (status, response) = access
+                .dispatch_request(
+                    "PATCH",
+                    "/update",
+                    Some(&json!({"ApplyTime": "Immediate"})),
+                    None,
+                )
+                .await;
+
+            assert_eq!(status, expected_status, "body: {body}");
+
+            assert_eq!(
+                response,
+                serde_json::from_str::<Value>(body).unwrap_or_else(|_| json!({})),
+                "body: {body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn patch_success_preserves_json_or_empty_response() {
+        for status_code in [200, 201, 204] {
+            for body in [r#"{"Updated":true}"#, "", "not JSON"] {
+                let server = MockServer::start().await;
+                Mock::given(method("PATCH"))
+                    .and(path("/update"))
+                    .respond_with(ResponseTemplate::new(status_code).set_body_string(body))
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+
+                let access = BmcAccess::mock_with_base_url(server.uri(), "mock");
+
+                let (status, response) = access
+                    .dispatch_request("PATCH", "/update", None, None)
+                    .await;
+
+                assert!(status, "HTTP {status_code}, body: {body}");
+
+                let expected = if status_code == 204 {
+                    json!({})
+                } else {
+                    serde_json::from_str::<Value>(body).unwrap_or_else(|_| json!({}))
+                };
+
+                assert_eq!(response, expected, "HTTP {status_code}, body: {body}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn patch_retries_precondition_failure_once_without_if_match() {
+        for retry_status in [200, 412] {
+            let server = MockServer::start().await;
+            Mock::given(method("PATCH"))
+                .and(path("/update"))
+                .respond_with(
+                    ResponseTemplate::new(retry_status).set_body_json(json!({"Updated": true})),
+                )
+                .mount(&server)
+                .await;
+
+            Mock::given(method("PATCH"))
+                .and(path("/update"))
+                .and(header("If-Match", "*"))
+                .respond_with(ResponseTemplate::new(412))
+                .with_priority(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let access = BmcAccess::mock_with_base_url(server.uri(), "mock");
+            let params = json!({"ApplyTime": "Immediate"});
+
+            let (status, response) = tokio::time::timeout(
+                Duration::from_secs(2),
+                access.dispatch_request("PATCH", "/update", Some(&params), None),
+            )
+            .await
+            .expect("PATCH must terminate after at most 1 retry");
+
+            assert_eq!(status, retry_status == 200);
+
+            assert_eq!(
+                response,
+                if status {
+                    json!({"Updated": true})
+                } else {
+                    json!({})
+                }
+            );
+
+            let requests = server.received_requests().await.unwrap();
+
+            assert_eq!(requests.len(), 2);
+            let if_match = wiremock::http::HeaderName::from_bytes(b"If-Match".to_vec()).unwrap();
+
+            assert_eq!(requests[0].headers.get(&if_match).unwrap(), "*");
+            assert!(!requests[1].headers.contains_key(&if_match));
+            assert_eq!(requests[0].body, requests[1].body);
+
+            assert_eq!(
+                serde_json::from_slice::<Value>(&requests[1].body).unwrap(),
+                params
+            );
+        }
     }
 
     #[tokio::test]

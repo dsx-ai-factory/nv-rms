@@ -20,18 +20,24 @@ The response shape alone doesn't tell you the mode, because synchronous batch RP
 
 ## Poll a job
 
-RMS provides four status RPCs. Use the one that the catalog names for your RPC.
+RMS provides three status RPCs. Use the one that the catalog names for your RPC.
 
 | RPC | Use it for | If the job doesn't exist |
 | --- | --- | --- |
-| [`GetJobStatus`](generated/utility-jobs.md#getjobstatus) | Any job that RMS tracks. Set `include_child_job_states` to also return each child. | gRPC error `NOT_FOUND` |
-| [`GetFirmwareJobStatus`](generated/utility-jobs.md#getfirmwarejobstatus) | Firmware update jobs and their parent batch jobs | `RETURN_CODE_FAILURE` in the response |
+| [`GetJobStatus`](generated/utility-jobs.md#getjobstatus) | Any job that RMS tracks. Set `include_child_job_states` to also return children that RMS still tracks. | gRPC error `NOT_FOUND` |
 | [`GetSwitchSystemImageJobStatus`](generated/utility-jobs.md#getswitchsystemimagejobstatus) | Switch system image update jobs | `RETURN_CODE_FAILURE` in the response |
 | [`GetConfigureSwitchCertificateJobStatus`](generated/utility-jobs.md#getconfigureswitchcertificatejobstatus) | Switch certificate configuration jobs | `RETURN_CODE_FAILURE` in the response |
 
 `GetJobStatus` returns a list of [`JobStatus`](generated/types-rack-manager.md#jobstatus) messages.
-When you query a parent job, the parent comes first in the list. The other status RPCs return the
-single job as an aggregate of the parent and its children, and carry their own state and error enums.
+Firmware jobs use this RPC too. With `include_child_job_states` set to `false`,
+the list contains only the requested job. When you include child states for a
+parent job, the parent comes first in the list, followed by children that RMS still tracks.
+Child jobs that are no longer tracked are omitted without failing the request.
+To check whether the child list is complete, compare the returned child job IDs
+with the parent's `child_job_ids`.
+
+The other status RPCs return the single job as an aggregate of the parent and its children,
+and carry their own state and error enums.
 
 ### Job states
 
@@ -93,9 +99,83 @@ For a failed job, `error_message` is always set, and `error_code` is a
 | `JOB_ERROR_FILE_NOT_FOUND` | The firmware file doesn't exist. |
 | `JOB_ERROR_UPDATE_IN_PROGRESS` | The node already has an active job. |
 
-The firmware status RPC reports the equivalent
-[`FirmwareUpdateError`](generated/types-rack-manager.md#firmwareupdateerror) enum in its `error_code`
-field.
+## Read the log collections
+
+A job can collect the logs of the node it runs on, with nvdebug, when a step
+fails or before a component's recovery. When such a job ends, its `result_json`
+holds a `log_collection` object. A job where nothing made it collect has no
+`log_collection` key. Firmware update jobs and switch image jobs collect logs,
+and RMS runs nvdebug only for GB200 NVIDIA compute trays, GB200 switch trays,
+GB200 power shelves and VR NVL72 compute trays. With collection switched on, a
+job on another node type has no key either. A node's collection ends `not_run`,
+with `unavailable`, when nvdebug can't use the node's BMC endpoint: the node has
+none, its host or port isn't valid, or its login isn't a non-empty user and
+password. A switch image job collects with the BMC endpoint RMS registered for
+the switch, not with one in the request, so an unregistered GB200 switch ends
+the same way. A collection ends `failed`, with `unavailable`, when the nvdebug
+executable can't be used. While nvdebug runs, the job's `state_description`
+reads `Collecting logs`.
+
+A firmware or switch image request makes a parent job and one child job for
+each node, and the collections sit on the child jobs. The parent's status has
+no `log_collection` key, even when a child collected. To read the
+collections, call `GetJobStatus` on the parent with `include_child_job_states`
+set to `true`, or call a status RPC with a child's job ID.
+
+With log collection switched off in the configuration, the object says so and
+holds nothing else:
+
+```json
+{ "log_collection": { "enabled": false } }
+```
+
+With it switched on, `runs` lists one object per collection, in the order the
+collections ended:
+
+```json
+{
+  "log_collection": {
+    "enabled": true,
+    "runs": [
+      { "trigger": "component_in_recovery", "status": "complete", "id": "<bundle id>" },
+      { "trigger": "job_step_failed", "status": "failed", "failure": "timed_out", "id": "<bundle id>" }
+    ]
+  }
+}
+```
+
+- `trigger` says what made the job collect: a failed step (`job_step_failed`), or
+  a component in recovery state, before its recovery
+  (`component_in_recovery`). A job that recovers a component and then
+  completes still lists the collection before the recovery.
+- `status` says how the collection ended, one of the values below.
+- `failure`, only with `status` `failed` or `not_run`, says why. See the
+  second table below.
+- `id` names the log bundle. It's absent with `not_run`: no bundle was made.
+  RMS keeps the bundle's files on its own host, in the directory
+  `<output_root>/<id>`, with `output_root` from the `[log_collection]`
+  section of
+  [Configuring RMS](../configuration/configuring-rms.md#log_collection). The
+  bundle outlives the job record, so keep the id to find the logs later.
+
+| `status` | Meaning |
+| --- | --- |
+| `complete` | Every requested log was collected. |
+| `incomplete` | The collection ran to its end, and some requested logs are missing, or all. |
+| `failed` | The collection started and didn't run to its end. `failure` says why. |
+| `not_run` | The collection didn't start. `failure` says why. |
+
+| `failure` | Meaning |
+| --- | --- |
+| `timed_out` | The collection stopped at its time limit. The bundle holds what came before. |
+| `cancelled` | The job was cancelled before or while its logs were collected. |
+| `unavailable` | With `not_run`, the node has no usable BMC endpoint or login. With `failed`, the nvdebug executable can't be used. |
+| `interrupted` | RMS stopped while it collected. |
+| `internal` | With `not_run`, RMS failed to prepare the collection. With `failed`, the collector failed. |
+
+This record is a first version, and its shape can change in a later release.
+Treat a key or a value your client doesn't know as a newer one, not as an
+error.
 
 ## Parent and child jobs
 
@@ -107,8 +187,9 @@ the response identifies the parent. RMS derives the parent state from its childr
   failed children.
 - Otherwise the parent keeps running, and its `state_description` shows progress.
 
-Poll the parent. To see each node, call `GetJobStatus` with `include_child_job_states` set to `true`.
-Each child has a `parent_job_id`, and the parent lists its children in `child_job_ids`.
+Poll the parent. To include states for children that RMS still tracks, call
+`GetJobStatus` with `include_child_job_states` set to `true`. Each returned child has a `parent_job_id`,
+and the parent lists its children in `child_job_ids`.
 
 ## Node exclusion
 

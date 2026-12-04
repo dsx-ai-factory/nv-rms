@@ -115,6 +115,12 @@ onie_recovery_timeout_seconds = 900
 # Wait for NVUE to save recovered credentials after boot.
 recovered_credential_save_timeout_seconds = 300
 
+# Longest to wait for NVOS to confirm a replacement admin password during
+# factory-default recovery over the mandatory SSH prompt. Older NVOS builds can
+# stay silent for minutes before committing it; RMS returns as soon as NVOS
+# confirms.
+password_recovery_timeout_seconds = 600
+
 # Delay (seconds) between polls of an in-flight firmware task (must be <= the
 # firmware task timeout). One poll emits one log line, so lower values are
 # noisier.
@@ -190,7 +196,7 @@ terminal_job_ttl_seconds = 86400
 # same inventory_profile attribute used for expected_inventory_profiles
 # above. RMS keeps the table opaque; the node type that binds to it parses
 # the fields it understands (GB200 NVIDIA compute today) and rejects the
-# rest at add_nodes. FW_BMC_0 stays out: expected to be present, but not
+# rest during node construction. FW_BMC_0 stays out: expected to be present, but not
 # bundle-recoverable - it is the transport the recovery runs through.
 # [workflows.recovery_profiles."gb200-compute-variant-a"]
 # presence = ["HGX_FW_BMC_0", "HGX_FW_ERoT_BMC_0"]      # must be back after the AC cycle
@@ -203,6 +209,23 @@ terminal_job_ttl_seconds = 86400
 #     "HGX_FW_GPU_2",
 #     "HGX_FW_GPU_3",
 # ]
+
+[log_collection]
+# Run nvdebug after a failed firmware or switch image job. Off until
+# collection covers the node types it applies to: for now RMS collects from
+# GB200 NVIDIA compute trays, GB200 switch trays, GB200 power shelves and
+# VR NVL72 compute trays only.
+enabled = false
+
+# Absolute path of the nvdebug executable. Required when enabled = true.
+# nvdebug_path = "/opt/nvdebug/nvdebug"
+
+# Absolute directory that holds one directory per log bundle.
+output_root = "/var/lib/rms/log-bundles"
+
+# Seconds one nvdebug run may take before RMS stops it. nvdebug bounds each
+# request, not a whole run. Must be greater than zero.
+timeout_seconds = 600
 
 [logging]
 # Log level / filter directive. When unset, the default `info` level plus

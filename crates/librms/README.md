@@ -8,6 +8,59 @@ and server support for the NVIDIA Rack Management Service (RMS).
 The NVIDIA Rack Management Service provides functionality for managing NVIDIA
 multi-node NVLINK rack-scale hardware.
 
+## Device information
+
+Use `BatchGetNodeDeviceInfo` to query device location metadata for caller-supplied
+nodes. Each request supplies the hardware identity, endpoints, and credentials;
+RMS does not register the supplied nodes. Registered-inventory RPCs
+(`CreateNodes`, `UpdateNode`, `DeleteNode`, `ListRacks`, `ListNodeInventory`,
+`GetNodeDeviceInfo`, and `ListNodeDeviceInfoByNodeType`) are no longer exposed.
+
+## Power and firmware RPC migration
+
+Use the following batch APIs for power control, firmware inventory, and node
+firmware updates with caller-supplied nodes, including a single target:
+
+| Removed RPC | Replacement |
+| --- | --- |
+| `SetPowerState` | `BatchSetPowerState` |
+| `GetPowerState` | `BatchGetPowerState` |
+| `GetNodeFirmwareInventory` | `BatchGetFirmwareInventory` |
+| `GetRackFirmwareInventory` | `BatchGetFirmwareInventory` |
+| `UpdateFirmware` | `BatchUpdateFirmware` |
+| `BatchUpdateFirmwareByNodeType` | `BatchUpdateFirmware` |
+
+Supply each node's identity, endpoints, and credentials in `NodeInfo`. For rack
+inventory queries or updates by node type, the caller supplies the complete
+selected node list. Firmware updates also need targets keyed by node type or
+hardware descriptor. Existing request and response message types remain
+available; the removed RPCs are absent from the service and `RmsApi` trait.
+
+## Firmware job polling
+
+Poll firmware update and firmware-object apply jobs with `GetJobStatus` through
+the generated client or `RmsApi::get_job_status`. The `GetFirmwareJobStatus` RPC,
+its request and response types, and `FirmwareJobState` have been removed.
+
+Read the requested job from `GetJobStatusResponse.job_states`. Its
+`execution_state` uses `JobExecutionState`, and its `error_code` uses `JobError`.
+Set `include_child_job_states` to `true` to also return a parent job's children
+that RMS still tracks. The parent is first in the list.
+Child jobs that are no longer tracked are omitted without failing the request.
+To check whether the child list is complete, compare the returned child job IDs
+with the parent's `child_job_ids`.
+
+An unknown job ID returns gRPC `NOT_FOUND`.
+The test client exposes this API as `job_status <job_id>`.
+
+If the apply response was lost, call `ListActiveJobs` with the rack ID, node ID,
+or both. Set `workflow_type` to `WORKFLOW_TYPE_FIRMWARE_UPDATE` to narrow the
+results to firmware updates. If the job already finished, check `ListJobHistory`
+with the same filters. Pass the matching ID to `GetJobStatus`. For the whole
+batch, set `include_child_job_states` to `true` and use the child's
+`parent_job_id` or the batch parent's own `job_id`. History is retained in
+memory on the RMS instance until eviction or restart.
+
 ## Features
 
 - `client`: generated client APIs plus the TLS, retry, and transport stack.

@@ -1,4 +1,8 @@
 {{- if eq (include "rack-manager.useStandalonePostgres" .) "true" }}
+{{- $auth := .Values.postgres.auth | default dict }}
+{{- if and (not $auth.existingSecret) (not $auth.password) }}
+{{- fail "postgres.auth.password must be set (or postgres.auth.existingSecret supplied) when databaseMode is \"standalone\" and postgres.enabled is true; the standalone database authenticates clients by password" }}
+{{- end }}
 {{- /* Validate the secret keys here only when this StatefulSet consumes a
      configured key (postgres.auth.existingSecret) and neither the api-server
      Deployment nor the drop-database job renders, keeping the fail
@@ -16,7 +20,15 @@ metadata:
 data:
   POSTGRES_DB: {{ .Values.database.name | quote }}
   POSTGRES_USER: {{ .Values.postgres.auth.username | quote }}
-  POSTGRES_HOST_AUTH_METHOD: trust
+  # Password-authenticate every host connection. `trust` accepts any client on
+  # any address without a credential, and the Service below is reachable from
+  # anywhere in the cluster, so this is deliberately not operator-overridable.
+  POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+  # POSTGRES_HOST_AUTH_METHOD only appends `host all all all` to the end of
+  # pg_hba.conf, and the file is first-match-wins, so initdb's own loopback
+  # entries are consulted first. Both initdb defaults are `trust`, which would
+  # leave the socket and `-h 127.0.0.1` open without a credential.
+  POSTGRES_INITDB_ARGS: "--auth-local=scram-sha-256 --auth-host=scram-sha-256"
 ---
 {{- $pgSecret := include "rack-manager.databaseCredentialsSecret" . }}
 {{- /* The StatefulSet bootstrap password keeps the historical POSTGRES_PASSWORD
@@ -78,6 +90,11 @@ spec:
                 configMapKeyRef:
                   name: postgres-config
                   key: POSTGRES_HOST_AUTH_METHOD
+            - name: POSTGRES_INITDB_ARGS
+              valueFrom:
+                configMapKeyRef:
+                  name: postgres-config
+                  key: POSTGRES_INITDB_ARGS
           volumeMounts:
             - name: postgres-storage
               mountPath: /var/lib/postgresql/data

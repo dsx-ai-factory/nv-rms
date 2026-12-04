@@ -97,6 +97,8 @@ navigation:
           path: ../docs/deployment/prerequisites.md
         - page: Kubernetes Deployment with Helm
           path: ../docs/deployment/kubernetes.md
+        - page: Recover from a Migration Checksum Failure
+          path: ../docs/deployment/postgres-migration-checksum-workaround.md
 
     - section: Operations
       icon: bolt
@@ -131,6 +133,8 @@ navigation:
           path: ../docs/release-and-qa-process.md
         - page: Adding Support for New Hardware
           path: ../docs/reference/new-hardware-support.md
+        - page: LP30 Hardware Support Notes
+          path: ../docs/reference/lp30-support.md
         - page: Glossary
           path: ../docs/reference/glossary.md
 

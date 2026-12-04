@@ -1,0 +1,91 @@
+suite: Standalone Postgres client authentication
+templates:
+  - templates/postgres.yaml
+  - templates/postgres-credentials-secret.yaml
+tests:
+  - it: password-authenticates host and local connections
+    set:
+      global.image.tag: test
+      databaseMode: standalone
+      postgres.enabled: true
+      postgres.auth.password: s3cret
+    asserts:
+      - template: templates/postgres.yaml
+        documentSelector:
+          path: kind
+          value: ConfigMap
+        equal:
+          path: data.POSTGRES_HOST_AUTH_METHOD
+          value: scram-sha-256
+      - template: templates/postgres.yaml
+        documentSelector:
+          path: kind
+          value: ConfigMap
+        equal:
+          path: data.POSTGRES_INITDB_ARGS
+          value: "--auth-local=scram-sha-256 --auth-host=scram-sha-256"
+
+  - it: injects both authentication settings into the Postgres container
+    set:
+      global.image.tag: test
+      databaseMode: standalone
+      postgres.enabled: true
+      postgres.auth.password: s3cret
+    asserts:
+      - template: templates/postgres.yaml
+        documentSelector:
+          path: kind
+          value: StatefulSet
+        contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: POSTGRES_HOST_AUTH_METHOD
+            valueFrom:
+              configMapKeyRef:
+                name: postgres-config
+                key: POSTGRES_HOST_AUTH_METHOD
+      - template: templates/postgres.yaml
+        documentSelector:
+          path: kind
+          value: StatefulSet
+        contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: POSTGRES_INITDB_ARGS
+            valueFrom:
+              configMapKeyRef:
+                name: postgres-config
+                key: POSTGRES_INITDB_ARGS
+
+  - it: fails rendering when no credential is configured
+    set:
+      global.image.tag: test
+      databaseMode: standalone
+      postgres.enabled: true
+    asserts:
+      - template: templates/postgres.yaml
+        failedTemplate:
+          errorPattern: postgres\.auth\.password must be set
+
+  - it: accepts an operator-supplied Secret instead of an inline password
+    set:
+      global.image.tag: test
+      databaseMode: standalone
+      postgres.enabled: true
+      postgres.auth.existingSecret: site-postgres-credentials
+    asserts:
+      - template: templates/postgres-credentials-secret.yaml
+        hasDocuments:
+          count: 0
+      - template: templates/postgres.yaml
+        documentSelector:
+          path: kind
+          value: StatefulSet
+        contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: POSTGRES_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: site-postgres-credentials
+                key: POSTGRES_PASSWORD

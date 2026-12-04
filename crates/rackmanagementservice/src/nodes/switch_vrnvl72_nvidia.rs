@@ -35,11 +35,12 @@ use super::switch_gb200_nvidia::{
 };
 use super::{SwitchFirmwareManagement, SwitchSystemImageNode, nvfwupd_adapter};
 use crate::api::grpc::switch_certificate_handlers::SwitchCertificateInstallNode;
+use crate::domain::log_collection::LogCollectionAttempt;
 use crate::domain::node::{
     ExpectedInventoryPolicy, FirmwareActivationMode, FirmwareActivationRequest,
     FirmwareActivationSummary, FirmwareInfo, FirmwareTarget, FirmwareTaskStatus,
-    FirmwareUpdateOptions, FirmwareUpdateOutcome, FirmwareVersionCheckSummary, Node, NodeType,
-    PowerOp, PowerState, PowerTargetType,
+    FirmwareUpdateOptions, FirmwareUpdateOutcome, FirmwareVersionCheckSummary, LogCollector, Node,
+    NodeType, PowerOp, PowerState, PowerTargetType,
 };
 use crate::domain::rack::{EndpointConfig, NodeConfig};
 use crate::transport::redfish_client::RedfishClient;
@@ -125,6 +126,10 @@ impl Node for SwitchVrnvl72Nvidia {
         self.inner.expected_inventory_policy()
     }
 
+    async fn collect_logs(&self, collector: &dyn LogCollector) -> LogCollectionAttempt {
+        self.inner.collect_logs(collector).await
+    }
+
     async fn get_power_state(&self) -> Result<PowerState> {
         // Require the BMC before entering the shared path: no NVUE fallback on VR.
         self.require_bmc_connection()?;
@@ -148,6 +153,36 @@ impl Node for SwitchVrnvl72Nvidia {
             .into_iter()
             .map(nvfwupd_adapter::to_firmware_info)
             .collect())
+    }
+
+    async fn compare_firmware_packages(
+        &self,
+        firmware_files: &[String],
+    ) -> Result<crate::domain::node::FirmwareVersionCheckSummary> {
+        let _op_guard = self.inner.op_lock.lock().await;
+        let (workflow, target) = self.bmc_workflow()?;
+        let summary = workflow
+            .verify_firmware_versions(
+                target,
+                nvfwupd::workflow::FirmwareVersionCheckRequest {
+                    firmware_files: firmware_files.to_vec(),
+                },
+            )
+            .await
+            .map_err(nvfwupd_adapter::map_error)?;
+        Ok(nvfwupd_adapter::map_version_check_summary(summary))
+    }
+
+    async fn compare_firmware_metadata(
+        &self,
+        metadata: &[crate::domain::node::FirmwareVersionMetadata],
+    ) -> Result<Vec<crate::domain::node::FirmwareMetadataComparison>> {
+        let _op_guard = self.inner.op_lock.lock().await;
+        let (workflow, target) = self.bmc_workflow()?;
+        workflow
+            .compare_firmware_metadata(target, metadata)
+            .await
+            .map_err(nvfwupd_adapter::map_error)
     }
 
     async fn verify_firmware_package_versions(

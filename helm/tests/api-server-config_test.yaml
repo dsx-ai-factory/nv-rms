@@ -204,6 +204,7 @@ tests:
       apiServer.firmwareTaskTimeoutSeconds: 7200
       apiServer.onieRecoveryTimeoutSeconds: 1200
       apiServer.recoveredCredentialSaveTimeoutSeconds: 420
+      apiServer.passwordRecoveryTimeoutSeconds: 900
       apiServer.firmwareTaskPollIntervalSeconds: 45
       apiServer.firmwareTaskTransientErrorTimeoutSeconds: 300
       apiServer.computePowerOnTimeoutSeconds: 90
@@ -233,6 +234,9 @@ tests:
       - matchRegex:
           path: data["config.toml"]
           pattern: "recovered_credential_save_timeout_seconds = 420"
+      - matchRegex:
+          path: data["config.toml"]
+          pattern: "password_recovery_timeout_seconds = 900"
       - matchRegex:
           path: data["config.toml"]
           pattern: "firmware_task_poll_interval_seconds = 45"
@@ -339,6 +343,14 @@ tests:
       - matchRegex:
           path: data["config.toml"]
           pattern: 'sampling_ratio = [1-9]\.[0-9]+e-0[78]'
+
+  - it: refuses log collection on without an nvdebug path
+    set:
+      global.image.tag: test
+      apiServer.logCollection.enabled: true
+    asserts:
+      - failedTemplate:
+          errorMessage: apiServer.logCollection.nvdebugPath must be set when apiServer.logCollection.enabled is true
 
   - it: rejects a tracing batch larger than its queue
     set:

@@ -172,11 +172,12 @@ runtime concepts:
 - `FirmwareUpdateStage`: an ordered group of targets with one activation
   boundary.
 - `FirmwareTargetPlan`: defines component selectors, artifact matching,
-  Redfish targeting, and default selection.
+  Redfish targeting, default selection, and an optional host-power prerequisite.
 - `FirmwareTargetResolution`: selected profile target ID and typed destination,
   carried alongside the logical component and package through execution.
 - `ExecutableFirmwareStage`: resolved targets, optional activation action, and
-  optional verification policy. Execution does not reinterpret profile policy.
+  optional verification policy, plus the host-power prerequisite of selected
+  targets. Execution does not reinterpret profile policy.
 - `RedfishPath`: a validated plain same-origin path shared by firmware and power
   configuration; strings are rendered at adapter boundaries.
 - `PollPolicy` and `VerificationPolicy`: bounded timing and retry values.
@@ -212,7 +213,7 @@ a new `NodeRuntimeConfig` variant, validation, and a concrete node implementatio
 | `firmware.power_on` | Optional. Bounds the tray power-on that opens an update: wait for `On` and read interval. Will override the `[workflows]` `compute_power_on_*` keys for jobs that use the profile while it is enabled, once the power-on step lands. |
 | `firmware.verification` | Enables and bounds post-activation inventory checks. |
 | `firmware.targets` | Defines artifact matching, component selection, Redfish targets, and stage membership. |
-| `firmware.activation` | Selects a registered activation strategy used at configured stage boundaries. |
+| `firmware.activation` | Selects the stage-level activation strategy for profiles without target-level requirements. |
 
 Each target contains the following policy:
 
@@ -347,8 +348,8 @@ The stage number is declarative ordering data:
 1. The planner visits configured targets in YAML order within each stage.
 1. Empty stages are omitted from a particular job.
 1. Targets in the selected stage run sequentially.
-1. If the API request enables activation and the stage has
-   `activate_after_stage: true`, RMS runs the configured activation strategy
+1. For stage-level profiles, if the API request enables activation and the stage
+   has `activate_after_stage: true`, RMS runs the configured activation strategy
    after at least one target in that stage was applied.
 1. RMS then performs the stage's resolved verification before continuing to
    the next stage.
@@ -374,6 +375,28 @@ For each selected stage, the job runner:
 1. Runs activation at a selected stage boundary.
 1. Runs installed-version verification according to the resolved stage policy.
 1. Continues to the next stage or fails the job with a phase-specific result.
+
+Installed-version verification can exclude written targets whose activation is
+still pending. Before the node derives its verdict, the executor removes their
+inventory members from the verification copies of the other targets: a multipart
+destination loses only pending members, and when a pending destination is opaque,
+only explicit inventory members remain. A node can name the member that a pending
+target without a destination updates, through `Node::implicit_firmware_inventory`;
+Dell GB200 names the BMC inventory member for its host BMC upload, so that member is
+excluded rather than treated as opaque. The remaining copies carry the
+pending members in `FirmwareTargetResolution::post_activation_excluded_inventory`,
+which compute nodes pass to NVFWUPD so that package-wide comparisons skip them
+and explicit pending targets appear as unverified rows. When scoping removes a
+target or destination, the check reports `status: unverified` with a
+`coverage_note`. An inventory URI that cannot be resolved to the BMC is reported
+unverified rather than compared, and does not count as pending. NVFWUPD sets
+`verification_deferred` only when every parsed package's missing evidence comes
+from excluded members, no active target lacks comparable evidence, and every
+active component's identity was read. Readiness checks still run when only
+pending targets remain. Without pending targets, the verification scope is
+unchanged. Two identity corrections apply to every check: inventory paths match
+with or without a trailing slash, and a blank SMA SKU falls back to the related
+chassis.
 
 Per-node firmware jobs capture configuration provenance before asynchronous
 execution or artifact preparation. Terminal results retain the configuration
@@ -422,7 +445,9 @@ The profile compiler validates `driver.redfish.power` into request-local
 `ComputePowerPaths`. The concrete compute node uses host-state and reset paths
 for direct power requests; its NVFWUPD context carries the host-state/reset,
 auxiliary-cycle, and readiness paths into activation and recovery polling.
-The NVFWUPD adapter does not receive the direct-only BMC/HMC reset paths.
+For an observed Manager reset, the node binds the Manager resource and maps
+`bmc_reset_path` to the workflow reset action; otherwise that path, like
+`hmc_reset_path`, applies only to direct power requests.
 GB200 pre-update host readiness, post-activation readiness, Flint discovery
 recovery, and OOB recovery pushes and power blocks all use the configured
 workflow context. OOB recovery rosters remain separately configured through
@@ -451,6 +476,31 @@ See [compute power paths](../../hardware-profiles/README.md#compute-power-paths)
 for the six fields and an example. All seven compute profiles retain discovery
 by default; configurable paths do not qualify a new platform or recovery sequence.
 
+### Target activation requirements
+
+Target-level `activation_requirements` reuse `ActivationStrategy`, whose declaration
+order is the execution order. A profile declares requirements on every target or keeps
+stage-level activation throughout. Lists must be nonempty and duplicate-free. Planning
+validates target membership, combines only selected requirements, and orders BMC reset
+before full compute and host cycles. It does not infer parent selections. Job planning
+rejects requirements on targets that a raw Flint or LINKX request matches before recovery
+or firmware writes. See the [profile schema](../../hardware-profiles/README.md#target-activation-requirements).
+
+At enabled boundaries, execution combines the requirements of confirmed writes only;
+skips do not trigger resets. `bmc_reset` and `system_power_cycle` map to
+`FirmwareActivationMode::ResourceReset`, which binds the Manager or ComputerSystem to the
+shared single-reset workflow with scoped configured paths. `full_compute_power_cycle`
+keeps the existing full activation sequence.
+
+`external_ac_cycle` remains operator work and maps to no activation mode. The executor
+records each confirmed write that requires it through `on_confirmed_write` and attaches
+the pending targets and instructions to the job before its next await. A copy kept in the
+job registry lets a forced shutdown seal include them. Those targets are passed to
+post-activation verification as pending. Automatic work can complete with result status
+`pending_activation` and `activated: false`; failure remains failure. Batch parents
+aggregate the pending targets from completed and failed children. RMS does not persist an
+activation ledger, infer OS readiness, or prevent a subsequent upload.
+
 ## Validation and safety
 
 Version 1 rejects profiles that violate any of these implemented rules:
@@ -464,7 +514,9 @@ Version 1 rejects profiles that violate any of these implemented rules:
 - non-compute node types, which version 1 does not support;
 - empty target lists or stage number zero;
 - inconsistent activation flags within one stage;
-- activation boundaries without an activation strategy;
+- activation boundaries without a stage strategy or complete target requirements;
+- empty, duplicate, unknown, or partially declared target activation requirements, and
+  stage strategies other than `full_compute_power_cycle`;
 - empty or malformed Redfish resource identifiers;
 - power paths or firmware destinations outside `/redfish/v1`,
   with URLs, escapes (including encoded traversal), whitespace, backslashes,

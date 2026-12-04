@@ -11,6 +11,7 @@ use crate::api::grpc::scaleupfabricmanager_handlers::handlers_v2::reconciliation
     WiremockHttpsProxy, insecure_fabric_service, non_loopback_local_ip, vrnvl72_switch,
 };
 
+use nvue_client::interface::InterfaceCollection;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 

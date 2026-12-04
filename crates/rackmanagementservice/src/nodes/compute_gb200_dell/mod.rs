@@ -23,9 +23,12 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use crate::domain::firmware_target::FirmwareDestination;
+use crate::domain::redfish_path::RedfishPath;
 
 use async_trait::async_trait;
 
+use crate::api::grpc::firmware_task_util::terminal_firmware_task_error;
+use crate::domain::log_collection::LogCollectionAttempt;
 use crate::domain::node::*;
 use crate::domain::rack::NodeConfig;
 use crate::nodes::compute_gb200_nvidia::NvidiaGb200Compute;
@@ -51,6 +54,8 @@ struct PendingUpdate {
     task_id: Option<String>,
     original_force: bool,
     terminal: bool,
+    /// Restore attempts deferred by successful terminal polls; cleanup retries this many.
+    deferred_terminal_restores: u8,
     /// Consecutive cleanup attempts that could not read the device task.
     unreadable_polls: u8,
     /// When the current run of failed task reads began.
@@ -143,7 +148,12 @@ impl DellGb200Compute {
 
     /// Called with pending_update locked, including after preparation errors.
     /// Keep the saved value on failure so cleanup can be retried.
-    async fn restore_force_update(&self, pending: &mut Option<PendingUpdate>) -> Result<()> {
+    /// A completed task read here is passed to `observer` before the setting is restored.
+    async fn restore_force_update(
+        &self,
+        pending: &mut Option<PendingUpdate>,
+        mut observer: Option<FirmwareTaskObserver<'_>>,
+    ) -> Result<()> {
         let Some(update) = pending.as_mut() else {
             return Ok(());
         };
@@ -153,6 +163,12 @@ impl DellGb200Compute {
             {
                 match self.inner.poll_firmware_task(task_id).await {
                     Ok(status) => {
+                        if status.completed
+                            && let Some(observer) = observer.take()
+                        {
+                            observer(&status);
+                        }
+
                         update.unreadable_polls = 0;
                         update.unreadable_since = None;
                         update.terminal = status.completed;
@@ -293,18 +309,84 @@ impl DellGb200Compute {
     }
 }
 
+impl DellGb200Compute {
+    /// Read the task and mark the pending update terminal once it completes.
+    ///
+    /// A failed task confirms no write, so ForceUpdate is restored while the BMC
+    /// still answers. With `defer_restore`, a successful terminal read leaves
+    /// restoration to `finish` so the caller can record the write first.
+    async fn poll_task(&self, task_id: &str, defer_restore: bool) -> Result<FirmwareTaskStatus> {
+        let mut pending = self.pending_update.lock().await;
+        let status = self.inner.poll_firmware_task(task_id).await?;
+
+        let Some(update) = pending
+            .as_mut()
+            .filter(|update| status.completed && update.task_id.as_deref() == Some(task_id))
+        else {
+            return Ok(status);
+        };
+
+        update.terminal = true;
+
+        let failed = terminal_firmware_task_error("firmware task", task_id, &status).is_some();
+
+        if defer_restore && !failed {
+            update.deferred_terminal_restores = update.deferred_terminal_restores.saturating_add(1);
+        } else if let Err(error) = self.restore_force_update(&mut pending, None).await {
+            // finish() retries and reports a failed restore; the task result stays authoritative.
+            tracing::warn!(
+                node = self.id(),
+                task_id,
+                error = %error.message,
+                "Dell ForceUpdate restore failed after task completion; cleanup will retry"
+            );
+        }
+
+        Ok(status)
+    }
+}
+
 #[async_trait]
 impl FirmwareTaskCleanup for DellGb200Compute {
-    async fn finish(&self, task_id: &str) -> Result<()> {
+    async fn poll_before_cleanup(&self, task_id: &str) -> Result<FirmwareTaskStatus> {
+        self.poll_task(task_id, true).await
+    }
+
+    async fn finish(
+        &self,
+        task_id: &str,
+        observer: Option<FirmwareTaskObserver<'_>>,
+    ) -> Result<()> {
         let mut pending = self.pending_update.lock().await;
-        if pending
-            .as_ref()
-            .and_then(|update| update.task_id.as_deref())
-            != Some(task_id)
-        {
+
+        let Some(update) = pending
+            .as_mut()
+            .filter(|update| update.task_id.as_deref() == Some(task_id))
+        else {
             return Ok(());
+        };
+
+        // Retry once for each restore that a terminal poll deferred to cleanup.
+        let retries = std::mem::take(&mut update.deferred_terminal_restores);
+
+        let mut restored = self.restore_force_update(&mut pending, observer).await;
+
+        for _ in 0..retries {
+            let Err(error) = &restored else {
+                break;
+            };
+
+            tracing::warn!(
+                node = self.id(),
+                task_id,
+                error = %error.message,
+                "Dell ForceUpdate restore failed after task completion; retrying cleanup"
+            );
+
+            restored = self.restore_force_update(&mut pending, None).await;
         }
-        self.restore_force_update(&mut pending).await
+
+        restored
     }
 }
 
@@ -335,8 +417,16 @@ impl Node for DellGb200Compute {
         self.inner.expected_inventory_policy()
     }
 
+    async fn collect_logs(&self, collector: &dyn LogCollector) -> LogCollectionAttempt {
+        self.inner.collect_logs(collector).await
+    }
+
     fn firmware_task_cleanup(&self) -> Option<&dyn FirmwareTaskCleanup> {
         Some(self)
+    }
+
+    fn implicit_firmware_inventory(&self, target: &FirmwareTarget) -> Option<RedfishPath> {
+        implicit_host_bmc_inventory(target)
     }
 
     async fn get_power_state(&self) -> Result<PowerState> {
@@ -349,6 +439,20 @@ impl Node for DellGb200Compute {
 
     async fn get_firmware_inventory(&self) -> Result<Vec<FirmwareInfo>> {
         self.inner.get_firmware_inventory().await
+    }
+
+    async fn compare_firmware_packages(
+        &self,
+        firmware_files: &[String],
+    ) -> Result<crate::domain::node::FirmwareVersionCheckSummary> {
+        self.inner.compare_firmware_packages(firmware_files).await
+    }
+
+    async fn compare_firmware_metadata(
+        &self,
+        metadata: &[crate::domain::node::FirmwareVersionMetadata],
+    ) -> Result<Vec<crate::domain::node::FirmwareMetadataComparison>> {
+        self.inner.compare_firmware_metadata(metadata).await
     }
 
     async fn verify_firmware_package_versions(
@@ -370,9 +474,16 @@ impl Node for DellGb200Compute {
                 .inner
                 .verify_firmware_package_versions(&packages)
                 .await?;
+
             // NVFWUPD permits opaque compute images and can return matched=true
-            // with no evidence. Dell activation must not report those as verified.
-            check.matched &= check.details["status"] == "matched"
+            // with no evidence. Dell activation must not report those as verified,
+            // unless every gap belongs to a member awaiting its external AC cycle.
+            let status = check.details.get("status").and_then(Value::as_str);
+
+            let deferred = status == Some("unverified")
+                && check.details.get("verification_deferred") == Some(&Value::Bool(true));
+
+            check.matched &= (status == Some("matched") || deferred)
                 && check.details["package_parse_errors"]
                     .as_array()
                     .is_some_and(Vec::is_empty);
@@ -398,11 +509,25 @@ impl Node for DellGb200Compute {
             }
             checks.push(check);
         }
+
         let matched = !checks.is_empty() && checks.iter().all(|check| check.matched);
+
+        // A matched check can still defer members awaiting their external AC cycle.
+        let status = if !matched {
+            "mismatch"
+        } else if checks
+            .iter()
+            .any(|check| check.details.get("status").and_then(Value::as_str) == Some("unverified"))
+        {
+            "unverified"
+        } else {
+            "matched"
+        };
+
         Ok(FirmwareVersionCheckSummary {
             matched,
             details: json!({
-                "status": if matched { "matched" } else { "mismatch" },
+                "status": status,
                 "checks": checks.into_iter().map(|check| check.details).collect::<Vec<_>>(),
             }),
         })
@@ -440,7 +565,8 @@ impl Node for DellGb200Compute {
         // Serialize changes to the device-wide setting across uploads and task
         // cleanup. A prior task must finish before another upload can change it.
         let mut pending = self.pending_update.lock().await;
-        self.restore_force_update(&mut pending).await?;
+        self.restore_force_update(&mut pending, None).await?;
+
         if !reflash && is_host_bmc(&target) {
             let inventory = self.version_inventory().await?;
             if inventory_version_check(std::slice::from_ref(&target), &inventory)?.matched {
@@ -479,6 +605,7 @@ impl Node for DellGb200Compute {
                     task_id: None,
                     original_force,
                     terminal: false,
+                    deferred_terminal_restores: 0,
                     unreadable_polls: 0,
                     unreadable_since: None,
                 });
@@ -500,7 +627,8 @@ impl Node for DellGb200Compute {
             }
             return outcome;
         }
-        match (outcome, self.restore_force_update(&mut pending).await) {
+
+        match (outcome, self.restore_force_update(&mut pending, None).await) {
             (outcome, Ok(())) => outcome,
             (Ok(_), Err(error)) => Err(error),
             (Err(error), Err(cleanup_error)) => Err(RmsError::new(
@@ -529,24 +657,7 @@ impl Node for DellGb200Compute {
     }
 
     async fn poll_firmware_task(&self, task_id: &str) -> Result<FirmwareTaskStatus> {
-        let mut pending = self.pending_update.lock().await;
-        let status = self.inner.poll_firmware_task(task_id).await?;
-        if status.completed
-            && let Some(update) = pending.as_mut()
-            && update.task_id.as_deref() == Some(task_id)
-        {
-            update.terminal = true;
-            // finish() retries and reports a failed restore; the task result stays authoritative.
-            if let Err(error) = self.restore_force_update(&mut pending).await {
-                tracing::warn!(
-                    node = self.id(),
-                    task_id,
-                    error = %error.message,
-                    "Dell ForceUpdate restore failed after task completion; cleanup will retry"
-                );
-            }
-        }
-        Ok(status)
+        self.poll_task(task_id, false).await
     }
 
     async fn activate_firmware_with(
@@ -574,6 +685,25 @@ fn is_host_bmc(target: &FirmwareTarget) -> bool {
             .and_then(|parameters| parameters.get("ImageType"))
             .and_then(serde_json::Value::as_str)
             .is_some_and(|image_type| image_type.eq_ignore_ascii_case("BMC"))
+}
+
+/// A host BMC upload without a destination updates the BMC inventory member.
+fn implicit_host_bmc_inventory(target: &FirmwareTarget) -> Option<RedfishPath> {
+    let explicit =
+        target
+            .resolution
+            .as_ref()
+            .is_some_and(|resolution| match &resolution.destination {
+                FirmwareDestination::Redfish(_) => true,
+                FirmwareDestination::Multipart(paths) => !paths.is_empty(),
+                FirmwareDestination::DriverDefault => false,
+            });
+
+    if explicit || !is_host_bmc(target) {
+        return None;
+    }
+
+    HOST_BMC_INVENTORY.parse().ok()
 }
 
 /// A manifest version can directly verify explicit firmware-inventory targets
@@ -676,6 +806,8 @@ fn inventory_version_check(
     // When a stage contains several BMC images, the last image supplies the
     // final expected version at each inventory path; all images still upload.
     let mut expected = BTreeMap::new();
+    let mut deferred = false;
+
     for target in targets {
         let version = if is_host_bmc(target) {
             expected_bmc_version(target)?
@@ -699,7 +831,25 @@ fn inventory_version_check(
             }
             _ => vec![HOST_BMC_INVENTORY],
         };
+
+        // A member awaiting its external AC cycle still runs its previous firmware.
+        let excluded = target
+            .resolution
+            .as_ref()
+            .map(|resolution| &resolution.post_activation_excluded_inventory);
+
         for path in paths {
+            if excluded.is_some_and(|excluded| {
+                excluded.iter().any(|pending| {
+                    pending
+                        .trim_end_matches('/')
+                        .eq_ignore_ascii_case(path.trim_end_matches('/'))
+                })
+            }) {
+                deferred = true;
+                continue;
+            }
+
             expected.insert(path, version.clone());
         }
     }
@@ -720,14 +870,24 @@ fn inventory_version_check(
             })
         })
         .collect();
-    let matched = !components.is_empty()
+
+    let matched = (deferred || !components.is_empty())
         && components
             .iter()
             .all(|component| component["status"] == "matched");
+
+    let status = if !matched {
+        "mismatch"
+    } else if deferred {
+        "unverified"
+    } else {
+        "matched"
+    };
+
     Ok(FirmwareVersionCheckSummary {
         matched,
         details: json!({
-            "status": if matched { "matched" } else { "mismatch" },
+            "status": status,
             "verification": "dell_manifest_or_filename_version",
             "components": components,
         }),

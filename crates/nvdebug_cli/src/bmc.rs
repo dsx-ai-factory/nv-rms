@@ -18,6 +18,7 @@
 
 use std::fmt;
 use std::net::IpAddr;
+use std::num::NonZeroU16;
 use std::str::FromStr;
 
 use rustls_pki_types::DnsName;
@@ -29,19 +30,19 @@ use crate::Error;
 /// of this name would be read as defaults, not as a device.
 pub const DUT_DEFAULTS_KEY: &str = "DUT_Defaults";
 
-/// Where a BMC is: an IP address or a DNS name. nvdebug resolves a name
-/// itself when it connects.
+/// Where a device's service is: an IP address or a DNS name. nvdebug
+/// resolves a name itself when it connects.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BmcHost {
+pub enum Host {
     Ip(IpAddr),
     Name(DnsName<'static>),
 }
 
-impl BmcHost {
+impl Host {
     /// An IP address, or else a DNS name: dot-separated labels of letters,
     /// digits, `-` and `_`, the last label not all digits. Brackets, a port,
     /// a user and a path are refused, and so is an IPv6 zone id: a zone
-    /// names an interface of the caller's own host, and RMS reaches BMCs
+    /// names an interface of the caller's own host, and RMS reaches devices
     /// over routable addresses.
     pub fn parse(text: &str) -> Result<Self, Error> {
         if let Ok(ip) = text.parse::<IpAddr>() {
@@ -51,13 +52,13 @@ impl BmcHost {
         DnsName::try_from(text.to_owned())
             .map(Self::Name)
             .map_err(Error::invalid(
-                "bmc host",
+                "host",
                 "expected an IP address or a DNS name",
             ))
     }
 }
 
-impl FromStr for BmcHost {
+impl FromStr for Host {
     type Err = Error;
 
     fn from_str(text: &str) -> Result<Self, Error> {
@@ -65,7 +66,7 @@ impl FromStr for BmcHost {
     }
 }
 
-impl fmt::Display for BmcHost {
+impl fmt::Display for Host {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Ip(ip) => ip.fmt(f),
@@ -74,38 +75,80 @@ impl fmt::Display for BmcHost {
     }
 }
 
-/// How nvdebug reaches one device: the BMC's address and a Redfish login.
+/// How nvdebug checks the BMC's TLS certificate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BmcTls {
+    /// Verify the certificate against the trust store of the host nvdebug
+    /// runs on. nvdebug makes the check, and how it matches the BMC's name
+    /// or address to the certificate is nvdebug's.
+    SystemCa,
+
+    /// Accept any certificate.
+    Insecure,
+}
+
+impl BmcTls {
+    pub(crate) const fn dut_value(self) -> &'static str {
+        match self {
+            Self::SystemCa => "system_ca",
+            Self::Insecure => "insecure",
+        }
+    }
+
+    pub(crate) const fn verifies(self) -> bool {
+        match self {
+            Self::SystemCa => true,
+            Self::Insecure => false,
+        }
+    }
+}
+
+/// A login on one of a device's services: the address, the port, a user and
+/// a password. A BMC's Redfish service takes one, and so does a host's SSH.
 #[derive(Debug, Clone)]
-pub struct Bmc {
-    host: BmcHost,
+pub struct Login {
+    host: Host,
+    port: NonZeroU16,
     user: String,
     password: SecretString,
 }
 
-impl Bmc {
-    pub fn new(host: BmcHost, user: String, password: SecretString) -> Result<Self, Error> {
+impl Login {
+    /// `port` has no default here: nvdebug's own defaults (443 for Redfish,
+    /// 22 for SSH) would reach a service on another port without a word.
+    pub fn new(
+        host: Host,
+        port: NonZeroU16,
+        user: String,
+        password: SecretString,
+    ) -> Result<Self, Error> {
         if user.is_empty() {
             return Err(Error::new_invalid(
-                "bmc user",
+                "login user",
                 "expected a non-empty username",
             ));
         }
         if password.expose_secret().is_empty() {
             return Err(Error::new_invalid(
-                "bmc password",
+                "login password",
                 "expected a non-empty password",
             ));
         }
 
         Ok(Self {
             host,
+            port,
             user,
             password,
         })
     }
 
-    pub(crate) fn host(&self) -> &BmcHost {
+    pub(crate) fn host(&self) -> &Host {
         &self.host
+    }
+
+    pub(crate) fn port(&self) -> NonZeroU16 {
+        self.port
     }
 
     pub(crate) fn user(&self) -> &str {
@@ -114,5 +157,50 @@ impl Bmc {
 
     pub(crate) fn password(&self) -> &SecretString {
         &self.password
+    }
+}
+
+/// How nvdebug reaches one device: a Redfish login on its BMC, and how it
+/// checks the BMC's certificate.
+#[derive(Debug, Clone)]
+pub struct Bmc {
+    login: Login,
+    tls: BmcTls,
+}
+
+impl Bmc {
+    /// `tls` has no default here: nvdebug's own default accepts any
+    /// certificate.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::num::NonZeroU16;
+    ///
+    /// use nvdebug_cli::{Bmc, BmcTls, Host, Login};
+    /// use secrecy::SecretString;
+    ///
+    /// const REDFISH: NonZeroU16 = NonZeroU16::new(443).unwrap();
+    ///
+    /// let login = Login::new(
+    ///     Host::parse("bmc-07.example.com")?,
+    ///     REDFISH,
+    ///     "admin".to_owned(),
+    ///     SecretString::from("password"),
+    /// )?;
+    /// // Verify the BMC's certificate. `BmcTls::Insecure` accepts any.
+    /// let bmc = Bmc::new(login, BmcTls::SystemCa);
+    /// # Ok::<(), nvdebug_cli::Error>(())
+    /// ```
+    pub fn new(login: Login, tls: BmcTls) -> Self {
+        Self { login, tls }
+    }
+
+    pub(crate) fn login(&self) -> &Login {
+        &self.login
+    }
+
+    pub(crate) fn tls(&self) -> BmcTls {
+        self.tls
     }
 }

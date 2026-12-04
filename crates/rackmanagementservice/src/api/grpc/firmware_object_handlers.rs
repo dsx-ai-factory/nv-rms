@@ -43,8 +43,9 @@ use crate::api::grpc::switch_image_handlers::{
 };
 use crate::domain::firmware_manifest::{self as manifest, FirmwareManifest};
 use crate::domain::node::{
-    ExpectedInventoryPolicy, FirmwareInfo, Node, NodeKind, NodeType, RecoveryBundles,
-    RecoveryProfile,
+    ExpectedInventoryPolicy, FirmwareMetadataComparison,
+    FirmwareVersionMetadata as FirmwareManifestExpectation, Node, NodeKind, NodeType,
+    RecoveryBundles, RecoveryProfile,
 };
 use crate::domain::rack::NodeConfig;
 use crate::nodes::NodeInstance;
@@ -63,8 +64,11 @@ use crate::utilities::error::RmsError;
 use librms::protos::rack_manager as rm;
 
 mod artifacts;
+mod comparison_packages;
+mod comparison_selection;
 mod metadata;
 mod plan;
+mod pldm_comparison;
 mod profile;
 mod workflow;
 
@@ -77,17 +81,12 @@ const COMPUTE_LOOKUP_KEY: &str = "Compute Node";
 const SWITCH_LOOKUP_KEY: &str = "Switch Tray";
 const POWER_SHELF_LOOKUP_KEY: &str = "Power Shelf";
 const FIRMWARE_MANIFEST_COMPARE_CONCURRENCY: usize = 8;
+/// Maximum UTF-8 byte length of the RPC error summary, including its truncation marker.
+const FIRMWARE_OBJECT_ERROR_SUMMARY_MAX_BYTES: usize = 4 * 1024;
+
 /// The compute OOB recovery flow pushes HMC packages: the regular bundle and
 /// the recovery package both come from the manifest's HMC component.
 const RECOVERY_BUNDLE_COMPONENT: &str = "HMC";
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FirmwareManifestExpectation {
-    component: String,
-    version: String,
-    target: String,
-    sku_id: String,
-}
 
 type FirmwareComparisonOutcome = (
     usize,
@@ -100,6 +99,8 @@ struct PreparedFirmwareComparison {
     node_id: String,
     node: Arc<NodeInstance>,
     expectations: Vec<FirmwareManifestExpectation>,
+    gpu_resolution_errors: HashMap<String, String>,
+    selectors: Vec<comparison_selection::Selector>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +108,7 @@ enum DeviceType {
     ComputeGb200Nvidia,
     ComputeGb300Nvidia,
     ComputeVrnvl72Nvidia,
+    ComputeLp30Nvidia,
     SwitchGb200Nvidia,
     SwitchGb300Nvidia,
     SwitchVrnvl72Nvidia,
@@ -153,6 +155,11 @@ fn prepare_firmware_comparisons(
                 continue;
             }
         };
+        let (selection, selectors) = comparison_selection::resolve(
+            node_type,
+            selection,
+            profiles.resolve_request(node_type),
+        );
         let expectations = match plan::expectations_with_profile(
             manifest,
             node_type,
@@ -172,6 +179,8 @@ fn prepare_firmware_comparisons(
                 node_id,
                 node,
                 expectations,
+                gpu_resolution_errors: HashMap::new(),
+                selectors,
             }),
             Err(error) => outcomes.push((index, node_id, Err(error.message))),
         }
@@ -258,17 +267,62 @@ fn build_firmware_comparison_response(
 }
 
 impl RackManagerServiceImpl {
+    async fn comparison_manifest(
+        &self,
+        config_json: &str,
+        object_id: &str,
+    ) -> std::result::Result<(FirmwareManifest, String, Option<artifacts::ComparisonCache>), Status>
+    {
+        match (config_json.trim().is_empty(), object_id.trim().is_empty()) {
+            (false, true) => {
+                let manifest: FirmwareManifest = config_json.parse().map_err(|error| {
+                    Status::invalid_argument(format!("invalid config_json: {error}"))
+                })?;
+                let id = firmware_object_id_from_manifest(&manifest)
+                    .map_err(Status::invalid_argument)?;
+                Ok((manifest, id, None))
+            }
+            (true, false) => {
+                validate_firmware_object_id(object_id).map_err(Status::invalid_argument)?;
+                let object = self
+                    .backends
+                    .firmware_objects
+                    .find_by_id(object_id)
+                    .await
+                    .map_err(status_from_rms_error)?;
+                let manifest = FirmwareManifest::try_from(&object.config)
+                    .map_err(|error| Status::failed_precondition(error.to_string()))?;
+                let cache = Some(artifacts::ComparisonCache {
+                    root: firmware_object_cache_dir(&self.firmware_dir, &object.id),
+                    ready_artifacts: workflow::load_stored(&object)
+                        .map(|(_, catalog)| catalog.ready_artifacts)
+                        .unwrap_or_default(),
+                });
+                Ok((manifest, object.id, cache))
+            }
+            _ => Err(Status::invalid_argument(
+                "provide exactly one of config_json or object_id",
+            )),
+        }
+    }
+
     pub(crate) async fn handle_compare_firmware_object(
         &self,
         req: Request<rm::CompareFirmwareObjectRequest>,
     ) -> std::result::Result<Response<rm::CompareFirmwareObjectResponse>, Status> {
         let request = req.into_inner();
-        let manifest: FirmwareManifest = request
-            .config_json
-            .parse()
-            .map_err(|error| Status::invalid_argument(format!("invalid config_json: {error}")))?;
-        let object_id =
-            firmware_object_id_from_manifest(&manifest).map_err(Status::invalid_argument)?;
+        let (manifest, object_id, stored_cache) = self
+            .comparison_manifest(&request.config_json, &request.object_id)
+            .await?;
+        if request
+            .inventory_components
+            .iter()
+            .any(|selector| selector.trim().is_empty())
+        {
+            return Err(Status::invalid_argument(
+                "inventory_components must not contain empty selectors",
+            ));
+        }
         let firmware_type = plan::resolve_channel(&manifest, &request.firmware_type)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         let component_filters = resolve_component_filter_selectors(
@@ -278,7 +332,7 @@ impl RackManagerServiceImpl {
         .map_err(|error| Status::invalid_argument(error.to_string()))?;
         let nodes = request.nodes.map(|nodes| nodes.nodes).unwrap_or_default();
         let total_nodes = nodes.len();
-        let (mut outcomes, ready) = prepare_firmware_comparisons(
+        let (mut outcomes, mut ready) = prepare_firmware_comparisons(
             &nodes,
             &manifest,
             &component_filters,
@@ -286,7 +340,16 @@ impl RackManagerServiceImpl {
             &self.hardware_profiles,
             self.insecure_bmc,
         );
-        let fetched = self.fetch_firmware_comparison_outcomes(ready).await;
+        self.resolve_comparison_gpu_packages(
+            &mut ready,
+            &manifest,
+            &firmware_type,
+            stored_cache.as_ref(),
+        )
+        .await;
+        let fetched = self
+            .fetch_firmware_comparison_outcomes(ready, &request.inventory_components)
+            .await;
         outcomes.extend(fetched);
         Ok(Response::new(build_firmware_comparison_response(
             object_id,
@@ -298,6 +361,7 @@ impl RackManagerServiceImpl {
     async fn fetch_firmware_comparison_outcomes(
         &self,
         ready: Vec<PreparedFirmwareComparison>,
+        inventory_components: &[String],
     ) -> Vec<FirmwareComparisonOutcome> {
         futures::stream::iter(ready.into_iter().map(|prepared| async move {
             let comparison = async {
@@ -306,17 +370,62 @@ impl RackManagerServiceImpl {
                         .await
                         .map_err(|error| error.message)?;
                 }
-                let inventory = prepared
+                let mut comparisons = prepared
                     .node
-                    .get_firmware_inventory()
+                    .compare_firmware_metadata(&prepared.expectations)
                     .await
                     .map_err(|error| error.message)?;
-                Ok(compare_firmware_object_for_node(
-                    prepared.node_id.clone(),
-                    prepared.node.node_type(),
-                    &prepared.expectations,
-                    &inventory,
-                ))
+                for row in &mut comparisons {
+                    if row.metadata.component.eq_ignore_ascii_case("GPU")
+                        && row.metadata.sku_id.trim().is_empty()
+                        && let Some(reason) = prepared
+                            .gpu_resolution_errors
+                            .get(&row.metadata.bundle.to_ascii_lowercase())
+                    {
+                        row.status = nvfwupd::workflow::FirmwareMetadataStatus::Unverified;
+                        row.metadata.version.clear();
+                        row.reason = format!("GPU applicability could not be verified: {reason}");
+                    }
+                }
+                let mut result =
+                    compare_firmware_object_for_node(prepared.node_id.clone(), comparisons);
+                if !prepared.selectors.is_empty() {
+                    let matches =
+                        |selector: &comparison_selection::Selector,
+                         row: &rm::FirmwareManifestComponentComparison| {
+                            !selector.name.is_empty()
+                                && (selector.matches(
+                                    prepared.node.node_type(),
+                                    &row.installed_component,
+                                    &row.inventory_path,
+                                ) || selector.name.eq_ignore_ascii_case(&row.component)
+                                    || selector.name.eq_ignore_ascii_case(&row.bundle))
+                        };
+                    for selector in &prepared.selectors {
+                        if !result.components.iter().any(|row| matches(selector, row)) {
+                            return Err(comparison_selection::unknown_ap_error(
+                                &selector.name,
+                                result
+                                    .components
+                                    .iter()
+                                    .map(|row| row.installed_component.clone()),
+                            ));
+                        }
+                    }
+                    result.components.retain(|row| {
+                        prepared
+                            .selectors
+                            .iter()
+                            .any(|selector| matches(selector, row))
+                    });
+                    result.matches_manifest = !result.components.is_empty()
+                        && result
+                            .components
+                            .iter()
+                            .all(|row| row.status == rm::FirmwareComparisonStatus::Matched as i32);
+                }
+                filter_comparison_instances(&mut result, inventory_components)?;
+                Ok(result)
             }
             .await;
             (prepared.index, prepared.node_id, comparison)
@@ -1197,6 +1306,7 @@ impl RackManagerServiceImpl {
                         &switch_password,
                         &rack_id,
                         &node_id,
+                        node_type,
                         recovery,
                         readiness,
                         sftp_upload_options,
@@ -1325,27 +1435,6 @@ impl FirmwareObjectComponentSelection {
                 .any(|component| target.matches_component(component)),
         }
     }
-}
-
-fn firmware_node_type_lookup_keys() -> [(NodeType, &'static str); 16] {
-    [
-        (NodeType::ComputeGb200Nvidia, COMPUTE_LOOKUP_KEY),
-        (NodeType::ComputeGb200Wiwynn, COMPUTE_LOOKUP_KEY),
-        (NodeType::ComputeGb200Dell, COMPUTE_LOOKUP_KEY),
-        (NodeType::ComputeGb300Nvidia, COMPUTE_LOOKUP_KEY),
-        (NodeType::ComputeGb300Lenovo, COMPUTE_LOOKUP_KEY),
-        (NodeType::ComputeGb300Supermicro, COMPUTE_LOOKUP_KEY),
-        (NodeType::ComputeVrnvl72Nvidia, COMPUTE_LOOKUP_KEY),
-        (NodeType::PowershelfGb200Liteon, POWER_SHELF_LOOKUP_KEY),
-        (NodeType::PowershelfGb200Delta, POWER_SHELF_LOOKUP_KEY),
-        (NodeType::PowershelfGb300Liteon, POWER_SHELF_LOOKUP_KEY),
-        (NodeType::PowershelfGb300Delta, POWER_SHELF_LOOKUP_KEY),
-        (NodeType::PowershelfVrnvl72Liteon, POWER_SHELF_LOOKUP_KEY),
-        (NodeType::PowershelfVrnvl72Delta, POWER_SHELF_LOOKUP_KEY),
-        (NodeType::SwitchGb200Nvidia, SWITCH_LOOKUP_KEY),
-        (NodeType::SwitchGb300Nvidia, SWITCH_LOOKUP_KEY),
-        (NodeType::SwitchVrnvl72Nvidia, SWITCH_LOOKUP_KEY),
-    ]
 }
 
 fn selection_for_node_type(
@@ -1768,6 +1857,7 @@ pub(crate) async fn store_prepared_manifest(
         false,
         &service.artifact_download_policy,
         &CancellationToken::new(),
+        None,
     )
     .await
     .expect("local artifacts materialize");
@@ -1857,6 +1947,57 @@ fn firmware_object_to_proto_with_profiles(
     firmware: FirmwareObject,
     profiles: Option<&crate::config::hardware_profiles::HardwareProfileCatalog>,
 ) -> rm::FirmwareObject {
+    let mut artifact_status = rm::FirmwareObjectArtifactStatus::default();
+
+    match workflow::stored_catalog(&firmware) {
+        Ok(Some(catalog)) => {
+            artifact_status.state = match catalog.preparation {
+                Preparation::Preparing => rm::FirmwareObjectPreparationState::Preparing,
+                Preparation::Ready => rm::FirmwareObjectPreparationState::Ready,
+                Preparation::Failed { mut message } => {
+                    if message.len() > FIRMWARE_OBJECT_ERROR_SUMMARY_MAX_BYTES {
+                        let suffix = "... [truncated]";
+                        let limit = FIRMWARE_OBJECT_ERROR_SUMMARY_MAX_BYTES - suffix.len();
+                        let end = message.floor_char_boundary(limit);
+
+                        message.truncate(end);
+                        message.push_str(suffix);
+                    }
+
+                    artifact_status.error_summary = message;
+
+                    rm::FirmwareObjectPreparationState::Failed
+                }
+            }
+            .into();
+
+            let artifacts = FirmwareManifest::try_from(&firmware.config)
+                .map_err(|error| error.to_string())
+                .and_then(|manifest| {
+                    plan::catalog_artifacts(&manifest).map_err(|error| error.to_string())
+                });
+
+            if let Ok(artifacts) = artifacts {
+                artifact_status.total_artifacts =
+                    u32::try_from(artifacts.len()).unwrap_or(u32::MAX);
+
+                artifact_status.downloaded_artifacts = u32::try_from(
+                    artifacts
+                        .iter()
+                        .filter(|artifact| catalog.ready_artifacts.contains(&artifact.id))
+                        .count(),
+                )
+                .unwrap_or(u32::MAX);
+            } else if let Err(error) = artifacts {
+                tracing::warn!(object_id = firmware.id, %error, "cannot count firmware object artifacts");
+            }
+        }
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!(object_id = firmware.id, %error, "cannot read firmware object preparation state");
+        }
+    }
+
     // Objects without an artifact catalog cannot be applied; publish no
     // metadata for them rather than projecting an unsupported layout.
     let metadata = firmware
@@ -1885,6 +2026,7 @@ fn firmware_object_to_proto_with_profiles(
         metadata,
         hardware_type: firmware.rack_hardware_type.0,
         is_default: firmware.is_default,
+        artifact_status: Some(artifact_status),
     }
 }
 
@@ -2012,52 +2154,18 @@ fn firmware_component_instances_match(component: &str, candidate: &str) -> bool 
 }
 
 fn firmware_component_instance_identity(component: &str) -> Option<String> {
-    let normalized = normalized_firmware_identity(
-        component
-            .split(',')
-            .next()
-            .unwrap_or(component)
-            .split(':')
-            .next()
-            .unwrap_or(component),
-    );
-    let normalized = normalized
-        .strip_prefix("hgxfw")
-        .or_else(|| normalized.strip_prefix("hgx"))
-        .or_else(|| normalized.strip_prefix("mgxfw"))
-        .or_else(|| normalized.strip_prefix("mgx"))
-        .or_else(|| normalized.strip_prefix("fw"))
-        .unwrap_or(&normalized);
-    const INSTANCE_PREFIXES: &[&str] = &[
-        "pcieswitchconfig",
-        "inforomgpu",
-        "erotfpga",
-        "erotbmc",
-        "erotcpu",
-        "hgxbmc",
-        "fpga",
-        "cpld",
-        "bmc",
-        "hmc",
-        "cpu",
-        "gpu",
-    ];
-    INSTANCE_PREFIXES.iter().find_map(|prefix| {
-        let instance = normalized.strip_prefix(prefix)?;
-        (!instance.is_empty() && instance.chars().all(|character| character.is_ascii_digit()))
-            .then(|| format!("{prefix}{instance}"))
-    })
+    // Shared with NVFWUPD's comparison so plan selection and inventory
+    // matching cannot disagree about which instance an entry names.
+    nvfwupd::workflow_api::firmware_component_instance_identity(component)
 }
 
 fn compare_firmware_object_for_node(
     node_id: String,
-    node_type: NodeType,
-    expectations: &[FirmwareManifestExpectation],
-    inventory: &[FirmwareInfo],
+    comparisons: Vec<FirmwareMetadataComparison>,
 ) -> rm::NodeFirmwareManifestComparison {
-    let components = expectations
-        .iter()
-        .map(|expectation| compare_firmware_object_component(node_type, expectation, inventory))
+    let components = comparisons
+        .into_iter()
+        .map(firmware_metadata_comparison_to_proto)
         .collect::<Vec<_>>();
     let matches_manifest = !components.is_empty()
         && components
@@ -2070,162 +2178,83 @@ fn compare_firmware_object_for_node(
     }
 }
 
-fn compare_firmware_object_component(
-    node_type: NodeType,
-    expectation: &FirmwareManifestExpectation,
-    inventory: &[FirmwareInfo],
+fn firmware_metadata_comparison_to_proto(
+    comparison: FirmwareMetadataComparison,
 ) -> rm::FirmwareManifestComponentComparison {
-    let mut identity_candidates = inventory
-        .iter()
-        .filter(|installed| firmware_inventory_matches_expectation(installed, expectation))
-        .collect::<Vec<_>>();
-    identity_candidates.sort_by_key(|installed| (&installed.name, &installed.target));
-
-    let mut comparison = rm::FirmwareManifestComponentComparison {
-        component: expectation.component.clone(),
-        installed_component: String::new(),
-        installed_version: String::new(),
-        proposed_version: expectation.version.clone(),
-        status: rm::FirmwareComparisonStatus::Unspecified.into(),
-        target: expectation.target.clone(),
-        reason: String::new(),
-        sku_id: expectation.sku_id.clone(),
+    use nvfwupd::workflow::FirmwareMetadataStatus;
+    // NVFWUPD metadata comparison emits one row per physical instance. Never
+    // combine independent devices or versions into a comma-separated string.
+    let installed = comparison.installed.into_iter().next();
+    let status = match comparison.status {
+        FirmwareMetadataStatus::Matched => rm::FirmwareComparisonStatus::Matched,
+        FirmwareMetadataStatus::Mismatched => rm::FirmwareComparisonStatus::Mismatched,
+        FirmwareMetadataStatus::Missing => rm::FirmwareComparisonStatus::Missing,
+        FirmwareMetadataStatus::Unverified => rm::FirmwareComparisonStatus::Unverified,
     };
-    if identity_candidates.is_empty() {
-        if is_flint_manifest_component(&expectation.component) {
-            comparison.status = rm::FirmwareComparisonStatus::Unverified.into();
-            comparison.reason =
-                "host-side Flint inventory is not included in the node firmware inventory query"
-                    .to_owned();
-        } else {
-            comparison.status = rm::FirmwareComparisonStatus::Missing.into();
-            comparison.reason =
-                "component was not found in installed firmware inventory".to_owned();
-        }
-        return comparison;
+    rm::FirmwareManifestComponentComparison {
+        component: comparison.metadata.component,
+        proposed_version: comparison.metadata.version,
+        target: comparison.metadata.target,
+        sku_id: comparison.metadata.sku_id,
+        installed_component: installed
+            .as_ref()
+            .map(|item| item.name.clone())
+            .unwrap_or_default(),
+        installed_version: installed
+            .as_ref()
+            .and_then(|item| item.version.as_deref())
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
+        inventory_path: installed
+            .and_then(|item| item.inventory_path)
+            .unwrap_or_default(),
+        bundle: comparison.metadata.bundle,
+        status: status.into(),
+        reason: comparison.reason,
     }
+}
 
-    let candidates = if expectation.sku_id.trim().is_empty() {
-        identity_candidates
-    } else {
-        let expected_sku = normalized_firmware_identity(&expectation.sku_id);
-        let sku_matches = identity_candidates
-            .iter()
-            .copied()
-            .filter(|installed| {
-                !installed.sku.trim().is_empty()
-                    && normalized_firmware_identity(&installed.sku) == expected_sku
-            })
-            .collect::<Vec<_>>();
-        if !sku_matches.is_empty() {
-            sku_matches
-        } else if identity_candidates
-            .iter()
-            .any(|installed| installed.sku.trim().is_empty())
-        {
-            let sku_unreported = identity_candidates
-                .iter()
-                .copied()
-                .filter(|installed| installed.sku.trim().is_empty())
-                .collect::<Vec<_>>();
-            set_installed_comparison_fields(&mut comparison, &sku_unreported);
-            comparison.status = rm::FirmwareComparisonStatus::Unverified.into();
-            comparison.reason = format!(
-                "installed firmware inventory did not report the SKU needed to verify {}",
-                expectation.sku_id
-            );
-            return comparison;
-        } else {
-            comparison.status = rm::FirmwareComparisonStatus::Missing.into();
-            comparison.reason = format!(
-                "component with SKU {} was not found in installed firmware inventory",
-                expectation.sku_id
-            );
-            return comparison;
-        }
+fn filter_comparison_instances(
+    comparison: &mut rm::NodeFirmwareManifestComparison,
+    selectors: &[String],
+) -> std::result::Result<(), String> {
+    if selectors.is_empty() {
+        return Ok(());
+    }
+    let matches = |row: &rm::FirmwareManifestComponentComparison, selector: &str| {
+        [
+            &row.component,
+            &row.installed_component,
+            &row.inventory_path,
+        ]
+        .into_iter()
+        .any(|name| name.eq_ignore_ascii_case(selector.trim()))
     };
-
-    set_installed_comparison_fields(&mut comparison, &candidates);
-
-    if candidates
-        .iter()
-        .any(|installed| installed.version.trim().is_empty())
-    {
-        comparison.status = rm::FirmwareComparisonStatus::Unverified.into();
-        comparison.reason = "installed firmware inventory did not report a version".to_owned();
-    } else if candidates.iter().all(|installed| {
-        if node_type == NodeType::SwitchVrnvl72Nvidia
-            && normalized_manifest_component(&expectation.component) == "cpld"
+    for selector in selectors {
+        if !comparison
+            .components
+            .iter()
+            .any(|row| matches(row, selector))
         {
-            nvfwupd::workflow_api::switch_firmware_versions_match(
-                &expectation.component,
-                &installed.version,
-                &expectation.version,
-            )
-        } else {
-            firmware_versions_match(&installed.version, &expectation.version)
+            return Err(comparison_selection::unknown_ap_error(
+                selector,
+                comparison
+                    .components
+                    .iter()
+                    .map(|row| row.installed_component.clone()),
+            ));
         }
-    }) {
-        comparison.status = rm::FirmwareComparisonStatus::Matched.into();
-    } else {
-        comparison.status = rm::FirmwareComparisonStatus::Mismatched.into();
-        comparison.reason = "installed version differs from proposed manifest".to_owned();
     }
     comparison
-}
-
-fn set_installed_comparison_fields(
-    comparison: &mut rm::FirmwareManifestComponentComparison,
-    candidates: &[&FirmwareInfo],
-) {
-    let mut installed_components = candidates
-        .iter()
-        .map(|installed| installed.name.clone())
-        .collect::<Vec<_>>();
-    installed_components.sort();
-    installed_components.dedup();
-    comparison.installed_component = installed_components.join(", ");
-
-    let mut installed_versions = candidates
-        .iter()
-        .map(|installed| installed.version.trim().to_owned())
-        .collect::<Vec<_>>();
-    installed_versions.sort();
-    installed_versions.dedup();
-    comparison.installed_version = installed_versions.join(", ");
-}
-
-fn firmware_inventory_matches_expectation(
-    installed: &FirmwareInfo,
-    expectation: &FirmwareManifestExpectation,
-) -> bool {
-    if !expectation.target.trim().is_empty() {
-        if installed.target.eq_ignore_ascii_case(&expectation.target) {
-            return true;
-        }
-        if !installed.target.trim().is_empty()
-            && is_firmware_inventory_resource(&expectation.target)
-        {
-            return false;
-        }
-    }
-
-    if normalized_manifest_component(&expectation.component)
-        == normalized_inventory_component(&installed.name)
-        && firmware_component_instances_match(&expectation.component, &installed.name)
-    {
-        return true;
-    }
-    let installed_target = installed.target.rsplit('/').next().unwrap_or_default();
-    normalized_manifest_component(&expectation.component)
-        == normalized_inventory_component(installed_target)
-        && firmware_component_instances_match(&expectation.component, installed_target)
-}
-
-fn is_firmware_inventory_resource(target: &str) -> bool {
-    target
-        .to_ascii_lowercase()
-        .contains("/updateservice/firmwareinventory/")
+        .components
+        .retain(|row| selectors.iter().any(|selector| matches(row, selector)));
+    comparison.matches_manifest = !comparison.components.is_empty()
+        && comparison
+            .components
+            .iter()
+            .all(|row| row.status == rm::FirmwareComparisonStatus::Matched as i32);
+    Ok(())
 }
 
 fn normalized_manifest_component(component: &str) -> String {
@@ -2237,18 +2266,6 @@ fn normalized_manifest_component(component: &str) -> String {
         .next()
         .unwrap_or(component);
     normalized_component_category(component, false)
-}
-
-fn normalized_inventory_component(component: &str) -> String {
-    let normalized = normalized_firmware_identity(component);
-    let hgx_component = normalized.starts_with("hgx");
-    let normalized = normalized
-        .strip_prefix("mgxfw")
-        .or_else(|| normalized.strip_prefix("mgx"))
-        .or_else(|| normalized.strip_prefix("hgxfw"))
-        .or_else(|| normalized.strip_prefix("hgx"))
-        .unwrap_or(&normalized);
-    normalized_component_category(normalized, hgx_component)
 }
 
 fn normalized_component_category(component: &str, hgx_component: bool) -> String {
@@ -2301,13 +2318,6 @@ fn normalized_firmware_identity(value: &str) -> String {
 
 pub(super) fn firmware_versions_match(installed: &str, proposed: &str) -> bool {
     installed.trim().eq_ignore_ascii_case(proposed.trim())
-}
-
-fn is_flint_manifest_component(component: &str) -> bool {
-    matches!(
-        normalized_manifest_component(component).as_str(),
-        "cx7" | "cx8" | "bf3nic" | "linkx"
-    )
 }
 
 fn location_is_firmware_payload(location_type: Option<&str>) -> bool {
@@ -2363,6 +2373,7 @@ fn device_type_for_node_type(node_type: NodeType) -> Option<DeviceType> {
         | NodeType::ComputeGb300Lenovo
         | NodeType::ComputeGb300Supermicro => Some(DeviceType::ComputeGb300Nvidia),
         NodeType::ComputeVrnvl72Nvidia => Some(DeviceType::ComputeVrnvl72Nvidia),
+        NodeType::ComputeLp30Nvidia => Some(DeviceType::ComputeLp30Nvidia),
         NodeType::SwitchGb200Nvidia => Some(DeviceType::SwitchGb200Nvidia),
         NodeType::SwitchGb300Nvidia => Some(DeviceType::SwitchGb300Nvidia),
         NodeType::SwitchVrnvl72Nvidia => Some(DeviceType::SwitchVrnvl72Nvidia),
@@ -2457,6 +2468,20 @@ fn get_firmware_component_mappings_for_device_type(
     device_type: &DeviceType,
 ) -> Vec<FirmwareTargetMapping<'static>> {
     match device_type {
+        DeviceType::ComputeLp30Nvidia => vec![
+            FirmwareTargetMapping {
+                source_component: "HMC",
+                target_key: "HMC",
+                redfish_target: "/redfish/v1/Chassis/HGX_Chassis_0",
+                default_apply: true,
+            },
+            FirmwareTargetMapping {
+                source_component: "BMC",
+                target_key: "BMC",
+                redfish_target: "",
+                default_apply: true,
+            },
+        ],
         DeviceType::ComputeVrnvl72Nvidia => vec![
             flint_firmware_mapping("LINKX"),
             FirmwareTargetMapping {
@@ -2651,6 +2676,7 @@ fn powershelf_firmware_mapping(
 fn get_firmware_flash_order(node_type: NodeType) -> &'static [&'static str] {
     match node_type {
         NodeType::ComputeGb200Dell => &[], // Order comes exclusively from its hardware profile.
+        NodeType::ComputeLp30Nvidia => &["/redfish/v1/Chassis/HGX_Chassis_0", ""],
         NodeType::ComputeGb300Supermicro => &[SUPERMICRO_HGX_TARGET, SUPERMICRO_BIOS_TARGET, ""],
         NodeType::SwitchVrnvl72Nvidia => &["bmc", "bios", "sma", "erot", "cpld1"],
         NodeType::SwitchGb200Nvidia | NodeType::SwitchGb300Nvidia => {

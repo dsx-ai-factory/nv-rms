@@ -18,19 +18,19 @@ use tokio::time::Instant;
 pub(in crate::api::grpc::scaleupfabricmanager_handlers::handlers_v2) struct FabricSamples {
     /// Controller configuration state and controller health.
     pub(in crate::api::grpc::scaleupfabricmanager_handlers::handlers_v2) domain:
-        Result<nmx::NmxDomainStateInfo, String>,
+        Result<nmx::DomainStateInfo, String>,
 
     /// Device identities, topology, and operational port states.
     pub(in crate::api::grpc::scaleupfabricmanager_handlers::handlers_v2) topology:
-        Result<nmx::NmxFmTopologyInfo, String>,
+        Result<nmx::FmTopologyInfo, String>,
 
     /// Switch-node identities and reported health.
     pub(in crate::api::grpc::scaleupfabricmanager_handlers::handlers_v2) switch_nodes:
-        Result<nmx::NmxGetSwitchNodeInfoListResponse, String>,
+        Result<nmx::GetSwitchNodeInfoListResponse, String>,
 
     /// Compute-node identities and reported health.
     pub(in crate::api::grpc::scaleupfabricmanager_handlers::handlers_v2) compute_nodes:
-        Result<nmx::NmxGetComputeNodeInfoListResponse, String>,
+        Result<nmx::GetComputeNodeInfoListResponse, String>,
 }
 
 /// Reads the 4 NMX-C resources in sequence without changing device configuration.

@@ -5,13 +5,14 @@
 
 //! Converts controller responses into fabric members and component status.
 
+use super::details::{populate_nodes, source_reasons};
 use super::membership::resolve_members;
 use super::{ComputeEvidence, FabricEvidence, ReadEvidence, SwitchEvidence, record_read_error};
 use crate::api::grpc::scaleupfabricmanager_handlers::handlers_v2::observations::ObservedIdentity;
 use crate::api::grpc::scaleupfabricmanager_handlers::handlers_v2::observations::{
     FabricSamples, interpret_group, observation_identity,
 };
-use crate::libnmxc::nmxc_model::nmx_device_topo_info::Device;
+use crate::libnmxc::nmxc_model::device_topo_info::Device;
 
 use librms::protos::rack_manager as rm;
 
@@ -74,7 +75,15 @@ pub(super) fn apply_samples<'a>(
             .or_default()
             .collected = true;
 
-        resolve_members(observed, topology, &switch_locations, &compute_locations);
+        let matched = resolve_members(
+            observed,
+            topology,
+            &switch_locations,
+            &compute_locations,
+            !computes.is_empty(),
+        );
+
+        populate_nodes(&mut observed.observation, matched, samples);
 
         for device in &topology.device_topo_info {
             let (num_ports, ports) = match device.device.as_ref() {
@@ -128,6 +137,7 @@ pub(super) fn apply_samples<'a>(
 
     observed.observation.control_plane_state = health.control_plane_state.into();
     observed.observation.component_status = Some(health.health);
+    observed.observation.status_reason = source_reasons(samples);
 
     for (resource, error) in [
         ("controller-state", samples.domain.as_ref().err()),

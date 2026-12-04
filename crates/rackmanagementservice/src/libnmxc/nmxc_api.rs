@@ -17,67 +17,46 @@
 
 use std::time::Duration;
 
+use crate::libnmxc::nmxc_model::nmx_controller_client::NmxControllerClient;
 use crate::libnmxc::response::check_server_header_success;
-use crate::libnmxc::{Nmxc, NmxcError, nmxc_model};
+use crate::libnmxc::{Nmxc, NmxcError, managed_config, nmxc_model};
 
-use prost::Message;
-use tonic::codegen::http::uri::PathAndQuery;
 use tonic::transport::Channel;
 
-const HELLO_PATH: &str = "/nmx_c.NMX_Controller/Hello";
-const GET_STATIC_CONFIG_PATH: &str = "/nmx_c.NMX_Controller/GetStaticConfig";
-const SET_STATIC_CONFIG_PATH: &str = "/nmx_c.NMX_Controller/SetStaticConfig";
-const GET_DOMAIN_STATE_INFO_PATH: &str = "/nmx_c.NMX_Controller/GetDomainStateInfo";
-const GET_TOPOLOGY_INFO_PATH: &str = "/nmx_c.NMX_Controller/GetTopologyInfo";
-const GET_SWITCH_NODE_INFO_LIST_PATH: &str = "/nmx_c.NMX_Controller/GetSwitchNodeInfoList";
-const GET_COMPUTE_NODE_INFO_LIST_PATH: &str = "/nmx_c.NMX_Controller/GetComputeNodeInfoList";
-
 pub struct NmxcApi {
-    channel: Channel,
-    /// Per-RPC deadline. Bounds `ready()` + the unary call so a server that
-    /// accepts the connection but then hangs can't block a call indefinitely.
+    client: NmxControllerClient<Channel>,
     timeout: Duration,
 }
 
 impl NmxcApi {
     pub fn new(channel: Channel, timeout: Duration) -> Self {
-        Self { channel, timeout }
+        Self {
+            client: NmxControllerClient::new(channel),
+            timeout,
+        }
     }
+}
 
-    async fn unary<Req, Resp>(
-        &self,
-        path: &'static str,
-        req: Req,
-    ) -> Result<tonic::Response<Resp>, NmxcError>
-    where
-        Req: Message + Default + Send + 'static,
-        Resp: Message + Default + Send + 'static,
-    {
-        let codec = tonic_prost::ProstCodec::<Req, Resp>::default();
-        let path_and_query = PathAndQuery::from_static(path);
-        let mut grpc_client = tonic::client::Grpc::new(self.channel.clone());
-        let call = async {
-            grpc_client.ready().await?;
-            let resp = grpc_client
-                .unary(tonic::Request::new(req), path_and_query, codec)
-                .await?;
-            Ok::<_, NmxcError>(resp)
-        };
+// Bound both the generated client's readiness wait and the RPC itself.
+async fn rpc_response<T>(
+    timeout: Duration,
+    operation: &'static str,
+    call: impl std::future::Future<Output = Result<tonic::Response<T>, tonic::Status>>,
+) -> Result<T, NmxcError> {
+    let response = tokio::time::timeout(timeout, call).await.map_err(|_| {
+        tracing::warn!(
+            operation,
+            timeout_secs = timeout.as_secs(),
+            "NMX-C RPC timed out"
+        );
 
-        tokio::time::timeout(self.timeout, call)
-            .await
-            .map_err(|_| {
-                tracing::warn!(
-                    path,
-                    timeout_secs = self.timeout.as_secs(),
-                    "NMX-C RPC timed out"
-                );
-                NmxcError::Status(tonic::Status::deadline_exceeded(format!(
-                    "NMX-C RPC {path} timed out after {} seconds",
-                    self.timeout.as_secs()
-                )))
-            })?
-    }
+        NmxcError::Status(tonic::Status::deadline_exceeded(format!(
+            "NMX-C RPC {operation} timed out after {} seconds",
+            timeout.as_secs()
+        )))
+    })??;
+
+    Ok(response.into_inner())
 }
 
 #[async_trait::async_trait]
@@ -85,16 +64,18 @@ impl Nmxc for NmxcApi {
     async fn get_domain_state_info(
         &mut self,
         gateway_id: &str,
-    ) -> Result<nmxc_model::NmxDomainStateInfo, NmxcError> {
-        let request = nmxc_model::NmxGetDomainStateInfoRequest {
+    ) -> Result<nmxc_model::DomainStateInfo, NmxcError> {
+        let request = nmxc_model::GetDomainStateInfoRequest {
             context: None,
             gateway_id: gateway_id.to_owned(),
         };
 
-        let response: nmxc_model::NmxDomainStateInfo = self
-            .unary(GET_DOMAIN_STATE_INFO_PATH, request)
-            .await?
-            .into_inner();
+        let response = rpc_response(
+            self.timeout,
+            "GetDomainStateInfo",
+            self.client.get_domain_state_info(request),
+        )
+        .await?;
 
         check_server_header_success(response.server_header.as_ref(), "GetDomainStateInfo")?;
         Ok(response)
@@ -103,16 +84,18 @@ impl Nmxc for NmxcApi {
     async fn get_topology_info(
         &mut self,
         gateway_id: &str,
-    ) -> Result<nmxc_model::NmxFmTopologyInfo, NmxcError> {
-        let request = nmxc_model::NmxGetTopologyInfoRequest {
+    ) -> Result<nmxc_model::FmTopologyInfo, NmxcError> {
+        let request = nmxc_model::GetTopologyInfoRequest {
             context: None,
             gateway_id: gateway_id.to_owned(),
         };
 
-        let response: nmxc_model::NmxFmTopologyInfo = self
-            .unary(GET_TOPOLOGY_INFO_PATH, request)
-            .await?
-            .into_inner();
+        let response = rpc_response(
+            self.timeout,
+            "GetTopologyInfo",
+            self.client.get_topology_info(request),
+        )
+        .await?;
 
         check_server_header_success(response.server_header.as_ref(), "GetTopologyInfo")?;
         Ok(response)
@@ -121,17 +104,19 @@ impl Nmxc for NmxcApi {
     async fn get_switch_node_info_list(
         &mut self,
         gateway_id: &str,
-    ) -> Result<nmxc_model::NmxGetSwitchNodeInfoListResponse, NmxcError> {
-        let request = nmxc_model::NmxGetSwitchNodeInfoListRequest {
+    ) -> Result<nmxc_model::GetSwitchNodeInfoListResponse, NmxcError> {
+        let request = nmxc_model::GetSwitchNodeInfoListRequest {
             context: None,
             loc_list: Vec::new(),
             gateway_id: gateway_id.to_owned(),
         };
 
-        let response: nmxc_model::NmxGetSwitchNodeInfoListResponse = self
-            .unary(GET_SWITCH_NODE_INFO_LIST_PATH, request)
-            .await?
-            .into_inner();
+        let response = rpc_response(
+            self.timeout,
+            "GetSwitchNodeInfoList",
+            self.client.get_switch_node_info_list(request),
+        )
+        .await?;
 
         check_server_header_success(response.server_header.as_ref(), "GetSwitchNodeInfoList")?;
         Ok(response)
@@ -140,31 +125,50 @@ impl Nmxc for NmxcApi {
     async fn get_compute_node_info_list(
         &mut self,
         gateway_id: &str,
-    ) -> Result<nmxc_model::NmxGetComputeNodeInfoListResponse, NmxcError> {
-        let request = nmxc_model::NmxGetComputeNodeInfoListRequest {
+    ) -> Result<nmxc_model::GetComputeNodeInfoListResponse, NmxcError> {
+        let request = nmxc_model::GetComputeNodeInfoListRequest {
             context: None,
             loc_list: Vec::new(),
             gateway_id: gateway_id.to_owned(),
         };
 
-        let response: nmxc_model::NmxGetComputeNodeInfoListResponse = self
-            .unary(GET_COMPUTE_NODE_INFO_LIST_PATH, request)
-            .await?
-            .into_inner();
+        let response = rpc_response(
+            self.timeout,
+            "GetComputeNodeInfoList",
+            self.client.get_compute_node_info_list(request),
+        )
+        .await?;
 
         check_server_header_success(response.server_header.as_ref(), "GetComputeNodeInfoList")?;
         Ok(response)
     }
 
-    async fn hello(&mut self, gateway_id: &str) -> Result<nmxc_model::NmxHelloResponse, NmxcError> {
-        let req = nmxc_model::NmxHelloRequest {
+    async fn hello(&mut self, gateway_id: &str) -> Result<nmxc_model::ServerHello, NmxcError> {
+        let major_version = nmxc_model::ProtoMsgMajorVersion::ProtoMsgMajorVersion as i32;
+        let minor_version = nmxc_model::ProtoMsgMinorVersion::ProtoMsgMinorVersion as i32;
+
+        let req = nmxc_model::ClientHello {
             gateway_id: gateway_id.to_owned(),
-            major_version: nmxc_model::ProtoMsgMajorVersion::ProtoMsgMajorVersion as i32,
-            minor_version: nmxc_model::ProtoMsgMinorVersion::ProtoMsgMinorVersion as i32,
+            major_version,
+            minor_version,
         };
-        let response: nmxc_model::NmxHelloResponse =
-            self.unary(HELLO_PATH, req).await?.into_inner();
-        check_server_header_success(response.server_header.as_ref(), "Hello")?;
+
+        let response = rpc_response(self.timeout, "Hello", self.client.hello(req)).await?;
+
+        check_server_header_success(response.server_header.as_ref(), "Hello").map_err(|error| {
+            match error {
+                NmxcError::NmxReturnCode { return_code, .. }
+                    if return_code == nmxc_model::StReturnCode::NmxStVersionMismatch as i32 =>
+                {
+                    NmxcError::HelloVersionMismatch {
+                        major_version,
+                        minor_version,
+                    }
+                }
+                error => error,
+            }
+        })?;
+
         Ok(response)
     }
 
@@ -173,21 +177,28 @@ impl Nmxc for NmxcApi {
         config_file_name: &str,
         key: &str,
         gateway_id: &str,
-    ) -> Result<nmxc_model::NmxGetStaticConfigResponse, NmxcError> {
-        let req = nmxc_model::NmxGetStaticConfigRequest {
+    ) -> Result<nmxc_model::StaticConfigResponse, NmxcError> {
+        let req = nmxc_model::GetStaticConfigRequest {
             context: None,
-            config_keys: Some(nmxc_model::NmxConfigKeys {
-                config_key: vec![nmxc_model::NmxConfigKey {
-                    config_file_name: config_file_name.to_owned(),
-                    key: key.to_owned(),
-                }],
-            }),
-            config_files: None,
+            config_request: Some(
+                nmxc_model::get_static_config_request::ConfigRequest::ConfigKeys(
+                    nmxc_model::ConfigKeys {
+                        config_key: vec![nmxc_model::ConfigKey {
+                            config_file_name: config_file_name.to_owned(),
+                            key: key.to_owned(),
+                        }],
+                    },
+                ),
+            ),
             gateway_id: gateway_id.to_owned(),
         };
 
-        let response: nmxc_model::NmxGetStaticConfigResponse =
-            self.unary(GET_STATIC_CONFIG_PATH, req).await?.into_inner();
+        let response = rpc_response(
+            self.timeout,
+            "GetStaticConfig",
+            self.client.get_static_config(req),
+        )
+        .await?;
 
         check_server_header_success(response.server_header.as_ref(), "GetStaticConfig")?;
         Ok(response)
@@ -197,51 +208,65 @@ impl Nmxc for NmxcApi {
         &mut self,
         config_file_names: &[&str],
         gateway_id: &str,
-    ) -> Result<nmxc_model::NmxGetStaticConfigResponse, NmxcError> {
-        let req = nmxc_model::NmxGetStaticConfigRequest {
+    ) -> Result<nmxc_model::StaticConfigResponse, NmxcError> {
+        let req = nmxc_model::GetStaticConfigRequest {
             context: None,
-            config_keys: None,
-            config_files: Some(nmxc_model::NmxConfigFiles {
-                config_file: config_file_names
-                    .iter()
-                    .map(|config_file_name| nmxc_model::NmxConfigFile {
-                        config_file_name: (*config_file_name).to_owned(),
-                    })
-                    .collect(),
-            }),
+            config_request: Some(
+                nmxc_model::get_static_config_request::ConfigRequest::ConfigFiles(
+                    nmxc_model::ConfigFiles {
+                        config_file: config_file_names
+                            .iter()
+                            .map(|config_file_name| nmxc_model::ConfigFile {
+                                config_file_name: (*config_file_name).to_owned(),
+                            })
+                            .collect(),
+                    },
+                ),
+            ),
             gateway_id: gateway_id.to_owned(),
         };
-        let response: nmxc_model::NmxGetStaticConfigResponse =
-            self.unary(GET_STATIC_CONFIG_PATH, req).await?.into_inner();
+
+        let response = rpc_response(
+            self.timeout,
+            "GetStaticConfig",
+            self.client.get_static_config(req),
+        )
+        .await?;
+
         check_server_header_success(response.server_header.as_ref(), "GetStaticConfig")?;
         Ok(response)
     }
 
     async fn set_static_config(
         &mut self,
-        config_file_name: &str,
-        key: &str,
-        value: &str,
+        entry: &managed_config::StaticConfigEntry,
         gateway_id: &str,
-    ) -> Result<nmxc_model::NmxReturnCode, NmxcError> {
-        let req = nmxc_model::NmxSetStaticConfigRequest {
+    ) -> Result<nmxc_model::ReturnCode, NmxcError> {
+        let req = nmxc_model::SetStaticConfigRequest {
             gateway_id: gateway_id.to_owned(),
-            static_config: Some(nmxc_model::NmxStaticConfig {
-                context: Some(nmxc_model::NmxContext {
+            static_config: Some(nmxc_model::StaticConfig {
+                context: Some(nmxc_model::Context {
                     context: String::new(),
                 }),
-                config_key_vals: Some(nmxc_model::NmxConfigKeyVals {
-                    config_key_val: vec![nmxc_model::NmxConfigKeyVal {
-                        config_file_name: config_file_name.to_owned(),
-                        key: key.to_owned(),
-                        value: value.to_owned(),
-                    }],
-                }),
-                config_file_contents: None,
+                config: Some(nmxc_model::static_config::Config::ConfigKeyVals(
+                    nmxc_model::ConfigKeyVals {
+                        config_key_val: vec![nmxc_model::ConfigKeyVal {
+                            config_file_name: entry.config_file_name().to_owned(),
+                            key: entry.key().to_owned(),
+                            value: entry.value().to_owned(),
+                        }],
+                    },
+                )),
             }),
         };
-        let response: nmxc_model::NmxReturnCode =
-            self.unary(SET_STATIC_CONFIG_PATH, req).await?.into_inner();
+
+        let response = rpc_response(
+            self.timeout,
+            "SetStaticConfig",
+            self.client.set_static_config(req),
+        )
+        .await?;
+
         check_server_header_success(response.server_header.as_ref(), "SetStaticConfig")?;
         Ok(response)
     }
@@ -251,27 +276,30 @@ impl Nmxc for NmxcApi {
         config_file_name: &str,
         content: &str,
         gateway_id: &str,
-    ) -> Result<nmxc_model::NmxReturnCode, NmxcError> {
-        let request = nmxc_model::NmxSetStaticConfigRequest {
+    ) -> Result<nmxc_model::ReturnCode, NmxcError> {
+        let request = nmxc_model::SetStaticConfigRequest {
             gateway_id: gateway_id.to_owned(),
-            static_config: Some(nmxc_model::NmxStaticConfig {
-                context: Some(nmxc_model::NmxContext {
+            static_config: Some(nmxc_model::StaticConfig {
+                context: Some(nmxc_model::Context {
                     context: String::new(),
                 }),
-                config_key_vals: None,
-                config_file_contents: Some(nmxc_model::NmxConfigFileContents {
-                    config_file_content: vec![nmxc_model::NmxConfigFileContent {
-                        config_file_name: config_file_name.to_owned(),
-                        config_file_content: content.to_owned(),
-                    }],
-                }),
+                config: Some(nmxc_model::static_config::Config::ConfigFileContents(
+                    nmxc_model::ConfigFileContents {
+                        config_file_content: vec![nmxc_model::ConfigFileContent {
+                            config_file_name: config_file_name.to_owned(),
+                            config_file_content: content.to_owned(),
+                        }],
+                    },
+                )),
             }),
         };
 
-        let response: nmxc_model::NmxReturnCode = self
-            .unary(SET_STATIC_CONFIG_PATH, request)
-            .await?
-            .into_inner();
+        let response = rpc_response(
+            self.timeout,
+            "SetStaticConfig",
+            self.client.set_static_config(request),
+        )
+        .await?;
 
         check_server_header_success(response.server_header.as_ref(), "SetStaticConfig")?;
         Ok(response)
@@ -284,133 +312,182 @@ mod tests {
 
     use super::*;
 
+    use nmxc_model::get_static_config_request::ConfigRequest;
+    use nmxc_model::nmx_controller_server::{NmxController, NmxControllerServer};
+    use nmxc_model::static_config::Config;
+
+    use prost::Message;
     use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::{Request, Response, Status};
+    use tower::util::MapRequestLayer;
 
-    // Domain requests carry the gateway at tag 2; other observation requests
-    // use tag 3. Static-config writes use tag 1 and a message payload at tag 2.
-    #[derive(Clone, PartialEq, Message)]
-    struct ObservationRequest {
-        #[prost(string, tag = "1")]
-        file_gateway: String,
-
-        #[prost(bytes = "vec", tag = "2")]
-        domain_gateway: Vec<u8>,
-        #[prost(string, tag = "3")]
-        gateway: String,
+    #[derive(Debug, PartialEq)]
+    enum Call {
+        Hello(nmxc_model::ClientHello),
+        GetStaticConfig(nmxc_model::GetStaticConfigRequest),
+        SetStaticConfig(nmxc_model::SetStaticConfigRequest),
+        Domain(nmxc_model::GetDomainStateInfoRequest),
+        Topology(nmxc_model::GetTopologyInfoRequest),
+        Switches(nmxc_model::GetSwitchNodeInfoListRequest),
+        Computes(nmxc_model::GetComputeNodeInfoListRequest),
     }
 
-    // This independent decoder verifies the file-content field's wire tag.
-    #[derive(Clone, PartialEq, Message)]
-    struct WrittenStaticConfig {
-        #[prost(message, optional, tag = "1")]
-        context: Option<nmxc_model::NmxContext>,
-
-        #[prost(bytes = "vec", optional, tag = "2")]
-        key_values: Option<Vec<u8>>,
-
-        #[prost(message, optional, tag = "3")]
-        file_contents: Option<nmxc_model::NmxConfigFileContents>,
+    struct Controller {
+        header: Option<nmxc_model::ServerHeader>,
+        calls: Arc<Mutex<Vec<Call>>>,
+        hang: bool,
     }
 
-    #[derive(Clone)]
-    struct ObservationService {
-        header: Option<nmxc_model::NmxServerHeader>,
-        calls: Arc<Mutex<Vec<(String, String)>>>,
-        file_configs: Option<Arc<Mutex<Vec<WrittenStaticConfig>>>>,
-    }
-
-    impl tonic::server::UnaryService<ObservationRequest> for ObservationService {
-        type Response = nmxc_model::NmxReturnCode;
-        type Future = tonic::codegen::BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
-
-        fn call(&mut self, request: tonic::Request<ObservationRequest>) -> Self::Future {
-            let request = request.into_inner();
-
-            let gateway = if let Some(file_configs) = &self.file_configs {
-                let config = WrittenStaticConfig::decode(request.domain_gateway.as_slice())
-                    .expect("decode observed static configuration");
-
-                file_configs.lock().unwrap().push(config);
-                request.file_gateway
-            } else if request.domain_gateway.is_empty() {
-                request.gateway
-            } else {
-                String::from_utf8(request.domain_gateway).unwrap()
-            };
-
-            self.calls.lock().unwrap().last_mut().unwrap().1 = gateway;
-
-            let response = nmxc_model::NmxReturnCode {
-                server_header: self.header.clone(),
-            };
-
-            Box::pin(async move { Ok(tonic::Response::new(response)) })
-        }
-    }
-
-    impl<B> tonic::codegen::Service<http::Request<B>> for ObservationService
-    where
-        B: tonic::codegen::Body + Send + 'static,
-        B::Error: Into<tonic::codegen::StdError> + Send + 'static,
-    {
-        type Response = http::Response<tonic::body::Body>;
-        type Error = std::convert::Infallible;
-        type Future = tonic::codegen::BoxFuture<Self::Response, Self::Error>;
-
-        fn poll_ready(
-            &mut self,
-            _context: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Result<(), Self::Error>> {
-            std::task::Poll::Ready(Ok(()))
-        }
-
-        fn call(&mut self, request: http::Request<B>) -> Self::Future {
+    #[tonic::async_trait]
+    impl NmxController for Controller {
+        async fn hello(
+            &self,
+            request: Request<nmxc_model::ClientHello>,
+        ) -> Result<Response<nmxc_model::ServerHello>, Status> {
             self.calls
                 .lock()
                 .unwrap()
-                .push((request.uri().path().to_owned(), String::new()));
+                .push(Call::Hello(request.into_inner()));
 
-            let service = self.clone();
+            if self.hang {
+                std::future::pending::<()>().await;
+            }
 
-            Box::pin(async move {
-                let codec = tonic_prost::ProstCodec::default();
-                let mut grpc = tonic::server::Grpc::new(codec);
+            Ok(Response::new(nmxc_model::ServerHello {
+                server_header: self.header.clone(),
+                ..Default::default()
+            }))
+        }
 
-                Ok(grpc.unary(service, request).await)
-            })
+        async fn get_static_config(
+            &self,
+            request: Request<nmxc_model::GetStaticConfigRequest>,
+        ) -> Result<Response<nmxc_model::StaticConfigResponse>, Status> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(Call::GetStaticConfig(request.into_inner()));
+
+            Ok(Response::new(nmxc_model::StaticConfigResponse {
+                server_header: self.header.clone(),
+                static_config: None,
+            }))
+        }
+
+        async fn set_static_config(
+            &self,
+            request: Request<nmxc_model::SetStaticConfigRequest>,
+        ) -> Result<Response<nmxc_model::ReturnCode>, Status> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(Call::SetStaticConfig(request.into_inner()));
+
+            Ok(Response::new(nmxc_model::ReturnCode {
+                server_header: self.header.clone(),
+            }))
+        }
+
+        async fn get_domain_state_info(
+            &self,
+            request: Request<nmxc_model::GetDomainStateInfoRequest>,
+        ) -> Result<Response<nmxc_model::DomainStateInfo>, Status> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(Call::Domain(request.into_inner()));
+
+            Ok(Response::new(nmxc_model::DomainStateInfo {
+                server_header: self.header.clone(),
+                ..Default::default()
+            }))
+        }
+
+        async fn get_topology_info(
+            &self,
+            request: Request<nmxc_model::GetTopologyInfoRequest>,
+        ) -> Result<Response<nmxc_model::FmTopologyInfo>, Status> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(Call::Topology(request.into_inner()));
+
+            Ok(Response::new(nmxc_model::FmTopologyInfo {
+                server_header: self.header.clone(),
+                ..Default::default()
+            }))
+        }
+
+        async fn get_switch_node_info_list(
+            &self,
+            request: Request<nmxc_model::GetSwitchNodeInfoListRequest>,
+        ) -> Result<Response<nmxc_model::GetSwitchNodeInfoListResponse>, Status> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(Call::Switches(request.into_inner()));
+
+            Ok(Response::new(nmxc_model::GetSwitchNodeInfoListResponse {
+                server_header: self.header.clone(),
+                ..Default::default()
+            }))
+        }
+
+        async fn get_compute_node_info_list(
+            &self,
+            request: Request<nmxc_model::GetComputeNodeInfoListRequest>,
+        ) -> Result<Response<nmxc_model::GetComputeNodeInfoListResponse>, Status> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(Call::Computes(request.into_inner()));
+
+            Ok(Response::new(nmxc_model::GetComputeNodeInfoListResponse {
+                server_header: self.header.clone(),
+                ..Default::default()
+            }))
         }
     }
 
-    impl tonic::server::NamedService for ObservationService {
-        const NAME: &'static str = "nmx_c.NMX_Controller";
+    /// Owns the generated server and stops outstanding requests when a test ends.
+    struct TestServer {
+        client: NmxcApi,
+        calls: Arc<Mutex<Vec<Call>>>,
+        paths: Arc<Mutex<Vec<String>>>,
+        task: tokio::task::JoinHandle<()>,
     }
 
-    #[tokio::test]
-    async fn observation_rpcs_use_official_paths_and_reject_unsuccessful_headers() {
-        for return_code in [Some(1), Some(503), None] {
+    impl TestServer {
+        async fn start(return_code: Option<i32>, timeout: Duration, hang: bool) -> Self {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let calls = Arc::new(Mutex::new(Vec::new()));
+            let paths = Arc::new(Mutex::new(Vec::new()));
+            let received_paths = Arc::clone(&paths);
 
-            let service = ObservationService {
-                header: return_code.map(|return_code| nmxc_model::NmxServerHeader {
+            let controller = Controller {
+                header: return_code.map(|return_code| nmxc_model::ServerHeader {
                     return_code,
                     ..Default::default()
                 }),
                 calls: calls.clone(),
-                file_configs: None,
+                hang,
             };
 
-            let cancellation = tokio_util::sync::CancellationToken::new();
-            let shutdown = cancellation.clone();
+            let capture_path = MapRequestLayer::new(move |request: http::Request<_>| {
+                received_paths
+                    .lock()
+                    .unwrap()
+                    .push(request.uri().path().to_owned());
 
-            let server = tokio::spawn(async move {
+                request
+            });
+
+            let task = tokio::spawn(async move {
                 tonic::transport::Server::builder()
-                    .add_service(service)
-                    .serve_with_incoming_shutdown(
-                        TcpListenerStream::new(listener),
-                        shutdown.cancelled(),
-                    )
+                    .layer(capture_path)
+                    .add_service(NmxControllerServer::new(controller))
+                    .serve_with_incoming(TcpListenerStream::new(listener))
                     .await
                     .unwrap();
             });
@@ -421,31 +498,53 @@ mod tests {
                 .await
                 .unwrap();
 
-            let mut client = NmxcApi::new(channel, Duration::from_secs(2));
+            Self {
+                client: NmxcApi::new(channel, timeout),
+                calls,
+                paths,
+                task,
+            }
+        }
+    }
+
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn generated_rpcs_preserve_requests_and_validate_every_response_header() {
+        for return_code in [Some(1), Some(503), None] {
+            let mut server = TestServer::start(return_code, Duration::from_secs(2), false).await;
+            let client = &mut server.client;
+            let entry = managed_config::StaticConfigEntry::new("fm_config", "MODE", "enabled")
+                .expect("valid static config entry");
 
             let results = [
+                client.hello("gateway").await.map(|_| ()),
                 client
-                    .get_domain_state_info("gateway")
+                    .get_static_config("fm_config", "MODE", "gateway")
                     .await
-                    .map(|response| {
-                        assert_eq!(response.control_plane_state, 0);
-                        assert_eq!(response.nmx_controller_health, 0);
-                    }),
-                client.get_topology_info("gateway").await.map(|response| {
-                    assert!(response.device_topo_info.is_empty());
-                }),
+                    .map(|_| ()),
+                client
+                    .get_static_config_files(&["fm_config", "sm_config"], "gateway")
+                    .await
+                    .map(|_| ()),
+                client
+                    .set_static_config(&entry, "gateway")
+                    .await
+                    .map(|_| ()),
+                client.get_domain_state_info("gateway").await.map(|_| ()),
+                client.get_topology_info("gateway").await.map(|_| ()),
                 client
                     .get_switch_node_info_list("gateway")
                     .await
-                    .map(|response| {
-                        assert!(response.node_info_list.is_empty());
-                    }),
+                    .map(|_| ()),
                 client
                     .get_compute_node_info_list("gateway")
                     .await
-                    .map(|response| {
-                        assert!(response.node_info_list.is_empty());
-                    }),
+                    .map(|_| ()),
             ];
 
             for result in results {
@@ -456,82 +555,149 @@ mod tests {
                 }
             }
 
-            let expected = [
-                "/nmx_c.NMX_Controller/GetDomainStateInfo",
-                "/nmx_c.NMX_Controller/GetTopologyInfo",
-                "/nmx_c.NMX_Controller/GetSwitchNodeInfoList",
-                "/nmx_c.NMX_Controller/GetComputeNodeInfoList",
-            ]
-            .map(|path| (path.to_owned(), "gateway".to_owned()));
+            assert_eq!(
+                *server.paths.lock().unwrap(),
+                [
+                    "/nmx_c.NMX_Controller/Hello",
+                    "/nmx_c.NMX_Controller/GetStaticConfig",
+                    "/nmx_c.NMX_Controller/GetStaticConfig",
+                    "/nmx_c.NMX_Controller/SetStaticConfig",
+                    "/nmx_c.NMX_Controller/GetDomainStateInfo",
+                    "/nmx_c.NMX_Controller/GetTopologyInfo",
+                    "/nmx_c.NMX_Controller/GetSwitchNodeInfoList",
+                    "/nmx_c.NMX_Controller/GetComputeNodeInfoList",
+                ]
+            );
 
-            assert_eq!(*calls.lock().unwrap(), expected);
-
-            cancellation.cancel();
-            server.await.unwrap();
+            assert_eq!(
+                *server.calls.lock().unwrap(),
+                [
+                    Call::Hello(nmxc_model::ClientHello {
+                        gateway_id: "gateway".into(),
+                        major_version: 2,
+                        minor_version: 60,
+                    }),
+                    Call::GetStaticConfig(nmxc_model::GetStaticConfigRequest {
+                        context: None,
+                        config_request: Some(ConfigRequest::ConfigKeys(nmxc_model::ConfigKeys {
+                            config_key: vec![nmxc_model::ConfigKey {
+                                config_file_name: "fm_config".into(),
+                                key: "MODE".into()
+                            }],
+                        })),
+                        gateway_id: "gateway".into(),
+                    }),
+                    Call::GetStaticConfig(nmxc_model::GetStaticConfigRequest {
+                        context: None,
+                        config_request: Some(ConfigRequest::ConfigFiles(nmxc_model::ConfigFiles {
+                            config_file: ["fm_config", "sm_config"]
+                                .map(|file| nmxc_model::ConfigFile {
+                                    config_file_name: file.into()
+                                })
+                                .into(),
+                        })),
+                        gateway_id: "gateway".into(),
+                    }),
+                    Call::SetStaticConfig(nmxc_model::SetStaticConfigRequest {
+                        gateway_id: "gateway".into(),
+                        static_config: Some(nmxc_model::StaticConfig {
+                            context: Some(nmxc_model::Context::default()),
+                            config: Some(Config::ConfigKeyVals(nmxc_model::ConfigKeyVals {
+                                config_key_val: vec![nmxc_model::ConfigKeyVal {
+                                    config_file_name: "fm_config".into(),
+                                    key: "MODE".into(),
+                                    value: "enabled".into()
+                                }],
+                            })),
+                        }),
+                    }),
+                    Call::Domain(nmxc_model::GetDomainStateInfoRequest {
+                        context: None,
+                        gateway_id: "gateway".into()
+                    }),
+                    Call::Topology(nmxc_model::GetTopologyInfoRequest {
+                        context: None,
+                        gateway_id: "gateway".into()
+                    }),
+                    Call::Switches(nmxc_model::GetSwitchNodeInfoListRequest {
+                        context: None,
+                        loc_list: vec![],
+                        gateway_id: "gateway".into()
+                    }),
+                    Call::Computes(nmxc_model::GetComputeNodeInfoListRequest {
+                        context: None,
+                        loc_list: vec![],
+                        gateway_id: "gateway".into()
+                    }),
+                ]
+            );
         }
     }
 
     #[tokio::test]
-    async fn set_static_config_file_preserves_wire_content_and_validates_acknowledgement() {
+    async fn hello_version_mismatch_reports_attempted_version_and_preserves_return_code() {
+        let mut server = TestServer::start(Some(7), Duration::from_secs(2), false).await;
+
+        let hello = server.client.hello("g").await;
+
+        let write = server
+            .client
+            .set_static_config_file("fm_config", "MODE=enabled", "g")
+            .await;
+
+        let error = hello.unwrap_err();
+
+        assert!(matches!(
+            error,
+            NmxcError::HelloVersionMismatch {
+                major_version: 2,
+                minor_version: 60,
+            }
+        ));
+
+        assert_eq!(error.nmx_return_code(), Some(7));
+
+        assert_eq!(
+            error.to_string(),
+            "NMX-C Hello version mismatch (sent 2.60)"
+        );
+
+        assert!(matches!(
+            write,
+            Err(NmxcError::NmxReturnCode {
+                return_code: 7,
+                operation: "SetStaticConfig",
+            })
+        ));
+
+        let calls = server.calls.lock().unwrap();
+
+        let [Call::Hello(request), Call::SetStaticConfig(_)] = calls.as_slice() else {
+            panic!("expected Hello followed by SetStaticConfig");
+        };
+
+        // Gateway tag 1, major version tag 2, and minor version tag 3.
+        assert_eq!(request.encode_to_vec(), b"\x0a\x01g\x10\x02\x18\x3c");
+    }
+
+    #[tokio::test]
+    async fn generated_file_write_preserves_content_and_validates_acknowledgement() {
         for content in [
             "",
             "# Retained settings\r\nCUSTOM = keep\nCUSTOM_UNICODE = \u{03bb}\n",
         ] {
             for return_code in [Some(1), Some(3), None] {
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let address = listener.local_addr().unwrap();
-                let calls = Arc::new(Mutex::new(Vec::new()));
-                let file_configs = Arc::new(Mutex::new(Vec::new()));
+                let mut server =
+                    TestServer::start(return_code, Duration::from_secs(2), false).await;
 
-                let header = return_code.map(|return_code| nmxc_model::NmxServerHeader {
-                    domain_uuid: "domain".to_owned(),
-                    app_uuid: "controller".to_owned(),
-                    app_ver: "version".to_owned(),
-                    return_code,
-                });
-
-                let service = ObservationService {
-                    header: header.clone(),
-                    calls: calls.clone(),
-                    file_configs: Some(file_configs.clone()),
-                };
-
-                let cancellation = tokio_util::sync::CancellationToken::new();
-                let _shutdown_guard = cancellation.clone().drop_guard();
-                let shutdown = cancellation.clone();
-
-                let server = tokio::spawn(async move {
-                    tonic::transport::Server::builder()
-                        .add_service(service)
-                        .serve_with_incoming_shutdown(
-                            TcpListenerStream::new(listener),
-                            shutdown.cancelled(),
-                        )
-                        .await
-                        .unwrap();
-                });
-
-                let channel = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
-                    .unwrap()
-                    .connect()
-                    .await
-                    .unwrap();
-
-                let mut client = NmxcApi::new(channel, Duration::from_secs(2));
-
-                let result = client
-                    .set_static_config_file("fm_config", content, "file-gateway")
+                let result = server
+                    .client
+                    .set_static_config_file("fm_config", content, "gateway")
                     .await;
 
                 match return_code {
-                    Some(1) => assert_eq!(result.unwrap().server_header, header),
-                    Some(code) => assert!(matches!(
-                        result,
-                        Err(NmxcError::NmxReturnCode {
-                            return_code,
-                            operation: "SetStaticConfig"
-                        }) if return_code == code
-                    )),
+                    Some(1) => assert_eq!(result.unwrap().server_header.unwrap().return_code, 1),
+                    Some(code) => assert_eq!(result.unwrap_err().nmx_return_code(), Some(code)),
                     None => assert!(matches!(
                         result,
                         Err(NmxcError::MissingServerHeader {
@@ -541,32 +707,66 @@ mod tests {
                 }
 
                 assert_eq!(
-                    *calls.lock().unwrap(),
-                    [(
-                        "/nmx_c.NMX_Controller/SetStaticConfig".to_owned(),
-                        "file-gateway".to_owned()
-                    )]
-                );
-
-                assert_eq!(
-                    *file_configs.lock().unwrap(),
-                    [WrittenStaticConfig {
-                        context: Some(nmxc_model::NmxContext {
-                            context: String::new()
+                    *server.calls.lock().unwrap(),
+                    [Call::SetStaticConfig(nmxc_model::SetStaticConfigRequest {
+                        gateway_id: "gateway".into(),
+                        static_config: Some(nmxc_model::StaticConfig {
+                            context: Some(nmxc_model::Context::default()),
+                            config: Some(Config::ConfigFileContents(
+                                nmxc_model::ConfigFileContents {
+                                    config_file_content: vec![nmxc_model::ConfigFileContent {
+                                        config_file_name: "fm_config".into(),
+                                        config_file_content: content.into()
+                                    }],
+                                }
+                            )),
                         }),
-                        key_values: None,
-                        file_contents: Some(nmxc_model::NmxConfigFileContents {
-                            config_file_content: vec![nmxc_model::NmxConfigFileContent {
-                                config_file_name: "fm_config".to_owned(),
-                                config_file_content: content.to_owned()
-                            }]
-                        })
-                    }]
+                    })]
                 );
-
-                cancellation.cancel();
-                server.await.unwrap();
             }
         }
+    }
+
+    #[tokio::test]
+    async fn generated_file_write_preserves_wire_field_numbers() {
+        let mut server = TestServer::start(Some(1), Duration::from_secs(2), false).await;
+
+        server
+            .client
+            .set_static_config_file("f", "text", "g")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *server.paths.lock().unwrap(),
+            ["/nmx_c.NMX_Controller/SetStaticConfig"]
+        );
+
+        let calls = server.calls.lock().unwrap();
+
+        let [Call::SetStaticConfig(request)] = calls.as_slice() else {
+            panic!("expected one SetStaticConfig request");
+        };
+
+        // Gateway tag 1 and static config tag 2. The nested message carries
+        // the empty context at tag 1 and the file-content variant at tag 3.
+        let wire = b"\x0a\x01g\x12\x0f\x0a\x00\x1a\x0b\x0a\x09\x0a\x01f\x12\x04text";
+
+        assert_eq!(request.encode_to_vec(), wire.as_slice());
+    }
+
+    #[tokio::test]
+    async fn generated_rpc_deadline_bounds_an_unresponsive_controller() {
+        let mut server = TestServer::start(Some(1), Duration::from_millis(100), true).await;
+
+        let result = tokio::time::timeout(Duration::from_secs(2), server.client.hello("gateway"))
+            .await
+            .expect("the client deadline must finish the RPC");
+
+        let NmxcError::Status(status) = result.unwrap_err() else {
+            panic!("expected a gRPC deadline status");
+        };
+
+        assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
     }
 }

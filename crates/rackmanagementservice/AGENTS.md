@@ -44,13 +44,10 @@ audit.
 
 When adding or changing a platform, vendor, or node role:
 
-1. Add or update its `NodeType` in `src/domain/node.rs`.
-1. Update every canonical metadata mapping:
-   - `NodeType::as_str`
-   - `NodeType::kind`
-   - `NodeType::product_family`
-   - `NodeType::uses_host_management_endpoint`
-   - `NodeType::nvfwupd_server_profile`
+1. Declare the `NodeType` variant, stable configuration name, and device kind in
+   `src/domain/node.rs`.
+1. Update `NodeType::product_family` and `NodeType::nvfwupd_server_profile`.
+1. Verify `NodeType::uses_host_management_endpoint` for the declared device kind.
 1. Add the type to `node_type_metadata_is_canonical`.
 1. Add a `ProductFamily` only when the hardware needs a distinct registered
    rack family. Update its stable rack type and display model together.

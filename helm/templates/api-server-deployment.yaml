@@ -7,6 +7,13 @@
 {{- include "rack-manager.validateDbSecretKeys" . -}}
 {{- $firmwareUsePvc := eq (include "rack-manager.firmwareUsePvc" .) "true" }}
 {{- $firmwarePvcName := include "rack-manager.firmwarePvcName" . }}
+{{- $logCollection := .Values.apiServer.logCollection | default dict }}
+{{- /* The claim only counts with collection on: off, a claim left in the
+values must not keep pods from starting. */}}
+{{- $logBundleClaim := "" }}
+{{- if dig "enabled" false $logCollection }}
+{{- $logBundleClaim = dig "persistentVolumeClaim" "" $logCollection | trim }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -144,6 +151,11 @@ spec:
             - name: firmware-storage
               mountPath: {{ .Values.apiServer.firmwareMountPath }}
               readOnly: false
+            {{- if $logBundleClaim }}
+            - name: log-bundles
+              mountPath: {{ dig "outputRoot" "/var/lib/rms/log-bundles" $logCollection | quote }}
+              readOnly: false
+            {{- end }}
             {{- if .Values.apiServer.tls.enabled }}
             - name: api-server-tls
               mountPath: {{ .Values.apiServer.tls.secretMountPath }}
@@ -234,6 +246,11 @@ spec:
             path: {{ .Values.apiServer.firmwareStoragePath }}
             type: DirectoryOrCreate
           {{- end }}
+        {{- if $logBundleClaim }}
+        - name: log-bundles
+          persistentVolumeClaim:
+            claimName: {{ $logBundleClaim | quote }}
+        {{- end }}
         {{- if .Values.apiServer.tls.enabled }}
         - name: api-server-tls
           secret:

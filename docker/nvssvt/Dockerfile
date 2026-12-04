@@ -27,14 +27,14 @@
 # --build-arg NVSSVT_VERSION=<version>.
 #
 # Build with this directory as the context (BuildKit is required):
-#   docker build -t nvssvt-server:2.0.0-QS2 docker/nvssvt
-#   docker buildx build --platform linux/arm64 -t nvssvt-server:2.0.0-QS2 docker/nvssvt
+#   docker build -t nvssvt-server:2.0.0 docker/nvssvt
+#   docker buildx build --platform linux/arm64 -t nvssvt-server:2.0.0 docker/nvssvt
 # Run:
-#   docker run --rm --network host nvssvt-server:2.0.0-QS2
+#   docker run --rm --network host nvssvt-server:2.0.0
 # The API has no authentication, so it listens on 127.0.0.1 only; RMS reaches
 # it over the pod's shared loopback. To publish it from a local container for
 # testing instead, override the bind address:
-#   docker run --rm -p 127.0.0.1:8000:8000 nvssvt-server:2.0.0-QS2 \
+#   docker run --rm -p 127.0.0.1:8000:8000 nvssvt-server:2.0.0 \
 #     uvicorn nvssvt_server:app --host 0.0.0.0 --port 8000
 
 FROM python:3.12-slim
@@ -42,7 +42,11 @@ FROM python:3.12-slim
 ARG TARGETARCH
 ARG NVSSVT_VERSION=
 
-RUN pip install --no-cache-dir fastapi==0.115.6 uvicorn==0.34.0 pyyaml==6.0.2
+RUN pip install --no-cache-dir fastapi==0.115.6 uvicorn==0.34.0
+# NVSSVT's preflight checks shell out to ping.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends iputils-ping \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 

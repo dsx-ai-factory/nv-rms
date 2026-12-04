@@ -6,66 +6,11 @@ Read and change node power state, and run the coordinated rack cold reboot.
 
 | RPC | Execution | Summary |
 | --- | --- | --- |
-| [`SetPowerState`](#setpowerstate) | Synchronous | SetPowerState controls the power state of a single node. |
 | [`BatchSetPowerState`](#batchsetpowerstate) | Synchronous | BatchSetPowerState controls power for caller-supplied nodes without requiring them to be registered in RMS inventory. |
-| [`GetPowerState`](#getpowerstate) | Synchronous | GetPowerState retrieves the current power state of a node. |
 | [`BatchGetPowerState`](#batchgetpowerstate) | Synchronous | BatchGetPowerState retrieves the current power state for caller-supplied nodes without requiring them to be registered in RMS inventory. |
 | [`ExecuteColdReboot`](#executecoldreboot) | Asynchronous, one job | Run the full rack cold reboot sequence on caller-supplied nodes as one asynchronous job. |
 
 For definitions of execution modes and job polling, refer to [Async jobs](../async-jobs.md).
-
-## SetPowerState
-
-`rack_manager.RackManager/SetPowerState`
-
-SetPowerState controls the power state of a single node. Supports power on, power off, and power reset operations.
-
-| Property | Value |
-| --- | --- |
-| Execution | **Synchronous.** The response carries the full result. |
-| Target | **Registered inventory.** Reads or changes nodes and racks stored in RMS inventory. |
-| Behavior details | [Operations guide](../../operations/power-control.md) |
-| Protobuf reference | [`SetPowerState`](/rms/api-reference/protobuf-reference/rack-manager/rack-manager/rack-manager-set-power-state) |
-
-**Request:** [`SetPowerStateRequest`](types-rack-manager.md#setpowerstaterequest)
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `node_id` | `string` | Target node identifier |
-| `operation` | [`PowerOperation`](types-rack-manager.md#poweroperation) | Power operation to perform |
-| `rack_id` | `string` | Rack containing the target node |
-
-**Response:** [`SetPowerStateResponse`](types-rack-manager.md#setpowerstateresponse)
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `status` | [`ReturnCode`](types-rack-manager.md#returncode) | RETURN_CODE_SUCCESS if power operation completed, RETURN_CODE_FAILURE otherwise |
-
-**Errors:** Refer to [Conventions](../conventions.md#error-handling) for how RMS reports failures. This RPC also returns these gRPC errors:
-
-- `INVALID_ARGUMENT`: The `operation` value is not a valid `PowerOperation`.
-
-<Accordion title="Example request">
-
-Replace each `<placeholder>` with a real value. Define `RMS_GRPCURL_FLAGS` and `RMS_ADDR` as described in [Getting started](../getting-started.md#call-an-rpc-with-grpcurl).
-
-```bash
-grpcurl $RMS_GRPCURL_FLAGS \
-  -d '{
-  "node_id": "<node_id>",
-  "operation": "POWER_OPERATION_OFF",
-  "rack_id": "<rack_id>"
-}' \
-  "$RMS_ADDR" rack_manager.RackManager/SetPowerState
-```
-
-The `rack_manager_client` test client offers an equivalent command:
-
-```bash
-rack_manager_client <host> <port> power <rack_id> <node_id> <operation>
-```
-
-</Accordion>
 
 ## BatchSetPowerState
 
@@ -171,58 +116,6 @@ The `rack_manager_client` test client offers an equivalent command:
 
 ```bash
 rack_manager_client <host> <port> batch_set_power_state <nodes.csv> <operation>
-```
-
-</Accordion>
-
-## GetPowerState
-
-`rack_manager.RackManager/GetPowerState`
-
-GetPowerState retrieves the current power state of a node. Returns the current state (ON, OFF, or UNKNOWN).
-
-| Property | Value |
-| --- | --- |
-| Execution | **Synchronous.** The response carries the full result. |
-| Target | **Registered inventory.** Reads or changes nodes and racks stored in RMS inventory. |
-| Behavior details | [Operations guide](../../operations/power-control.md) |
-| Protobuf reference | [`GetPowerState`](/rms/api-reference/protobuf-reference/rack-manager/rack-manager/rack-manager-get-power-state) |
-
-**Request:** [`GetPowerStateRequest`](types-rack-manager.md#getpowerstaterequest)
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `node_id` | `string` | Target node identifier |
-| `rack_id` | `string` | Rack containing the target node |
-
-**Response:** [`GetPowerStateResponse`](types-rack-manager.md#getpowerstateresponse)
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `status` | [`ReturnCode`](types-rack-manager.md#returncode) | RETURN_CODE_SUCCESS if query completed, RETURN_CODE_FAILURE otherwise |
-| `node_id` | `string` | Node identifier (echoed from request) |
-| `pstate` | `string` | Current power state: "ON", "OFF", or "UNKNOWN" |
-| `rack_id` | `string` | Rack identifier (echoed from request) |
-
-**Errors:** Refer to [Conventions](../conventions.md#error-handling) for how RMS reports failures.
-
-<Accordion title="Example request">
-
-Replace each `<placeholder>` with a real value. Define `RMS_GRPCURL_FLAGS` and `RMS_ADDR` as described in [Getting started](../getting-started.md#call-an-rpc-with-grpcurl).
-
-```bash
-grpcurl $RMS_GRPCURL_FLAGS \
-  -d '{
-  "node_id": "<node_id>",
-  "rack_id": "<rack_id>"
-}' \
-  "$RMS_ADDR" rack_manager.RackManager/GetPowerState
-```
-
-The `rack_manager_client` test client offers an equivalent command:
-
-```bash
-rack_manager_client <host> <port> status <rack_id> <node_id>
 ```
 
 </Accordion>

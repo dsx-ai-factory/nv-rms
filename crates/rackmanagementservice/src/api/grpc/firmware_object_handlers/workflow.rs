@@ -250,6 +250,7 @@ impl RackManagerServiceImpl {
                 self.artifact_require_sha256,
                 &self.artifact_download_policy,
                 &CancellationToken::new(),
+                None,
             )
             .await?
         };
@@ -302,7 +303,7 @@ impl RackManagerServiceImpl {
             precreated.jobs.len() as u32,
             precreated.failed_nodes,
             precreated.node_results,
-            "Created firmware object apply jobs. Stage 0 plans and prepares artifacts; use GetFirmwareJobStatus to track completion.",
+            "Created firmware object apply jobs. Stage 0 plans and prepares artifacts; use GetJobStatus to track completion.",
         );
         if !precreated.jobs.is_empty() {
             self.spawn_firmware_apply(request, precreated.jobs);
@@ -328,15 +329,56 @@ impl RackManagerServiceImpl {
                         "manifest contains no downloadable artifacts".to_owned(),
                     ));
                 }
-                artifacts::materialize(
+
+                // At most one completion per planned artifact can be queued, so
+                // downloads never wait for storage to free channel capacity.
+                let (updates, mut changes) = tokio::sync::mpsc::channel(artifacts.len());
+
+                let downloads = artifacts::materialize(
                     &artifacts,
                     &cache,
                     access_token.as_deref(),
                     service.artifact_require_sha256,
                     &service.artifact_download_policy,
                     &cancel,
-                )
-                .await
+                    Some(updates),
+                );
+
+                let publication = async {
+                    while let Some(artifact_id) = changes.recv().await {
+                        catalog.ready_artifacts.insert(artifact_id);
+
+                        // Batch completions received while the previous write ran.
+                        while let Ok(artifact_id) = changes.try_recv() {
+                            catalog.ready_artifacts.insert(artifact_id);
+                        }
+
+                        if cancel.is_cancelled() {
+                            return;
+                        }
+
+                        let result = match serde_json::to_value(&catalog) {
+                            Ok(value) => service
+                                .backends
+                                .firmware_objects
+                                .finish_preparation(&firmware.id, firmware.created, value, false)
+                                .await
+                                .map(|_| ())
+                                .map_err(|error| error.message),
+                            Err(error) => Err(error.to_string()),
+                        };
+
+                        if let Err(error) = result {
+                            tracing::warn!(object_id = firmware.id, %error, "cannot publish artifact preparation progress");
+                        }
+                    }
+                };
+
+                // Drain all completions and finish publication before the final
+                // write so progress cannot overwrite the terminal state.
+                let (result, ()) = tokio::join!(downloads, publication);
+
+                result
             };
             let result = std::panic::AssertUnwindSafe(work)
                 .catch_unwind()
@@ -509,6 +551,7 @@ impl RackManagerServiceImpl {
                 self.artifact_require_sha256,
                 &self.artifact_download_policy,
                 &CancellationToken::new(),
+                None,
             )
             .await?
         };

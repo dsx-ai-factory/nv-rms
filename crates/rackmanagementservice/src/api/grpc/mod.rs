@@ -20,6 +20,7 @@ pub mod conversions;
 pub mod firmware_handlers;
 pub mod firmware_object_handlers;
 pub mod inventory_handlers;
+mod job_listing;
 pub mod mtls_reload;
 pub mod node_type_resolver;
 pub mod nvssvt_handlers;
@@ -43,8 +44,8 @@ pub(crate) mod node_recovery;
 
 #[allow(clippy::all, unused_qualifications)]
 pub mod proto {
-    pub mod switch_client {
-        tonic::include_proto!("switch_client");
+    pub mod nmx_c {
+        tonic::include_proto!("nmx_c");
     }
 
     pub mod gnmi {

@@ -28,6 +28,7 @@ pub mod compute_gb200_wiwynn;
 pub mod compute_gb300_lenovo;
 pub mod compute_gb300_nvidia;
 pub mod compute_gb300_supermicro;
+pub mod compute_lp30_nvidia;
 pub mod compute_vrnvl72_nvidia;
 pub mod nvfwupd_adapter;
 pub(crate) mod nvos;

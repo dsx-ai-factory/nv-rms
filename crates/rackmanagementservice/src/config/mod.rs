@@ -46,6 +46,7 @@
 //! | `[logging]`   | [`RmsLoggingConfig`]  |
 //! | `[tracing]`   | [`RmsTracingConfig`]  |
 //! | `[workflows]` | [`RmsWorkflowConfig`] |
+//! | `[log_collection]` | [`RmsLogCollectionConfig`] |
 //!
 //! The loader is figment-based: the file is read once into a `Toml::string`
 //! provider merged with a narrowly scoped `Env` provider, then extracted into
@@ -161,6 +162,10 @@ fn default_recovered_credential_save_timeout_seconds() -> NonZeroU64 {
     nonzero_secs(WorkflowTimings::default().recovered_credential_save_timeout)
 }
 
+fn default_password_recovery_timeout_seconds() -> NonZeroU64 {
+    nonzero_secs(WorkflowTimings::default().password_recovery_timeout)
+}
+
 fn default_firmware_task_poll_interval_seconds() -> NonZeroU64 {
     nonzero_secs(FirmwareTaskPollOptions::default().interval)
 }
@@ -189,6 +194,17 @@ fn default_max_tracked_jobs() -> NonZeroUsize {
 
 fn default_terminal_job_ttl_seconds() -> NonZeroU64 {
     NonZeroU64::new(86_400).expect("86_400 is non-zero")
+}
+
+fn default_log_collection_output_root() -> AbsolutePath {
+    // SAFETY: the literal starts at the root.
+    AbsolutePath::try_from(PathBuf::from("/var/lib/rms/log-bundles")).expect("absolute")
+}
+
+/// The objective for one tray, not a measurement.
+fn default_log_collection_timeout_seconds() -> NonZeroU64 {
+    // SAFETY: the literal is not zero.
+    NonZeroU64::new(600).expect("600 is non-zero")
 }
 
 fn default_enable_timestamps() -> bool {
@@ -311,7 +327,7 @@ impl RawFlintDeviceCounts {
 
 /// Recovery profiles loaded from `[workflows]`, one opaque table per
 /// profile. RMS does not interpret a table: the node type that binds to
-/// the profile at add_nodes parses the fields it understands and rejects
+/// the profile during node construction parses the fields it understands and rejects
 /// the rest. Startup checks only that every profile has a non-empty name
 /// and maps to a table.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -1030,6 +1046,13 @@ pub struct RmsWorkflowConfig {
     #[serde(default = "default_recovered_credential_save_timeout_seconds")]
     pub recovered_credential_save_timeout_seconds: NonZeroU64,
 
+    /// Longest RMS waits for NVOS to confirm a replacement admin password
+    /// during factory-default recovery over the mandatory SSH prompt. Older
+    /// NVOS builds can stay silent for minutes before committing it. RMS
+    /// returns as soon as NVOS confirms, so this is an upper bound.
+    #[serde(default = "default_password_recovery_timeout_seconds")]
+    pub password_recovery_timeout_seconds: NonZeroU64,
+
     /// Maximum number of async job records the tracker retains.
     #[serde(default = "default_max_tracked_jobs")]
     pub max_tracked_jobs: NonZeroUsize,
@@ -1087,6 +1110,7 @@ impl Default for RmsWorkflowConfig {
             onie_recovery_timeout_seconds: default_onie_recovery_timeout_seconds(),
             recovered_credential_save_timeout_seconds:
                 default_recovered_credential_save_timeout_seconds(),
+            password_recovery_timeout_seconds: default_password_recovery_timeout_seconds(),
             max_tracked_jobs: default_max_tracked_jobs(),
             terminal_job_ttl_seconds: default_terminal_job_ttl_seconds(),
             expected_inventory_profiles: ExpectedInventoryProfiles::default(),
@@ -1094,6 +1118,71 @@ impl Default for RmsWorkflowConfig {
             artifact_https_hosts: Vec::new(),
             artifact_allow_private_targets: default_artifact_allow_private_targets(),
             recovery_profiles: RecoveryProfiles::default(),
+        }
+    }
+}
+
+/// A path that starts at the root. Loading refuses a relative one, since
+/// RMS's working directory is not part of its configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "PathBuf", into = "PathBuf")]
+pub struct AbsolutePath(PathBuf);
+
+impl AbsolutePath {
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl TryFrom<PathBuf> for AbsolutePath {
+    type Error = String;
+
+    fn try_from(path: PathBuf) -> Result<Self, Self::Error> {
+        if path.is_absolute() {
+            Ok(Self(path))
+        } else {
+            Err(format!("{} is not an absolute path", path.display()))
+        }
+    }
+}
+
+impl From<AbsolutePath> for PathBuf {
+    fn from(path: AbsolutePath) -> Self {
+        path.0
+    }
+}
+
+/// `[log_collection]` section: nvdebug runs after a failed firmware or switch
+/// image job. `crate::log_collector::NvDebug` reads it at startup.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RmsLogCollectionConfig {
+    /// Collect after a failed firmware or switch image job. Off by default.
+    #[serde(default)]
+    pub enabled: bool,
+
+    /// The nvdebug executable. Required when `enabled` is true: RMS refuses
+    /// to start without it.
+    #[serde(default)]
+    pub nvdebug_path: Option<AbsolutePath>,
+
+    /// The directory that holds one directory per log bundle.
+    #[serde(default = "default_log_collection_output_root")]
+    pub output_root: AbsolutePath,
+
+    /// Seconds one nvdebug run may take before RMS stops it. nvdebug bounds
+    /// each request and some collectors, but not a whole run, so without this
+    /// a failed job could wait on its logs forever.
+    #[serde(default = "default_log_collection_timeout_seconds")]
+    pub timeout_seconds: NonZeroU64,
+}
+
+impl Default for RmsLogCollectionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            nvdebug_path: None,
+            output_root: default_log_collection_output_root(),
+            timeout_seconds: default_log_collection_timeout_seconds(),
         }
     }
 }
@@ -1137,6 +1226,11 @@ pub struct RmsConfig {
     /// `[workflows]` section: firmware staging and long-running job tracking.
     #[serde(default)]
     pub workflows: RmsWorkflowConfig,
+
+    /// `[log_collection]` section: nvdebug runs after a failed firmware or
+    /// switch image job.
+    #[serde(default)]
+    pub log_collection: RmsLogCollectionConfig,
 }
 
 impl Default for RmsConfig {
@@ -1308,6 +1402,11 @@ mod tests {
             );
 
             assert_eq!(
+                config.workflows.password_recovery_timeout_seconds.get(),
+                600
+            );
+
+            assert_eq!(
                 config.workflows.firmware_task_poll_interval_seconds.get(),
                 firmware_task_defaults.interval.as_secs()
             );
@@ -1465,6 +1564,7 @@ mod tests {
                 compute_power_on_poll_interval_seconds = 10
                 onie_recovery_timeout_seconds = 1200
                 recovered_credential_save_timeout_seconds = 420
+                password_recovery_timeout_seconds = 900
                 max_tracked_jobs = 500
                 terminal_job_ttl_seconds = 600
 
@@ -1546,6 +1646,11 @@ mod tests {
             );
 
             assert_eq!(
+                config.workflows.password_recovery_timeout_seconds.get(),
+                900
+            );
+
+            assert_eq!(
                 config.workflows.firmware_task_poll_interval_seconds,
                 NonZeroU64::new(45).unwrap()
             );
@@ -1605,6 +1710,7 @@ mod tests {
             "apply_history_timeout_seconds",
             "onie_recovery_timeout_seconds",
             "recovered_credential_save_timeout_seconds",
+            "password_recovery_timeout_seconds",
         ] {
             Jail::expect_with(|jail| {
                 jail.clear_env();
@@ -2242,5 +2348,64 @@ mod tests {
             assert!(err.contains("db_pool_max"), "got: {err}");
             Ok(())
         });
+    }
+
+    #[test]
+    fn log_collection_is_off_by_default() {
+        Jail::expect_with(|jail| {
+            jail.clear_env();
+            jail.create_file("config.toml", "")?;
+            let section = load("config.toml").unwrap().log_collection;
+
+            assert!(!section.enabled);
+            assert!(section.nvdebug_path.is_none());
+            assert_eq!(
+                section.output_root.as_path(),
+                Path::new("/var/lib/rms/log-bundles")
+            );
+            assert_eq!(section.timeout_seconds.get(), 600);
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn log_collection_loads_a_configured_section() {
+        Jail::expect_with(|jail| {
+            jail.clear_env();
+            jail.create_file(
+                "config.toml",
+                "[log_collection]\nenabled = true\nnvdebug_path = \"/opt/nvdebug/nvdebug\"\n\
+                 output_root = \"/data/log-bundles\"\ntimeout_seconds = 900\n",
+            )?;
+            let section = load("config.toml").unwrap().log_collection;
+
+            assert!(section.enabled);
+            assert_eq!(
+                section.nvdebug_path.as_ref().map(AbsolutePath::as_path),
+                Some(Path::new("/opt/nvdebug/nvdebug"))
+            );
+            assert_eq!(
+                section.output_root.as_path(),
+                Path::new("/data/log-bundles")
+            );
+            assert_eq!(section.timeout_seconds.get(), 900);
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn log_collection_refuses_relative_paths_and_a_zero_timeout() {
+        for section in [
+            "nvdebug_path = \"nvdebug\"",
+            "output_root = \"log-bundles\"",
+            "timeout_seconds = 0",
+        ] {
+            Jail::expect_with(|jail| {
+                jail.clear_env();
+                jail.create_file("config.toml", &format!("[log_collection]\n{section}\n"))?;
+                assert!(load("config.toml").is_err(), "{section}");
+                Ok(())
+            });
+        }
     }
 }
