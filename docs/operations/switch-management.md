@@ -11,15 +11,16 @@ logical NVLink domain partitions.
 
 | Stage | RMS involved? | Notes |
 | --- | --- | --- |
-| Ingesting Switches | Yes | RMS is used for ingesting switches. |
 | Firmware and NVOS system image management | Yes | See [Switch firmware and system images](#switch-firmware-and-system-images). |
 | Certificates, passwords, mTLS | Yes | See [Switch certificates, credentials, and attestation](#switch-certificates-credentials-and-attestation). |
-| NMX-C setup and healthy cluster formation | Yes | See [Scale-up fabric manager](#scale-up-fabric-manager). |
+| NMX-C setup and NVLink domain formation | Yes | See [Scale-up fabric manager](#scale-up-fabric-manager). |
 | Logical GPU partitioning (splitting an NVLink domain so GPUs only reach GPUs in the same partition) | No | Configured through NMX-C. The caller talks to NMX-C directly, not through RMS. |
 
-**Prerequisite for partitioning.** Switches must be ingested through RMS before the caller
-can use NVLink partitioning. After ingest, the caller knows each switch's NMX-C address and
-credentials, which it needs to reach NMX-C. After that, RMS is not in the partitioning path.
+**Prerequisite for partitioning.** NMX-C on the NVLink domain must be configured before
+callers can use it to perform NVLink partitioning, and callers need to know which switch
+runs NMX-C. The RMS scale-up domain configuration APIs can be used to configure the
+switches, and they return which switch is running NMX-C. After that, RMS is not in the
+partitioning path.
 
 **Multiple NVLink domains on one physical domain.** A physical NVLink domain, such as a
 rack, can be configured as multiple logical domains. Each needs its own domain across all
