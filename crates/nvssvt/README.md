@@ -47,8 +47,8 @@ the in-pod sidecar at `127.0.0.1:8000`; RMS exposes no config to change it.
 
 `StartScanFields` carries only the parameters RMS drives -- DUT credentials
 and the qualification level -- named after `nvssvt_server.py`'s
-`LaunchRequest` JSON keys (themselves a mapping of NVSSVT's CLI flags, see
-`src/nvssvt_cli_help.py` in the NVSSVT repo). Fields left unset are omitted
+`LaunchRequest` JSON keys (themselves a mapping of NVSSVT's CLI flags).
+Fields left unset are omitted
 from the request so NVSSVT applies its own CLI defaults; add a field here and
 to `LaunchRequestBody` when a new knob needs driving. `ScanStatus.duts`/`summary`
 are raw `serde_json::Value` passthroughs rather than modeled structs, since

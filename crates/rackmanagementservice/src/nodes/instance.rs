@@ -763,7 +763,7 @@ mod tests {
     #[test]
     fn mnnvlink_topology_boundary_preserves_device_info_shape() {
         let topology = NvidiaMnnvlinkTopology {
-            chassis_sn: "1784124020070".to_owned(),
+            chassis_sn: "1000000000070".to_owned(),
             slot_number: 69,
             tray_index: 103,
         };
@@ -773,7 +773,7 @@ mod tests {
         assert_eq!(
             value,
             serde_json::json!({
-                "chassis_sn": "1784124020070",
+                "chassis_sn": "1000000000070",
                 "slot_number": 69,
                 "tray_index": 103,
             })

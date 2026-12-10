@@ -2,15 +2,13 @@ apiVersion: v2
 name: rack-manager
 description: Helm chart for Rack Management System (RMS) - API server and optional Postgres
 type: application
-# Chart semver, versioned independently of the RMS application. Use plain
-# MAJOR.MINOR.PATCH only — no -rc or -dev suffixes. Bump this line on any change
-# to chart package inputs (templates, values.yaml, values.schema.json,
-# .helmignore, crds/, charts/); CI fails a chart change that leaves it untouched.
-# See helm/README.md "Versioning".
-version: 2.6.0
-# The RMS app image to run is chosen at install via global.image.tag and is
-# decoupled from the chart version. This is only a fallback; CI stamps the
-# packaged appVersion via `helm package --app-version`.
+# Chart version: the RMS release version without the "v" (plain
+# MAJOR.MINOR.PATCH). Published versions never change (see helm/README.md
+# "Versioning").
+version: 0.13.0
+# RMS image tag that the chart deploys by default. It is set when the chart is
+# published; here it is "0.0.0" (unset), so installing from this directory
+# needs global.image.tag.
 appVersion: "0.0.0"
 keywords:
   - rack-manager

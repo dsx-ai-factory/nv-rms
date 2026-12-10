@@ -1064,7 +1064,7 @@ mod tests {
     #[test]
     fn populate_node_device_info_preserves_numeric_chassis_serials() {
         let source = json!({
-            "chassis_sn": "1784124020070",
+            "chassis_sn": "1000000000070",
             "slot_number": 69,
             "tray_index": 103,
         });
@@ -1075,7 +1075,7 @@ mod tests {
 
         populate_node_device_info(&source, &mut target).unwrap();
 
-        assert_eq!(target.chassis_sn, Some(1_784_124_020_070));
+        assert_eq!(target.chassis_sn, Some(1_000_000_000_070));
         assert_eq!(target.slot_number, Some(69));
         assert_eq!(target.tray_index, Some(103));
     }

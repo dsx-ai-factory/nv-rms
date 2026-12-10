@@ -2408,11 +2408,11 @@ async fn mixed_rack_inventory_and_power() {
 
 // MNNVLinkTopology in the mockup under
 // `.../Processors/GPU_0/index.json` contains:
-//   ChassisSerialNumber = "1784124020070"
+//   ChassisSerialNumber = "1000000000070"
 //   TraySlotNumber      = 69
 //   TraySlotIndex       = 103
 // These are the values get_mnnvlink_topology should surface.
-const COMPUTE_CHASSIS_SN: i64 = 1_784_124_020_070;
+const COMPUTE_CHASSIS_SN: i64 = 1_000_000_000_070;
 const COMPUTE_SLOT_NUMBER: u32 = 69;
 const COMPUTE_TRAY_INDEX: u32 = 103;
 

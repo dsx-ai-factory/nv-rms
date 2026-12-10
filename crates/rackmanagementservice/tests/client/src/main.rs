@@ -4103,8 +4103,8 @@ mod tests {
     #[test]
     fn device_info_display_helpers_format_compute_tray_fields() {
         assert_eq!(
-            optional_i64_display(Some(1_784_124_020_070)),
-            "1784124020070"
+            optional_i64_display(Some(1_000_000_000_070)),
+            "1000000000070"
         );
         assert_eq!(optional_u32_display(Some(69)), "69");
         assert_eq!(optional_u32_display(Some(103)), "103");

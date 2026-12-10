@@ -28,7 +28,7 @@ use crate::error::NvssvtError;
 
 /// Fields needed to launch an NVSSVT run, mirroring the subset of
 /// `nvssvt_server.py`'s `LaunchRequest` that RMS drives (itself a mapping of
-/// NVSSVT CLI flags, see `src/nvssvt_cli_help.py` in the NVSSVT repo).
+/// NVSSVT CLI flags).
 /// Everything not listed here falls back to NVSSVT's own CLI defaults.
 #[derive(Clone, Default)]
 pub struct StartScanFields {

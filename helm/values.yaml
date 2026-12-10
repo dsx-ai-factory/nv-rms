@@ -44,8 +44,9 @@
 #       enabled: false
 #   See helm/README.md "Insecure Mode" for when and how to use this override.
 #
-# Chart version (Chart.yaml `version`) tracks packaging changes only.
-# Application images are selected independently via global.image.tag at install/upgrade.
+# A published chart's appVersion is the multi-arch manifest tag of the RMS build
+# that published it, used unless global.image.tag or apiServer.image.tag
+# overrides it.
 #
 # Prerequisites (external DB mode):
 #   - PostgreSQL cluster reachable at database.host

@@ -71,16 +71,9 @@ progress."
 | RPC | Behavior | Key inputs | Key outputs |
 | --- | --- | --- | --- |
 | `UpdateFirmware` | Start an async update on one **registered** node: upload each target, poll to completion, optionally activate. | `rack_id`, `node_id`, `firmware_targets[]`, `activate`, `force_update` | `job_id`, `status` |
-| `BatchUpdateFirmwareByNodeType` | Apply the same target(s) to all nodes selected by `node_type` or `node_descriptor` in a registered rack. A concrete `node_type` takes precedence. Each node gets a child job under a **parent** job. | `rack_id`, `node_type` or `node_descriptor`, targets, `activate`, `force_update` | `NodeBatchResponse` (`job_id` = parent), `jobs[]` (node → child job) |
+| `BatchUpdateFirmwareByNodeType` | Apply the same target(s) to all nodes of a `node_type` in a registered rack. One child job per node under a **parent** job. | `rack_id`, `node_type`, targets, `activate`, `force_update` | `NodeBatchResponse` (`job_id` = parent), `jobs[]` (node → child job) |
 | `BatchUpdateFirmware` | Apply firmware to a caller-supplied **ephemeral** node list using a per-node-type target map. | `nodes`, `firmware_targets` (map), `activate`, `force_update` | `NodeBatchResponse` (parent `job_id`), `jobs[]` |
 | `GetFirmwareJobStatus` | **Poller** for all firmware-update and firmware-object-apply jobs (leaf or parent). Parent jobs report aggregated child state. | `job_id` | `job_state`, `state_description`, `error_code`, `result_json`, timestamps |
-
-For `BatchUpdateFirmwareByNodeType`, platforms without a `NodeType` enum value
-use `node_descriptor` with `node_type` set to `NODE_TYPE_UNSPECIFIED`. These
-platforms include Wiwynn and Dell GB200, Supermicro GB300, and VR NVL72 LiteOn
-and Delta power shelves. Both selectors support a single `filename` and `target`
-or a `firmware_targets` list. A nonempty `firmware_targets` list takes precedence
-over `filename` and `target`.
 
 When NVFWUPD reports a failed task with `Critical` status solely because the
 component image is identical, RMS marks that target `skipped` if neither the

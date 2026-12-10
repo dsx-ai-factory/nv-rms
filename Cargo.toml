@@ -1,8 +1,6 @@
 [workspace]
 members = [
     "crates/common",
-    "crates/nvdebug_cli",
-    "crates/nvdebug_probe",
     "crates/nvssvt",
     "crates/nvswitch_cli",
     "crates/nvue_client",
@@ -39,7 +37,6 @@ indexmap = { version = "2", features = ["serde"] }
 librms = { git = "https://github.com/dsx-ai-factory/nv-rms-client", rev = "7bed078b55673ff2a3c8546c63e9554dc19951d3", default-features = false }
 macaddr = "1.0.1"
 mimalloc = { version = "0.1", features = ["override"] }
-nix = "0.31"
 noyalib = { version = "0.0.8", features = ["compat-serde-yaml"] }
 nv-redfish = { version = "0.18.1", default-features = false }
 nvfwupd = { path = "crates/rust_nvfwupd" }
@@ -76,12 +73,11 @@ redfish_test_support = { path = "crates/redfish_test_support" }
 regex = "1"
 common = { path = "crates/common" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots", "rustls-tls-native-roots", "multipart", "stream"] }
-russh = "0.63.2"
+russh = "0.65.1"
 russh-sftp = "2"
 rustls = "0.23"
 rustls-native-certs = "0.8"
 rustls-pemfile = "2"
-rustls-pki-types = "1"
 secrecy = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_ignored = "0.1"

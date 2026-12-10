@@ -4,10 +4,9 @@
 """
 FastAPI add-on module that exposes NVSSVT as an HTTP service.
 
-This is intentionally kept separate from the CLI (src/nvssvt.py): it launches
-NVSSVT as a subprocess (the same way NVSSVT launches itself for multi-DUT
-runs, see create_nvssvt_sub() in src/nvssvt.py) and tracks the run by reading
-the same JSON artifacts NVSSVT already writes to its log directory.
+This is intentionally kept separate from the NVSSVT CLI: it launches NVSSVT
+as a subprocess and tracks the run by reading the same JSON artifacts NVSSVT
+already writes to its log directory.
 
 It always launches the standalone NVSSVT PyInstaller binary from an NVSSVT
 release bundle (see docker/nvssvt/Dockerfile), never the CLI source directly -
@@ -73,10 +72,9 @@ _runs_lock = threading.Lock()
 
 class LaunchRequest(BaseModel):
     """
-    Attributes needed to launch an NVSSVT run. Fields map directly to the
-    NVSSVT CLI flags (see src/nvssvt_cli_help.py); anything left unset falls
-    back to the NVSSVT CLI's own defaults (e.g. config.yaml/dut_config.yaml
-    in the repo root).
+    Attributes needed to launch an NVSSVT run. Fields map directly to NVSSVT
+    CLI flags; anything left unset falls back to the NVSSVT CLI's own defaults
+    (e.g. config.yaml/dut_config.yaml in the repo root).
     """
 
     run_id: Optional[str] = None

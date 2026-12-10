@@ -88,7 +88,7 @@
           "properties": {
             "tag": {
               "type": "string",
-              "description": "RMS API server image tag. Independent of Chart.yaml version."
+              "description": "RMS API server image tag. Overrides the chart's appVersion; apiServer.image.tag overrides it."
             },
             "pullPolicy": {
               "type": "string",
