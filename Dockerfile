@@ -80,7 +80,7 @@ RUN cargo test --workspace --release --no-run \
 # Minimal runtime image with the service binary, the NVFWUPD CLI for operator
 # diagnostics, and runtime tools used by firmware activation paths.
 
-FROM debian:bookworm-slim AS release
+FROM nvcr.io/nvidia/base/ubuntu:noble-20261120.1@sha256:83f1b064a50512287718d82b40a56aa22f8bf79d3031aa966cc82ae863bfa01d AS release
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         apt \
