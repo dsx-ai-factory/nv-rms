@@ -87,8 +87,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
         ipmitool \
         libapt-pkg6.0 \
+        libpam-modules \
+        libpam-modules-bin \
+        libpam-runtime \
+        libpam0g \
         libpcre2-8-0 \
         perl-base \
+        zlib1g \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=production-build /app/target/release/rackmanagementservice /usr/local/bin/
