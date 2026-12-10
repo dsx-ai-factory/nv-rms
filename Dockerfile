@@ -85,6 +85,8 @@ FROM debian:bookworm-slim AS release
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
         ipmitool \
+        libpcre2-8-0 \
+        perl-base \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=production-build /app/target/release/rackmanagementservice /usr/local/bin/
