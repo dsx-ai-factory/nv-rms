@@ -4,6 +4,29 @@ See [Operations Overview](overview.md) for the conventions (in-band failures,
 registered vs. ephemeral targets) and [the async job model](overview.md#the-async-job-model)
 that the asynchronous switch RPCs below build on.
 
+## Where RMS fits in the NVSwitch lifecycle
+
+RMS manages the NVSwitch tray's platform and NVOS lifecycle. RMS does not configure
+logical NVLink domain partitions.
+
+| Stage | RMS involved? | Notes |
+| --- | --- | --- |
+| Firmware and NVOS system image management | Yes | See [Switch firmware and system images](#switch-firmware-and-system-images). |
+| Certificates, passwords, mTLS | Yes | See [Switch certificates, credentials, and attestation](#switch-certificates-credentials-and-attestation). |
+| NMX-C setup and NVLink domain formation | Yes | See [Scale-up fabric manager](#scale-up-fabric-manager). |
+| Logical GPU partitioning (splitting an NVLink domain so GPUs only reach GPUs in the same partition) | No | Configured through NMX-C. The caller talks to NMX-C directly, not through RMS. |
+
+**Prerequisite for partitioning.** NMX-C on the NVLink domain must be configured before
+callers can use it to perform NVLink partitioning, and callers need to know which switch
+runs NMX-C. The RMS scale-up domain configuration APIs can be used to configure the
+switches, and they return which switch is running NMX-C. After that, RMS is not in the
+partitioning path.
+
+**Multiple NVLink domains on one physical domain.** A physical NVLink domain, such as a
+rack, can be configured as multiple logical domains. Each needs its own domain across all
+of its switches. RMS is involved at this level: it configures NMX-C and the other NVOS
+features for each logical domain.
+
 ## Switch firmware and system images
 
 Switch-only RPCs. NVOS system-image installs run as async jobs; the direct
