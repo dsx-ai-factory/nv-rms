@@ -25,7 +25,7 @@ use futures::StreamExt;
 use tokio_util::sync::CancellationToken;
 
 use crate::api::grpc::conversions::{
-    failed_node_results, flatten_node_info, timestamp_from_datetime,
+    failed_node_results, flatten_node_info, proto_node_type_to_domain, timestamp_from_datetime,
 };
 use crate::api::grpc::firmware_task_util::terminal_firmware_task_error;
 use crate::api::grpc::node_type_resolver::{
@@ -3000,13 +3000,13 @@ fn firmware_update_job_error(error: &RmsError) -> JobError {
     }
 }
 
-/// Uses the caller-resolved node type; descriptor-only types have no protobuf enum value.
 fn build_firmware_targets_by_type(
     r: &rm::BatchUpdateFirmwareByNodeTypeRequest,
     firmware_dir: &Path,
-    node_type: NodeType,
 ) -> std::result::Result<Vec<FirmwareTarget>, String> {
     let mut targets = Vec::new();
+    let node_type =
+        proto_node_type_to_domain(r.node_type).ok_or_else(|| "unknown node type".to_owned())?;
 
     if !r.firmware_targets.is_empty() {
         for ft in &r.firmware_targets {
@@ -3434,7 +3434,7 @@ impl RackManagerServiceImpl {
             }
         };
 
-        let targets = match build_firmware_targets_by_type(&r, &self.firmware_dir, target_type) {
+        let targets = match build_firmware_targets_by_type(&r, &self.firmware_dir) {
             Ok(t) if t.is_empty() => {
                 tracing::error!(rack = %r.rack_id, "no firmware targets specified");
                 batch.message = "no firmware targets specified".into();
@@ -4517,7 +4517,6 @@ mod tests {
 
     struct InventoryNode {
         id: &'static str,
-        node_type: NodeType,
         result: Mutex<Option<Result<Vec<FirmwareInfo>>>>,
     }
 
@@ -4532,7 +4531,7 @@ mod tests {
         }
 
         fn node_type(&self) -> NodeType {
-            self.node_type
+            NodeType::ComputeGb200Nvidia
         }
 
         fn get_info(&self) -> HashMap<String, String> {
@@ -4588,7 +4587,6 @@ mod tests {
     fn inventory_node(id: &'static str, result: Result<Vec<FirmwareInfo>>) -> NodeInstance {
         NodeInstance::from_test_node(InventoryNode {
             id,
-            node_type: NodeType::ComputeGb200Nvidia,
             result: Mutex::new(Some(result)),
         })
     }
@@ -4802,128 +4800,6 @@ mod tests {
                 .is_ok(),
             "a sealed job must release the node"
         );
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn batch_update_firmware_by_node_type_preserves_descriptor_selection() -> TestResult {
-        use crate::api::grpc::conversions::domain_node_type_to_proto;
-        use crate::api::grpc::node_type_resolver::domain_node_type_to_descriptor;
-
-        use librms::protos::rack_manager::rack_manager_server::RackManager as RackManagerRpc;
-
-        let firmware_dir = tempfile::tempdir()?;
-        std::fs::write(firmware_dir.path().join("hmc.fwpkg"), b"firmware")?;
-
-        for (node_type, other_type) in [
-            (NodeType::ComputeGb200Nvidia, NodeType::ComputeGb200Wiwynn),
-            (NodeType::ComputeGb200Wiwynn, NodeType::ComputeGb200Dell),
-            (NodeType::ComputeGb200Dell, NodeType::ComputeGb200Wiwynn),
-            (
-                NodeType::ComputeGb300Supermicro,
-                NodeType::ComputeGb300Nvidia,
-            ),
-            (
-                NodeType::PowershelfVrnvl72Liteon,
-                NodeType::PowershelfVrnvl72Delta,
-            ),
-            (
-                NodeType::PowershelfVrnvl72Delta,
-                NodeType::PowershelfVrnvl72Liteon,
-            ),
-        ] {
-            let rack_manager = Arc::new(RackManager::new());
-            rack_manager.create_rack("rack-01", node_type.product_family().rack_type())?;
-
-            let rack = rack_manager.find_rack("rack-01").ok_or("rack not found")?;
-
-            for (id, node_type) in [("selected-node", node_type), ("other-node", other_type)] {
-                rack.add_node(
-                    id,
-                    Arc::new(NodeInstance::from_test_node(InventoryNode {
-                        id,
-                        node_type,
-                        result: Mutex::new(None),
-                    })),
-                )?;
-            }
-
-            let mut service = test_service(rack_manager);
-            service.firmware_dir = firmware_dir.path().to_owned();
-
-            // Keep both nodes busy to test type selection without preparing devices.
-            let busy = service
-                .job_tracker
-                .create_job("rack-01", "selected-node", JobType::FirmwareUpdate)
-                .expect("occupy selected node");
-
-            let _other_busy = service
-                .job_tracker
-                .create_job("rack-01", "other-node", JobType::FirmwareUpdate)
-                .expect("occupy other node");
-
-            let proto_type = domain_node_type_to_proto(node_type);
-
-            let descriptor_type = if proto_type == rm::NodeType::Unspecified {
-                node_type
-            } else {
-                other_type
-            };
-
-            for multi_target in [false, true] {
-                let request = rm::BatchUpdateFirmwareByNodeTypeRequest {
-                    rack_id: "rack-01".into(),
-                    node_type: proto_type as i32,
-                    node_descriptor: Some(domain_node_type_to_descriptor(descriptor_type)),
-                    filename: "hmc.fwpkg".into(),
-                    target: "HMC".into(),
-                    firmware_targets: if multi_target {
-                        vec![rm::FirmwareTarget {
-                            filename: "hmc.fwpkg".into(),
-                            target: "HMC".into(),
-                        }]
-                    } else {
-                        Vec::new()
-                    },
-                    ..Default::default()
-                };
-
-                let response = RackManagerRpc::batch_update_firmware_by_node_type(
-                    &service,
-                    tonic::Request::new(request),
-                )
-                .await?
-                .into_inner();
-
-                let batch = response.response.ok_or("missing batch response")?;
-
-                assert_eq!(
-                    batch.node_results.len(),
-                    1,
-                    "{node_type}, multi_target={multi_target}: {batch:?}"
-                );
-
-                assert_eq!(batch.status, rm::ReturnCode::Failure as i32);
-                assert!(!batch.job_id.is_empty());
-                assert_eq!(batch.node_results[0].node_id, "selected-node");
-                assert_eq!(batch.node_results[0].status, rm::ReturnCode::Failure as i32);
-
-                assert!(
-                    batch.node_results[0]
-                        .error_message
-                        .contains(busy.id().as_ref())
-                );
-
-                assert!(response.jobs.is_empty());
-
-                let stats = batch.stats.ok_or("missing batch stats")?;
-
-                assert_eq!(stats.total_nodes, 1);
-                assert_eq!(stats.failed_nodes, 1);
-                assert_eq!(stats.successful_nodes, 0);
-            }
-        }
 
         Ok(())
     }
@@ -8928,83 +8804,6 @@ mod tests {
         let err = resolve_firmware_file("link.bin", &firmware_dir).unwrap_err();
 
         assert!(err.contains("outside firmware directory"));
-    }
-
-    #[test]
-    fn build_firmware_targets_by_type_preserves_resolved_types() -> TestResult {
-        use crate::api::grpc::conversions::domain_node_type_to_proto;
-        use crate::api::grpc::node_type_resolver::domain_node_type_to_descriptor;
-
-        let firmware_dir = tempfile::tempdir()?;
-        std::fs::write(firmware_dir.path().join("hmc.fwpkg"), b"hmc")?;
-        std::fs::write(firmware_dir.path().join("bmc.fwpkg"), b"bmc")?;
-
-        let hmc_path = firmware_dir.path().join("hmc.fwpkg").canonicalize()?;
-        let bmc_path = firmware_dir.path().join("bmc.fwpkg").canonicalize()?;
-        let hmc_path = hmc_path.to_string_lossy();
-        let bmc_path = bmc_path.to_string_lossy();
-
-        for (node_type, components) in [
-            (NodeType::ComputeGb200Nvidia, ["HMC", "BMC"]),
-            (NodeType::ComputeGb200Wiwynn, ["HMC", "BMC"]),
-            (NodeType::ComputeGb200Dell, ["HMC", "BMC"]),
-            (NodeType::ComputeGb300Supermicro, ["HMC", "BMC"]),
-            (NodeType::PowershelfVrnvl72Liteon, ["", ""]),
-            (NodeType::PowershelfVrnvl72Delta, ["", ""]),
-        ] {
-            for multi_target in [false, true] {
-                let request = rm::BatchUpdateFirmwareByNodeTypeRequest {
-                    node_type: domain_node_type_to_proto(node_type) as i32,
-                    node_descriptor: Some(domain_node_type_to_descriptor(node_type)),
-                    filename: if multi_target {
-                        "missing.fwpkg"
-                    } else {
-                        "hmc.fwpkg"
-                    }
-                    .into(),
-                    target: "HMC".into(),
-                    firmware_targets: if multi_target {
-                        vec![
-                            rm::FirmwareTarget {
-                                filename: "hmc.fwpkg".into(),
-                                target: "HMC".into(),
-                            },
-                            rm::FirmwareTarget {
-                                filename: "bmc.fwpkg".into(),
-                                target: "BMC".into(),
-                            },
-                        ]
-                    } else {
-                        Vec::new()
-                    },
-                    ..Default::default()
-                };
-
-                let resolved =
-                    resolve_node_type(Some(request.node_type), request.node_descriptor.as_ref())?;
-
-                let expected = if multi_target {
-                    vec![
-                        (components[0], hmc_path.as_ref()),
-                        (components[1], bmc_path.as_ref()),
-                    ]
-                } else {
-                    vec![(components[0], hmc_path.as_ref())]
-                };
-
-                let targets =
-                    build_firmware_targets_by_type(&request, firmware_dir.path(), resolved)?;
-
-                let actual: Vec<_> = targets
-                    .iter()
-                    .map(|target| (target.component.as_str(), target.firmware_file.as_str()))
-                    .collect();
-
-                assert_eq!(actual, expected, "{node_type}, multi_target={multi_target}");
-            }
-        }
-
-        Ok(())
     }
 
     #[test]

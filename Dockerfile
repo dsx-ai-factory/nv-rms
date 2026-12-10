@@ -75,11 +75,20 @@ RUN sed -i '/fuse-ld=lld/d' .cargo/config.toml \
 # Minimal runtime image with the service binary, the NVFWUPD CLI for operator
 # diagnostics, and runtime tools used by firmware activation paths.
 
-FROM debian:bookworm-slim AS release
+FROM nvcr.io/nvidia/base/ubuntu:noble-20261120.1@sha256:83f1b064a50512287718d82b40a56aa22f8bf79d3031aa966cc82ae863bfa01d AS release
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
+        apt \
         ca-certificates \
         ipmitool \
+        libapt-pkg6.0 \
+        libpam-modules \
+        libpam-modules-bin \
+        libpam-runtime \
+        libpam0g \
+        libpcre2-8-0 \
+        perl-base \
+        zlib1g \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /app/target/release/rackmanagementservice /usr/local/bin/
