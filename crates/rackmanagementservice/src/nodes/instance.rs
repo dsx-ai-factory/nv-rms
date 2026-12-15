@@ -152,6 +152,8 @@ pub(crate) trait SwitchScaleUpManagement: Node {
     async fn gnmi_service(&self, enabled: bool) -> Result<Value>;
     async fn check_grpc_status(&self, app_name: &str, target_switch: &str) -> Result<Value>;
     async fn restart_cluster_app(&self, app_name: &str) -> Result<()>;
+    /// Starts a stopped cluster app without stopping it first.
+    async fn start_cluster_app(&self, app_name: &str) -> Result<()>;
     async fn reset_sdn_factory_default(&self) -> Result<String>;
 }
 
@@ -543,6 +545,11 @@ impl SwitchScaleUpManagement for SwitchGb200Nvidia {
     async fn restart_cluster_app(&self, app_name: &str) -> Result<()> {
         let _op_guard = self.op_lock.lock().await;
         SwitchGb200Nvidia::restart_cluster_app(self, app_name).await
+    }
+
+    async fn start_cluster_app(&self, app_name: &str) -> Result<()> {
+        let _op_guard = self.op_lock.lock().await;
+        SwitchGb200Nvidia::start_cluster_app(self, app_name).await
     }
 
     async fn reset_sdn_factory_default(&self) -> Result<String> {

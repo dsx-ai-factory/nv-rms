@@ -338,9 +338,12 @@ After V2 convergence without `layout`, RMS compares the number of switch trays i
 NMX-C's fabric topology with the number of switches in the request. NMX-C that
 starts while some trays are unreachable can report CONFIGURED without them and
 does not rediscover them later. When fewer trays are discovered, RMS restarts
-NMX-C once, waits for convergence again, and polls discovery for the convergence
-timeout. The job fails if trays are still missing. An unreadable topology, or a
-switch without a chassis serial and tray index, does not trigger the restart.
+NMX-C once, waits for convergence again without a further restart, and polls
+discovery for the convergence timeout. The job fails unless a read in that window
+shows every tray, including when discovery cannot be read after the restart. If
+the restart fails and leaves NMX-C stopped, RMS starts it once and still fails the
+job with the original error. An unreadable topology, or a switch without a chassis
+serial and tray index, does not trigger the restart.
 
 Without `layout`, `RackManagerV2.ConfigureScaleUpFabricManager` reconciles node IPs. The first
 `additional_host_endpoints` entry supplies the secondary management address

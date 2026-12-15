@@ -535,7 +535,9 @@ async fn discovered_switch_tray_count(client: &mut dyn Nmxc, gateway_id: &str) -
 /// that state unchanged, so reconciliation would otherwise complete with part
 /// of the fabric unmanaged. An unreadable count is inconclusive and never
 /// triggers a restart. After the restart, discovery is polled until every
-/// tray is present or `discovery_timeout` elapses.
+/// tray is present or `discovery_timeout` elapses. The restart was triggered
+/// by an observed shortage, so only an observed complete count is success: a
+/// failed read never hides an earlier shortage.
 async fn ensure_switch_trays_discovered<
     Count,
     CountFuture,
@@ -583,43 +585,94 @@ where
 
     let deadline = tokio::time::Instant::now() + discovery_timeout;
 
-    let last = loop {
-        let observed = discovered_trays().await;
+    // Last readable count since the restart. A later failed read keeps it.
+    let mut last_readable = None;
 
-        if observed.is_some_and(|count| count >= expected_trays) {
-            tracing::info!(
-                node = node_id,
-                expected_trays,
-                "nmx-controller discovered every switch tray after restart"
-            );
+    loop {
+        match discovered_trays().await {
+            Some(count) if count >= expected_trays => {
+                tracing::info!(
+                    node = node_id,
+                    expected_trays,
+                    "nmx-controller discovered every switch tray after restart"
+                );
 
-            return Ok(());
+                return Ok(());
+            }
+            Some(count) => last_readable = Some(count),
+            None => {}
         }
 
         let now = tokio::time::Instant::now();
 
         if now >= deadline {
-            break observed;
+            break;
         }
 
         tokio::time::sleep(poll_delay.min(deadline.saturating_duration_since(now))).await;
-    };
+    }
 
-    match last {
-        Some(count) => Err(format!(
+    Err(match last_readable {
+        Some(count) => format!(
             "nmx-controller discovered {count} of {expected_trays} switch trays after restart \
              (before restart: {initial})"
-        )),
-        None => {
-            tracing::warn!(
-                node = node_id,
-                expected_trays,
-                "could not read switch discovery after nmx-controller restart"
-            );
+        ),
+        None => format!(
+            "could not read switch discovery after nmx-controller restart (before restart: \
+             {initial} of {expected_trays} switch trays)"
+        ),
+    })
+}
 
-            Ok(())
-        }
-    }
+/// Restarts NMX Controller and starts it again when a failed restart stops it.
+///
+/// A restart is a stop followed by a start. The discovery restart acts on a
+/// controller that was running, so a failed start would leave it worse than
+/// before the request. When the restart fails and the app is confirmed
+/// stopped, this makes one start attempt. The restart error is always
+/// returned, with the outcome of that attempt appended.
+async fn restart_nmx_controller_restoring_start<
+    Restart,
+    RestartFuture,
+    Stopped,
+    StoppedFuture,
+    Start,
+    StartFuture,
+>(
+    node_id: &str,
+    restart: Restart,
+    app_stopped: Stopped,
+    start: Start,
+) -> std::result::Result<(), String>
+where
+    Restart: FnOnce() -> RestartFuture,
+    RestartFuture: Future<Output = std::result::Result<(), String>>,
+    Stopped: FnOnce() -> StoppedFuture,
+    StoppedFuture: Future<Output = std::result::Result<bool, String>>,
+    Start: FnOnce() -> StartFuture,
+    StartFuture: Future<Output = std::result::Result<(), String>>,
+{
+    let Err(restart_error) = restart().await else {
+        return Ok(());
+    };
+
+    let restoration = match app_stopped().await {
+        Ok(false) => return Err(restart_error),
+        Ok(true) => match start().await {
+            Ok(()) => "nmx-controller was left stopped and has been started again".to_owned(),
+            Err(error) => format!("nmx-controller is stopped and could not be started: {error}"),
+        },
+        Err(error) => format!("could not read nmx-controller state after the failure: {error}"),
+    };
+
+    tracing::warn!(
+        node = node_id,
+        error = %restart_error,
+        restoration = %restoration,
+        "nmx-controller restart failed"
+    );
+
+    Err(format!("{restart_error}; {restoration}"))
 }
 
 /// Sets one switch's cluster state with TLS resolved from the request domain.
@@ -2238,19 +2291,47 @@ impl RackManagerServiceImpl {
                     }
                 }
             },
-            || async {
-                ephemeral
-                    .switch
-                    .restart_cluster_app(NMX_CONTROLLER_APP_NAME)
-                    .await
-                    .map_err(|error| error.message)
-            },
             || {
-                wait_for_nmx_controller_configured(
-                    ephemeral.switch.as_ref(),
+                restart_nmx_controller_restoring_start(
+                    &primary.node_id,
+                    || async {
+                        ephemeral
+                            .switch
+                            .restart_cluster_app(NMX_CONTROLLER_APP_NAME)
+                            .await
+                            .map_err(|error| error.message)
+                    },
+                    || async {
+                        nvue.get_cluster_app(NMX_CONTROLLER_APP_NAME, NVUE_DEFAULT_TIMEOUT)
+                            .await
+                            .map(|app| app.is_stopped())
+                            .map_err(|error| error.to_string())
+                    },
+                    || async {
+                        ephemeral
+                            .switch
+                            .start_cluster_app(NMX_CONTROLLER_APP_NAME)
+                            .await
+                            .map_err(|error| error.message)
+                    },
+                )
+            },
+            // The plain poll: this recovery restarts the controller once, so the
+            // convergence wait must not soft reset it again.
+            || async {
+                wait_for_nmx_controller_configured_with_timing(
                     nvue.as_ref(),
                     &primary.node_id,
+                    NMX_CONTROLLER_CONFIGURED_TIMEOUT,
+                    NMX_CONTROLLER_CONFIGURED_POLL_DELAY,
                 )
+                .await
+                .map_err(|failure| {
+                    format!(
+                        "nmx-controller did not converge after the switch discovery restart: {}",
+                        failure.message
+                    )
+                })
             },
         )
         .await
@@ -2607,6 +2688,10 @@ mod tests {
             _app_name: &str,
         ) -> crate::utilities::error::Result<()> {
             Err(RmsError::internal("unexpected restart_cluster_app call"))
+        }
+
+        async fn start_cluster_app(&self, _app_name: &str) -> crate::utilities::error::Result<()> {
+            Err(RmsError::internal("unexpected start_cluster_app call"))
         }
 
         async fn reset_sdn_factory_default(&self) -> crate::utilities::error::Result<String> {
@@ -3256,6 +3341,17 @@ mod tests {
         counts: Vec<Option<usize>>,
         restart_result: std::result::Result<(), String>,
     ) -> (std::result::Result<(), String>, usize, usize, usize) {
+        run_discovery_check_for(Duration::ZERO, expected_trays, counts, restart_result).await
+    }
+
+    /// Like `run_discovery_check`, polling discovery for `discovery_timeout`.
+    /// Reads past the end of `counts` are unreadable.
+    async fn run_discovery_check_for(
+        discovery_timeout: Duration,
+        expected_trays: usize,
+        counts: Vec<Option<usize>>,
+        restart_result: std::result::Result<(), String>,
+    ) -> (std::result::Result<(), String>, usize, usize, usize) {
         let counts = Mutex::new(VecDeque::from(counts));
         let count_calls = AtomicUsize::new(0);
         let restart_calls = AtomicUsize::new(0);
@@ -3267,8 +3363,8 @@ mod tests {
         let result = ensure_switch_trays_discovered(
             "sw-01",
             expected_trays,
-            Duration::ZERO,
-            Duration::ZERO,
+            discovery_timeout,
+            Duration::from_millis(1),
             || {
                 count_calls_ref.fetch_add(1, Ordering::SeqCst);
                 let next = counts.lock().unwrap().pop_front().flatten();
@@ -3330,6 +3426,131 @@ mod tests {
             "{error}"
         );
         assert_eq!((counts, restarts, waits), (2, 1, 1));
+    }
+
+    #[tokio::test]
+    async fn discovery_check_fails_when_the_final_read_fails_after_a_shortage() {
+        // After the restart: one read of 5 trays, then only failed reads.
+        let (result, counts, restarts, waits) =
+            run_discovery_check_for(Duration::from_millis(50), 9, vec![Some(5), Some(5)], Ok(()))
+                .await;
+
+        let error = result.expect_err("a failed final read must not hide the shortage");
+
+        assert!(
+            error.contains("discovered 5 of 9 switch trays after restart"),
+            "{error}"
+        );
+        assert!(counts >= 3, "expected a failed read after the shortage");
+        assert_eq!((restarts, waits), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn discovery_check_fails_when_discovery_is_unreadable_after_restart() {
+        let (result, counts, restarts, waits) =
+            run_discovery_check(9, vec![Some(5), None], Ok(())).await;
+
+        let error = result.expect_err("recovery was never observed");
+
+        assert!(
+            error.contains("could not read switch discovery after nmx-controller restart"),
+            "{error}"
+        );
+        assert!(error.contains("5 of 9 switch trays"), "{error}");
+        assert_eq!((counts, restarts, waits), (2, 1, 1));
+    }
+
+    /// Runs the restart with scripted outcomes and counts state reads and starts.
+    async fn run_restart_restoring_start(
+        restart_result: std::result::Result<(), String>,
+        stopped: std::result::Result<bool, String>,
+        start_result: std::result::Result<(), String>,
+    ) -> (std::result::Result<(), String>, usize, usize) {
+        let state_reads = AtomicUsize::new(0);
+        let starts = AtomicUsize::new(0);
+        let (state_reads_ref, starts_ref) = (&state_reads, &starts);
+
+        let result = restart_nmx_controller_restoring_start(
+            "sw-01",
+            move || async move { restart_result },
+            move || async move {
+                state_reads_ref.fetch_add(1, Ordering::SeqCst);
+                stopped
+            },
+            move || async move {
+                starts_ref.fetch_add(1, Ordering::SeqCst);
+                start_result
+            },
+        )
+        .await;
+
+        (
+            result,
+            state_reads.load(Ordering::SeqCst),
+            starts.load(Ordering::SeqCst),
+        )
+    }
+
+    #[tokio::test]
+    async fn restart_success_does_not_read_state_or_start() {
+        let (result, state_reads, starts) =
+            run_restart_restoring_start(Ok(()), Ok(true), Ok(())).await;
+
+        result.expect("restart succeeded");
+        assert_eq!((state_reads, starts), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn failed_restart_starts_a_stopped_controller_once_and_keeps_the_error() {
+        let (result, state_reads, starts) =
+            run_restart_restoring_start(Err("@start failed".into()), Ok(true), Ok(())).await;
+
+        let error = result.expect_err("the restart error must be preserved");
+
+        assert!(error.contains("@start failed"), "{error}");
+        assert!(error.contains("has been started again"), "{error}");
+        assert_eq!((state_reads, starts), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn failed_restart_reports_a_failed_start_attempt() {
+        let (result, state_reads, starts) = run_restart_restoring_start(
+            Err("@start failed".into()),
+            Ok(true),
+            Err("still failing".into()),
+        )
+        .await;
+
+        let error = result.expect_err("restart failed");
+
+        assert!(error.contains("@start failed"), "{error}");
+        assert!(
+            error.contains("could not be started: still failing"),
+            "{error}"
+        );
+        assert_eq!((state_reads, starts), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn failed_restart_does_not_start_a_running_or_unreadable_controller() {
+        let (result, state_reads, starts) =
+            run_restart_restoring_start(Err("@stop failed".into()), Ok(false), Ok(())).await;
+
+        assert_eq!(result.expect_err("restart failed"), "@stop failed");
+        assert_eq!((state_reads, starts), (1, 0));
+
+        let (result, state_reads, starts) = run_restart_restoring_start(
+            Err("@stop failed".into()),
+            Err("NVUE unreachable".into()),
+            Ok(()),
+        )
+        .await;
+
+        let error = result.expect_err("restart failed");
+
+        assert!(error.contains("@stop failed"), "{error}");
+        assert!(error.contains("NVUE unreachable"), "{error}");
+        assert_eq!((state_reads, starts), (1, 0));
     }
 
     #[tokio::test]

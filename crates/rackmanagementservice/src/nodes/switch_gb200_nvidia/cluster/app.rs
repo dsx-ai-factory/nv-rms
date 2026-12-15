@@ -578,7 +578,7 @@ impl SwitchGb200Nvidia {
     /// (`POST /cluster/apps/<app>`), replacing the former
     /// `nv action start cluster apps <app>` SSH command. The action job, when
     /// returned, is polled to completion with a bounded timeout.
-    async fn start_cluster_app(&self, app_name: &str) -> Result<()> {
+    pub(crate) async fn start_cluster_app(&self, app_name: &str) -> Result<()> {
         if !is_valid_identifier(app_name) {
             return Err(RmsError::invalid_argument(format!(
                 "invalid cluster app name: {app_name}"
