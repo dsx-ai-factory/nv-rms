@@ -549,7 +549,7 @@ async fn matching_starting_primary_waits_for_control_plane_convergence() {
 
     let reconciliation = tokio::spawn(async move {
         service
-            .reconcile_scale_up_fabric_primary(&primary, &config, None, false)
+            .reconcile_scale_up_fabric_primary(&primary, &config, None, false, 1)
             .await
     });
 

@@ -334,6 +334,14 @@ NVUE's `reason: stopped by user` response. RMS does not track pending activation
 across requests: if NMX-C is already running, a retry may find matching stored
 values and skip the restart.
 
+After V2 convergence without `layout`, RMS compares the number of switch trays in
+NMX-C's fabric topology with the number of switches in the request. NMX-C that
+starts while some trays are unreachable can report CONFIGURED without them and
+does not rediscover them later. When fewer trays are discovered, RMS restarts
+NMX-C once, waits for convergence again, and polls discovery for the convergence
+timeout. The job fails if trays are still missing. An unreadable topology, or a
+switch without a chassis serial and tray index, does not trigger the restart.
+
 Without `layout`, `RackManagerV2.ConfigureScaleUpFabricManager` reconciles node IPs. The first
 `additional_host_endpoints` entry supplies the secondary management address
 from `interface.ip_address`. Node-IP reconciliation ignores later entries and

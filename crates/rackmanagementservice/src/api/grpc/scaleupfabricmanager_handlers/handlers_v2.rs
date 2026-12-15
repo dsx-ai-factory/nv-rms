@@ -74,6 +74,9 @@ const NMX_CONTROLLER_CONFIGURED_TIMEOUT: Duration =
 const NMX_CONTROLLER_CONFIGURED_POLL_DELAY: Duration =
     Duration::from_secs(config::DEFAULT_POLL_INTERVAL_SECONDS);
 
+/// Bounds one NMX Controller topology read used to count discovered switch trays.
+const NMX_SWITCH_DISCOVERY_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Smallest NMX-C HA cluster size (NVOS quorum).
 const NMX_C_HA_MIN_SIZE: u32 = 3;
 
@@ -495,6 +498,128 @@ async fn wait_for_nmx_controller_configured_with_timing(
         ),
         soft_reset_eligible,
     })
+}
+
+/// Counts the distinct switch trays in NMX Controller's fabric topology.
+///
+/// Switch ASICs are grouped by chassis serial and tray index. Returns `None`
+/// when the topology cannot be read or a switch has no usable identity, because
+/// the count then cannot show that a tray is missing.
+async fn discovered_switch_tray_count(client: &mut dyn Nmxc, gateway_id: &str) -> Option<usize> {
+    use crate::libnmxc::nmxc_model::device_topo_info::Device;
+
+    let topology = tokio::time::timeout(
+        NMX_SWITCH_DISCOVERY_READ_TIMEOUT,
+        client.get_topology_info(gateway_id),
+    )
+    .await
+    .ok()?
+    .ok()?;
+
+    let mut trays = HashSet::new();
+
+    for device in &topology.device_topo_info {
+        if let Some(Device::SwitchTopoInfo(switch)) = device.device.as_ref() {
+            trays.insert(observations::observation_identity(switch.loc.as_ref())?);
+        }
+    }
+
+    Some(trays.len())
+}
+
+/// Restarts NMX Controller once when it is configured without every switch tray.
+///
+/// A controller that starts while some trays are unreachable finishes
+/// initialization without them, reports `CONTROL_PLANE_STATE_CONFIGURED`, and
+/// does not rediscover them when they return. Matching static config leaves
+/// that state unchanged, so reconciliation would otherwise complete with part
+/// of the fabric unmanaged. An unreadable count is inconclusive and never
+/// triggers a restart. After the restart, discovery is polled until every
+/// tray is present or `discovery_timeout` elapses.
+async fn ensure_switch_trays_discovered<
+    Count,
+    CountFuture,
+    Restart,
+    RestartFuture,
+    Wait,
+    WaitFuture,
+>(
+    node_id: &str,
+    expected_trays: usize,
+    discovery_timeout: Duration,
+    poll_delay: Duration,
+    mut discovered_trays: Count,
+    restart: Restart,
+    wait_configured: Wait,
+) -> std::result::Result<(), String>
+where
+    Count: FnMut() -> CountFuture,
+    CountFuture: Future<Output = Option<usize>>,
+    Restart: FnOnce() -> RestartFuture,
+    RestartFuture: Future<Output = std::result::Result<(), String>>,
+    Wait: FnOnce() -> WaitFuture,
+    WaitFuture: Future<Output = std::result::Result<(), String>>,
+{
+    let initial = match discovered_trays().await {
+        Some(count) if count < expected_trays => count,
+        _ => return Ok(()),
+    };
+
+    tracing::warn!(
+        node = node_id,
+        discovered_trays = initial,
+        expected_trays,
+        "nmx-controller is configured without every switch tray; restarting it"
+    );
+
+    restart().await.map_err(|error| {
+        format!(
+            "failed to restart nmx-controller after it discovered {initial} of \
+             {expected_trays} switch trays: {error}"
+        )
+    })?;
+
+    wait_configured().await?;
+
+    let deadline = tokio::time::Instant::now() + discovery_timeout;
+
+    let last = loop {
+        let observed = discovered_trays().await;
+
+        if observed.is_some_and(|count| count >= expected_trays) {
+            tracing::info!(
+                node = node_id,
+                expected_trays,
+                "nmx-controller discovered every switch tray after restart"
+            );
+
+            return Ok(());
+        }
+
+        let now = tokio::time::Instant::now();
+
+        if now >= deadline {
+            break observed;
+        }
+
+        tokio::time::sleep(poll_delay.min(deadline.saturating_duration_since(now))).await;
+    };
+
+    match last {
+        Some(count) => Err(format!(
+            "nmx-controller discovered {count} of {expected_trays} switch trays after restart \
+             (before restart: {initial})"
+        )),
+        None => {
+            tracing::warn!(
+                node = node_id,
+                expected_trays,
+                "could not read switch discovery after nmx-controller restart"
+            );
+
+            Ok(())
+        }
+    }
 }
 
 /// Sets one switch's cluster state with TLS resolved from the request domain.
@@ -1427,6 +1552,7 @@ impl RackManagerServiceImpl {
                 &config,
                 request_domain,
                 retry_unavailable_hello,
+                nodes.len(),
             )
             .await
             .map_err(|message| JobFailure::new(JobError::Other, message))?;
@@ -2043,13 +2169,16 @@ impl RackManagerServiceImpl {
     /// config remains unchanged, but runtime convergence is always verified
     /// before the reconciliation job can complete. If RMS reconciles an
     /// `fm_config` value that was not confirmed already configured, NMX
-    /// Controller is restarted before convergence is verified.
+    /// Controller is restarted before convergence is verified. A configured
+    /// controller that has discovered fewer than `expected_switch_trays` trays
+    /// is restarted once (see `ensure_switch_trays_discovered`).
     async fn reconcile_scale_up_fabric_primary(
         &self,
         primary: &rm::NodeInfo,
         config: &rm_v2::ScaleUpFabricConfig,
         request_domain: Option<&str>,
         retry_unavailable_hello: bool,
+        expected_switch_trays: usize,
     ) -> std::result::Result<(), String> {
         let ephemeral = self
             .build_ephemeral_switch(primary, request_domain)
@@ -2071,6 +2200,58 @@ impl RackManagerServiceImpl {
             config,
             request_domain,
             connection,
+        )
+        .await?;
+
+        let nvue = ephemeral.switch.nvue_client().ok_or_else(|| {
+            format!(
+                "NVUE client is unavailable for switch '{}'",
+                primary.node_id
+            )
+        })?;
+
+        let switch_target = switch_target.as_str();
+        let tls_server_name = ephemeral.tls_server_name.as_str();
+
+        ensure_switch_trays_discovered(
+            &primary.node_id,
+            expected_switch_trays,
+            NMX_CONTROLLER_CONFIGURED_TIMEOUT,
+            NMX_CONTROLLER_CONFIGURED_POLL_DELAY,
+            move || async move {
+                // A restart drops existing connections, so each read reconnects.
+                match self
+                    .connect_nmx_controller(switch_target, tls_server_name, request_domain, false)
+                    .await
+                {
+                    Ok(mut client) => {
+                        discovered_switch_tray_count(client.as_mut(), &self.nmx_gateway_id).await
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            node = %primary.node_id,
+                            error = %error,
+                            "failed to connect to nmx-controller for switch discovery"
+                        );
+
+                        None
+                    }
+                }
+            },
+            || async {
+                ephemeral
+                    .switch
+                    .restart_cluster_app(NMX_CONTROLLER_APP_NAME)
+                    .await
+                    .map_err(|error| error.message)
+            },
+            || {
+                wait_for_nmx_controller_configured(
+                    ephemeral.switch.as_ref(),
+                    nvue.as_ref(),
+                    &primary.node_id,
+                )
+            },
         )
         .await
     }
@@ -2311,7 +2492,7 @@ mod tests {
     };
     use super::*;
     use crate::domain::node::Node;
-    use crate::libnmxc::{NmxcError, test_support::FakeNmxc};
+    use crate::libnmxc::{NmxcError, nmxc_model, test_support::FakeNmxc};
 
     /// Minimal `SwitchScaleUpManagement` fake for the external-client gRPC
     /// snapshot/rollback helpers.
@@ -3004,6 +3185,163 @@ mod tests {
 
         assert!(error.contains("HTTP GET /nvue_v1/cluster/apps/nmx-controller returned 503"));
         assert_eq!(restart_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// Builds a topology with one switch ASIC per `(chassis, tray)` entry.
+    fn switch_topology(switches: &[(&str, u64)]) -> nmxc_model::FmTopologyInfo {
+        nmxc_model::FmTopologyInfo {
+            device_topo_info: switches
+                .iter()
+                .map(|(chassis, tray)| nmxc_model::DeviceTopoInfo {
+                    device: Some(nmxc_model::device_topo_info::Device::SwitchTopoInfo(
+                        nmxc_model::SwitchTopoInfo {
+                            loc: Some(nmxc_model::LocationInfo {
+                                chassis_serial_number: (*chassis).to_owned(),
+                                tray_index: *tray,
+                                location: None,
+                            }),
+                            ..Default::default()
+                        },
+                    )),
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn discovered_switch_tray_count_groups_asics_by_tray() {
+        let mut client = FakeNmxc {
+            topology_results: VecDeque::from([Ok(switch_topology(&[
+                ("rack-A01", 10),
+                ("rack-A01", 10),
+                ("rack-A01", 11),
+                ("rack-A01", 11),
+                ("rack-A01", 12),
+            ]))]),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            discovered_switch_tray_count(&mut client, "gateway").await,
+            Some(3)
+        );
+        assert_eq!(client.topology_calls, ["gateway"]);
+    }
+
+    #[tokio::test]
+    async fn discovered_switch_tray_count_is_inconclusive_without_identity_or_topology() {
+        let mut missing_identity = FakeNmxc {
+            topology_results: VecDeque::from([Ok(switch_topology(&[("rack-A01", 10), ("", 11)]))]),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            discovered_switch_tray_count(&mut missing_identity, "gateway").await,
+            None
+        );
+
+        // An unscripted read returns an error.
+        let mut unreadable = FakeNmxc::default();
+
+        assert_eq!(
+            discovered_switch_tray_count(&mut unreadable, "gateway").await,
+            None
+        );
+    }
+
+    /// Runs the discovery check with scripted counts and records each step.
+    async fn run_discovery_check(
+        expected_trays: usize,
+        counts: Vec<Option<usize>>,
+        restart_result: std::result::Result<(), String>,
+    ) -> (std::result::Result<(), String>, usize, usize, usize) {
+        let counts = Mutex::new(VecDeque::from(counts));
+        let count_calls = AtomicUsize::new(0);
+        let restart_calls = AtomicUsize::new(0);
+        let wait_calls = AtomicUsize::new(0);
+
+        let (count_calls_ref, restart_calls_ref, wait_calls_ref) =
+            (&count_calls, &restart_calls, &wait_calls);
+
+        let result = ensure_switch_trays_discovered(
+            "sw-01",
+            expected_trays,
+            Duration::ZERO,
+            Duration::ZERO,
+            || {
+                count_calls_ref.fetch_add(1, Ordering::SeqCst);
+                let next = counts.lock().unwrap().pop_front().flatten();
+                async move { next }
+            },
+            move || async move {
+                restart_calls_ref.fetch_add(1, Ordering::SeqCst);
+                restart_result
+            },
+            move || async move {
+                wait_calls_ref.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await;
+
+        (
+            result,
+            count_calls.load(Ordering::SeqCst),
+            restart_calls.load(Ordering::SeqCst),
+            wait_calls.load(Ordering::SeqCst),
+        )
+    }
+
+    #[tokio::test]
+    async fn discovery_check_does_not_restart_when_every_tray_is_discovered() {
+        let (result, counts, restarts, waits) = run_discovery_check(9, vec![Some(9)], Ok(())).await;
+
+        result.expect("complete discovery should pass");
+        assert_eq!((counts, restarts, waits), (1, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn discovery_check_does_not_restart_when_discovery_is_unreadable() {
+        let (result, counts, restarts, waits) = run_discovery_check(9, vec![None], Ok(())).await;
+
+        result.expect("unreadable discovery is inconclusive");
+        assert_eq!((counts, restarts, waits), (1, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn discovery_check_restarts_once_when_configured_without_every_tray() {
+        let (result, counts, restarts, waits) =
+            run_discovery_check(9, vec![Some(5), Some(9)], Ok(())).await;
+
+        result.expect("restart that discovers every tray should pass");
+        assert_eq!((counts, restarts, waits), (2, 1, 1));
+    }
+
+    #[tokio::test]
+    async fn discovery_check_fails_when_trays_stay_missing_after_restart() {
+        let (result, counts, restarts, waits) =
+            run_discovery_check(9, vec![Some(5), Some(5)], Ok(())).await;
+
+        let error = result.expect_err("trays missing after restart must fail");
+
+        assert!(
+            error.contains("discovered 5 of 9 switch trays after restart"),
+            "{error}"
+        );
+        assert_eq!((counts, restarts, waits), (2, 1, 1));
+    }
+
+    #[tokio::test]
+    async fn discovery_check_reports_restart_failure() {
+        let (result, counts, restarts, waits) =
+            run_discovery_check(9, vec![Some(5)], Err("NVUE action failed".into())).await;
+
+        let error = result.expect_err("restart failure must fail");
+
+        assert!(error.contains("discovered 5 of 9 switch trays"), "{error}");
+        assert!(error.contains("NVUE action failed"), "{error}");
+        assert_eq!((counts, restarts, waits), (1, 1, 0));
     }
 
     #[tokio::test]
