@@ -77,6 +77,9 @@ const NMX_CONTROLLER_CONFIGURED_POLL_DELAY: Duration =
 /// Bounds one NMX Controller topology read used to count discovered switch trays.
 const NMX_SWITCH_DISCOVERY_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How long a failed discovery restart watches NMX Controller for a late stop.
+const NMX_CONTROLLER_RESTART_SETTLE_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Smallest NMX-C HA cluster size (NVOS quorum).
 const NMX_C_HA_MIN_SIZE: u32 = 3;
 
@@ -537,7 +540,12 @@ async fn discovered_switch_tray_count(client: &mut dyn Nmxc, gateway_id: &str) -
 /// triggers a restart. After the restart, discovery is polled until every
 /// tray is present or `discovery_timeout` elapses. The restart was triggered
 /// by an observed shortage, so only an observed complete count is success: a
-/// failed read never hides an earlier shortage.
+/// failed read never hides an earlier shortage. The deadline bounds each read
+/// as well as the loop, so no count observed after it can decide the result.
+///
+/// A cancelled job never starts the restart: shutdown can abort the worker
+/// between the stop and the start, which would leave NMX-C stopped.
+#[allow(clippy::too_many_arguments)]
 async fn ensure_switch_trays_discovered<
     Count,
     CountFuture,
@@ -550,6 +558,7 @@ async fn ensure_switch_trays_discovered<
     expected_trays: usize,
     discovery_timeout: Duration,
     poll_delay: Duration,
+    cancellation: &CancellationToken,
     mut discovered_trays: Count,
     restart: Restart,
     wait_configured: Wait,
@@ -574,6 +583,13 @@ where
         "nmx-controller is configured without every switch tray; restarting it"
     );
 
+    if cancellation.is_cancelled() {
+        return Err(format!(
+            "job was cancelled before nmx-controller could be restarted; it discovered \
+             {initial} of {expected_trays} switch trays"
+        ));
+    }
+
     restart().await.map_err(|error| {
         format!(
             "failed to restart nmx-controller after it discovered {initial} of \
@@ -589,7 +605,11 @@ where
     let mut last_readable = None;
 
     loop {
-        match discovered_trays().await {
+        let Ok(observed) = tokio::time::timeout_at(deadline, discovered_trays()).await else {
+            break;
+        };
+
+        match observed {
             Some(count) if count >= expected_trays => {
                 tracing::info!(
                     node = node_id,
@@ -628,9 +648,11 @@ where
 ///
 /// A restart is a stop followed by a start. The discovery restart acts on a
 /// controller that was running, so a failed start would leave it worse than
-/// before the request. When the restart fails and the app is confirmed
-/// stopped, this makes one start attempt. The restart error is always
-/// returned, with the outcome of that attempt appended.
+/// before the request. A stop whose wait timed out is not cancelled and can
+/// still complete on the switch, so after a failure the app state is watched
+/// for `settle_timeout`. The first read that shows the app stopped gets one
+/// start attempt. The restart error is always returned, with what was
+/// observed appended, including when the app was still running at the end.
 async fn restart_nmx_controller_restoring_start<
     Restart,
     RestartFuture,
@@ -640,14 +662,16 @@ async fn restart_nmx_controller_restoring_start<
     StartFuture,
 >(
     node_id: &str,
+    settle_timeout: Duration,
+    poll_delay: Duration,
     restart: Restart,
-    app_stopped: Stopped,
+    mut app_stopped: Stopped,
     start: Start,
 ) -> std::result::Result<(), String>
 where
     Restart: FnOnce() -> RestartFuture,
     RestartFuture: Future<Output = std::result::Result<(), String>>,
-    Stopped: FnOnce() -> StoppedFuture,
+    Stopped: FnMut() -> StoppedFuture,
     StoppedFuture: Future<Output = std::result::Result<bool, String>>,
     Start: FnOnce() -> StartFuture,
     StartFuture: Future<Output = std::result::Result<(), String>>,
@@ -656,13 +680,36 @@ where
         return Ok(());
     };
 
-    let restoration = match app_stopped().await {
-        Ok(false) => return Err(restart_error),
-        Ok(true) => match start().await {
-            Ok(()) => "nmx-controller was left stopped and has been started again".to_owned(),
-            Err(error) => format!("nmx-controller is stopped and could not be started: {error}"),
-        },
-        Err(error) => format!("could not read nmx-controller state after the failure: {error}"),
+    let deadline = tokio::time::Instant::now() + settle_timeout;
+
+    let restoration = loop {
+        let observed = app_stopped().await;
+
+        if let Ok(true) = observed {
+            break match start().await {
+                Ok(()) => "nmx-controller was left stopped and has been started again".to_owned(),
+                Err(error) => {
+                    format!("nmx-controller is stopped and could not be started: {error}")
+                }
+            };
+        }
+
+        let now = tokio::time::Instant::now();
+
+        if now >= deadline {
+            break match observed {
+                Ok(_) => format!(
+                    "nmx-controller was still running {}s after the failure; a stop that timed \
+                     out may still stop it",
+                    settle_timeout.as_secs()
+                ),
+                Err(error) => {
+                    format!("could not read nmx-controller state after the failure: {error}")
+                }
+            };
+        }
+
+        tokio::time::sleep(poll_delay.min(deadline.saturating_duration_since(now))).await;
     };
 
     tracing::warn!(
@@ -1606,6 +1653,7 @@ impl RackManagerServiceImpl {
                 request_domain,
                 retry_unavailable_hello,
                 nodes.len(),
+                &job.cancellation_token(),
             )
             .await
             .map_err(|message| JobFailure::new(JobError::Other, message))?;
@@ -2224,7 +2272,8 @@ impl RackManagerServiceImpl {
     /// `fm_config` value that was not confirmed already configured, NMX
     /// Controller is restarted before convergence is verified. A configured
     /// controller that has discovered fewer than `expected_switch_trays` trays
-    /// is restarted once (see `ensure_switch_trays_discovered`).
+    /// is restarted once (see `ensure_switch_trays_discovered`), unless
+    /// `cancellation` is already set.
     async fn reconcile_scale_up_fabric_primary(
         &self,
         primary: &rm::NodeInfo,
@@ -2232,6 +2281,7 @@ impl RackManagerServiceImpl {
         request_domain: Option<&str>,
         retry_unavailable_hello: bool,
         expected_switch_trays: usize,
+        cancellation: &CancellationToken,
     ) -> std::result::Result<(), String> {
         let ephemeral = self
             .build_ephemeral_switch(primary, request_domain)
@@ -2271,6 +2321,7 @@ impl RackManagerServiceImpl {
             expected_switch_trays,
             NMX_CONTROLLER_CONFIGURED_TIMEOUT,
             NMX_CONTROLLER_CONFIGURED_POLL_DELAY,
+            cancellation,
             move || async move {
                 // A restart drops existing connections, so each read reconnects.
                 match self
@@ -2294,6 +2345,8 @@ impl RackManagerServiceImpl {
             || {
                 restart_nmx_controller_restoring_start(
                     &primary.node_id,
+                    NMX_CONTROLLER_RESTART_SETTLE_TIMEOUT,
+                    NMX_CONTROLLER_CONFIGURED_POLL_DELAY,
                     || async {
                         ephemeral
                             .switch
@@ -3365,6 +3418,7 @@ mod tests {
             expected_trays,
             discovery_timeout,
             Duration::from_millis(1),
+            &CancellationToken::new(),
             || {
                 count_calls_ref.fetch_add(1, Ordering::SeqCst);
                 let next = counts.lock().unwrap().pop_front().flatten();
@@ -3461,21 +3515,49 @@ mod tests {
     }
 
     /// Runs the restart with scripted outcomes and counts state reads and starts.
+    /// The settle window is zero, so the controller state is read once.
     async fn run_restart_restoring_start(
         restart_result: std::result::Result<(), String>,
         stopped: std::result::Result<bool, String>,
         start_result: std::result::Result<(), String>,
     ) -> (std::result::Result<(), String>, usize, usize) {
+        run_restart_restoring_start_with_states(
+            Duration::ZERO,
+            restart_result,
+            vec![stopped],
+            start_result,
+        )
+        .await
+    }
+
+    /// Like `run_restart_restoring_start`, reading each scripted state in turn
+    /// for `settle_timeout`. Reads past the end repeat the last state.
+    async fn run_restart_restoring_start_with_states(
+        settle_timeout: Duration,
+        restart_result: std::result::Result<(), String>,
+        states: Vec<std::result::Result<bool, String>>,
+        start_result: std::result::Result<(), String>,
+    ) -> (std::result::Result<(), String>, usize, usize) {
+        let states = Mutex::new(VecDeque::from(states));
         let state_reads = AtomicUsize::new(0);
         let starts = AtomicUsize::new(0);
-        let (state_reads_ref, starts_ref) = (&state_reads, &starts);
+        let (states_ref, state_reads_ref, starts_ref) = (&states, &state_reads, &starts);
 
         let result = restart_nmx_controller_restoring_start(
             "sw-01",
+            settle_timeout,
+            Duration::from_millis(1),
             move || async move { restart_result },
-            move || async move {
+            move || {
                 state_reads_ref.fetch_add(1, Ordering::SeqCst);
-                stopped
+                let mut states = states_ref.lock().unwrap();
+                let state = if states.len() > 1 {
+                    states.pop_front()
+                } else {
+                    states.front().cloned()
+                }
+                .expect("at least one scripted state");
+                async move { state }
             },
             move || async move {
                 starts_ref.fetch_add(1, Ordering::SeqCst);
@@ -3532,11 +3614,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_restart_starts_a_controller_that_stops_after_the_timeout() {
+        // The stop wait timed out while the app still ran; the stop then lands.
+        let (result, state_reads, starts) = run_restart_restoring_start_with_states(
+            Duration::from_secs(5),
+            Err("timed out waiting for NVUE action".into()),
+            vec![Ok(false), Ok(false), Ok(true)],
+            Ok(()),
+        )
+        .await;
+
+        let error = result.expect_err("the restart error must be preserved");
+
+        assert!(error.contains("timed out waiting"), "{error}");
+        assert!(error.contains("has been started again"), "{error}");
+        assert_eq!((state_reads, starts), (3, 1));
+    }
+
+    #[tokio::test]
+    async fn failed_restart_reports_a_controller_still_running_after_the_window() {
+        let (result, state_reads, starts) = run_restart_restoring_start_with_states(
+            Duration::from_millis(20),
+            Err("timed out waiting for NVUE action".into()),
+            vec![Ok(false)],
+            Ok(()),
+        )
+        .await;
+
+        let error = result.expect_err("restart failed");
+
+        assert!(error.contains("timed out waiting"), "{error}");
+        assert!(error.contains("may still stop it"), "{error}");
+        assert!(state_reads >= 2, "expected repeated state reads");
+        assert_eq!(starts, 0);
+    }
+
+    #[tokio::test]
     async fn failed_restart_does_not_start_a_running_or_unreadable_controller() {
         let (result, state_reads, starts) =
             run_restart_restoring_start(Err("@stop failed".into()), Ok(false), Ok(())).await;
 
-        assert_eq!(result.expect_err("restart failed"), "@stop failed");
+        let error = result.expect_err("restart failed");
+
+        assert!(error.starts_with("@stop failed; "), "{error}");
+        assert!(error.contains("still running"), "{error}");
         assert_eq!((state_reads, starts), (1, 0));
 
         let (result, state_reads, starts) = run_restart_restoring_start(
@@ -3551,6 +3672,75 @@ mod tests {
         assert!(error.contains("@stop failed"), "{error}");
         assert!(error.contains("NVUE unreachable"), "{error}");
         assert_eq!((state_reads, starts), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn discovery_check_does_not_restart_a_cancelled_job() {
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+        let restarts = AtomicUsize::new(0);
+        let restarts_ref = &restarts;
+
+        let result = ensure_switch_trays_discovered(
+            "sw-01",
+            9,
+            Duration::ZERO,
+            Duration::ZERO,
+            &cancellation,
+            || async { Some(5) },
+            move || async move {
+                restarts_ref.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            || async { Ok(()) },
+        )
+        .await;
+
+        let error = result.expect_err("a cancelled job must not restart NMX-C");
+
+        assert!(error.contains("cancelled"), "{error}");
+        assert!(error.contains("5 of 9 switch trays"), "{error}");
+        assert_eq!(restarts.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn discovery_check_ignores_a_read_that_completes_after_the_deadline() {
+        let reads = AtomicUsize::new(0);
+        let reads_ref = &reads;
+        let started = tokio::time::Instant::now();
+
+        let result = ensure_switch_trays_discovered(
+            "sw-01",
+            9,
+            Duration::from_millis(20),
+            Duration::from_millis(1),
+            &CancellationToken::new(),
+            move || async move {
+                // The first read finds the shortage; the next is slower than the
+                // window and would report every tray.
+                if reads_ref.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Some(5)
+                } else {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    Some(9)
+                }
+            },
+            || async { Ok(()) },
+            || async { Ok(()) },
+        )
+        .await;
+
+        let error = result.expect_err("a count observed after the deadline must not pass");
+
+        assert!(
+            error.contains("could not read switch discovery after nmx-controller restart"),
+            "{error}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "the slow read was not bounded by the deadline"
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
