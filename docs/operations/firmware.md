@@ -489,8 +489,11 @@ and SHA-256 for your exact rollout image:
 channel, so `Prod` matches a request with `firmware_type="prod"`. Replace the
 example `Location` with the actual approved image URL or supported local path;
 RMS does not infer a download source from the component name.
-Set both checksum fields to the same image SHA-256: `Locations[].Sha256`
-protects the RMS download, while `LinkxRollout.sha256` protects SSH staging.
+Set `Locations[].Sha256` to the digest of the download and `LinkxRollout.sha256`
+to the digest of the uncompressed image for SSH staging. These digests are the
+same for an uncompressed download. For a
+[gzip-compressed package](../reference/firmware-sources.md#gzip-compressed-firmware-packages),
+use the `.bin.gz` digest for the download and the `.bin` digest for staging.
 
 Select `LINKX` in the VR compute descriptor component filter. It is excluded
 from unfiltered default compute updates. Exactly one eligible `.bin` image is

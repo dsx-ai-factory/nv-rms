@@ -17,6 +17,7 @@ chrono = { workspace = true }
 clap = { workspace = true, features = ["env"] }
 eyre = { workspace = true }
 figment = { workspace = true }
+flate2 = { workspace = true }
 futures = { workspace = true }
 hex = { workspace = true }
 http = { workspace = true }

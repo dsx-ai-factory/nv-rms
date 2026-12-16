@@ -102,6 +102,7 @@ use super::firmware_artifact_paths::filename_from_location;
 use super::firmware_artifact_paths::redact_location_for_logging;
 
 mod error;
+pub(super) mod gzip;
 pub use super::artifact_download_policy::ArtifactDownloadPolicy;
 pub(crate) use error::ArtifactError;
 
@@ -1293,7 +1294,7 @@ fn sha256_matches(expected: &str, actual: &str) -> bool {
 }
 
 /// Streams `path` through SHA-256 and returns the lowercase hex digest.
-async fn file_sha256(path: &Path) -> Result<String, ArtifactError> {
+pub(super) async fn file_sha256(path: &Path) -> Result<String, ArtifactError> {
     let mut file = tokio::fs::File::open(path)
         .await
         .map_err(|source| ArtifactError::Io {
