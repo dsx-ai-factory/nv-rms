@@ -344,11 +344,11 @@ in that window shows every tray, including when discovery cannot be read after t
 restart. If the restart fails, RMS watches NMX-C for 60 seconds in case a stop
 that timed out still completes. If NMX-C stops, RMS starts it once. Either way the
 job fails with the original error and the state RMS observed. A cancelled job
-does not start the restart. If shutdown aborts the job, a restart that has
-started still sends its start, and runs the 60-second check if the restart fails.
-The convergence wait and discovery polling stop with the job. A process exit
-during the restart can still leave NMX-C stopped. An unreadable topology,
-or a switch without a chassis serial and tray index, does not trigger the restart.
+does not start the restart. If RMS shuts down or exits during the restart, or a
+stop completes after the 60-second watch, NMX-C can remain stopped. Like other
+NMX-C restarts in RMS, this one does not yet track a pending stop to completion.
+An unreadable topology, or a switch without a chassis serial and tray index, does
+not trigger the restart.
 
 Without `layout`, `RackManagerV2.ConfigureScaleUpFabricManager` reconciles node IPs. The first
 `additional_host_endpoints` entry supplies the secondary management address

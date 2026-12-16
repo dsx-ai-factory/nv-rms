@@ -30,7 +30,6 @@ mod optional_configs;
 use std::collections::HashSet;
 use std::future::Future;
 use std::net::IpAddr;
-use std::sync::Arc;
 use std::time::Duration;
 
 use crate::api::grpc::node_type_resolver::{
@@ -721,23 +720,6 @@ where
     );
 
     Err(format!("{restart_error}; {restoration}"))
-}
-
-/// Runs `operation` as its own task and waits for it.
-///
-/// Shutdown aborts a job's worker after its drain deadline. Aborting drops the
-/// worker's futures, but not a spawned task, so an NMX Controller restart run
-/// here still sends `@start` (or restores the controller) after `@stop` was
-/// accepted. The task stays bounded by its own NVUE timeouts and settle window.
-async fn run_detached<Operation>(operation: Operation) -> std::result::Result<(), String>
-where
-    Operation: Future<Output = std::result::Result<(), String>> + Send + 'static,
-{
-    use tracing::Instrument as _;
-
-    tokio::spawn(operation.instrument(tracing::Span::current()))
-        .await
-        .map_err(|error| format!("nmx-controller restart task did not complete: {error}"))?
 }
 
 /// Sets one switch's cluster state with TLS resolved from the request domain.
@@ -2324,15 +2306,7 @@ impl RackManagerServiceImpl {
         )
         .await?;
 
-        // Shared ownership lets the restart outlive this worker (see below).
-        let EphemeralSwitch {
-            switch,
-            tls_server_name,
-            ..
-        } = ephemeral;
-        let switch: Arc<dyn SwitchScaleUpManagement> = Arc::from(switch);
-
-        let nvue = switch.nvue_client().cloned().ok_or_else(|| {
+        let nvue = ephemeral.switch.nvue_client().ok_or_else(|| {
             format!(
                 "NVUE client is unavailable for switch '{}'",
                 primary.node_id
@@ -2340,7 +2314,7 @@ impl RackManagerServiceImpl {
         })?;
 
         let switch_target = switch_target.as_str();
-        let tls_server_name = tls_server_name.as_str();
+        let tls_server_name = ephemeral.tls_server_name.as_str();
 
         ensure_switch_trays_discovered(
             &primary.node_id,
@@ -2369,36 +2343,31 @@ impl RackManagerServiceImpl {
                 }
             },
             || {
-                let switch = Arc::clone(&switch);
-                let nvue = Arc::clone(&nvue);
-                let node_id = primary.node_id.clone();
-
-                run_detached(async move {
-                    restart_nmx_controller_restoring_start(
-                        &node_id,
-                        NMX_CONTROLLER_RESTART_SETTLE_TIMEOUT,
-                        NMX_CONTROLLER_CONFIGURED_POLL_DELAY,
-                        || async {
-                            switch
-                                .restart_cluster_app(NMX_CONTROLLER_APP_NAME)
-                                .await
-                                .map_err(|error| error.message)
-                        },
-                        || async {
-                            nvue.get_cluster_app(NMX_CONTROLLER_APP_NAME, NVUE_DEFAULT_TIMEOUT)
-                                .await
-                                .map(|app| app.is_stopped())
-                                .map_err(|error| error.to_string())
-                        },
-                        || async {
-                            switch
-                                .start_cluster_app(NMX_CONTROLLER_APP_NAME)
-                                .await
-                                .map_err(|error| error.message)
-                        },
-                    )
-                    .await
-                })
+                restart_nmx_controller_restoring_start(
+                    &primary.node_id,
+                    NMX_CONTROLLER_RESTART_SETTLE_TIMEOUT,
+                    NMX_CONTROLLER_CONFIGURED_POLL_DELAY,
+                    || async {
+                        ephemeral
+                            .switch
+                            .restart_cluster_app(NMX_CONTROLLER_APP_NAME)
+                            .await
+                            .map_err(|error| error.message)
+                    },
+                    || async {
+                        nvue.get_cluster_app(NMX_CONTROLLER_APP_NAME, NVUE_DEFAULT_TIMEOUT)
+                            .await
+                            .map(|app| app.is_stopped())
+                            .map_err(|error| error.to_string())
+                    },
+                    || async {
+                        ephemeral
+                            .switch
+                            .start_cluster_app(NMX_CONTROLLER_APP_NAME)
+                            .await
+                            .map_err(|error| error.message)
+                    },
+                )
             },
             // The plain poll: this recovery restarts the controller once, so the
             // convergence wait must not soft reset it again.
@@ -3703,48 +3672,6 @@ mod tests {
         assert!(error.contains("@stop failed"), "{error}");
         assert!(error.contains("NVUE unreachable"), "{error}");
         assert_eq!((state_reads, starts), (1, 0));
-    }
-
-    #[tokio::test]
-    async fn detached_restart_completes_after_the_worker_is_aborted() {
-        let stopped = Arc::new(AtomicUsize::new(0));
-        let started = Arc::new(AtomicUsize::new(0));
-        let (worker_stopped, worker_started) = (Arc::clone(&stopped), Arc::clone(&started));
-
-        let worker = tokio::spawn(async move {
-            run_detached(async move {
-                worker_stopped.fetch_add(1, Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                worker_started.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            })
-            .await
-        });
-
-        // Abort the worker between the stop and the start, as shutdown would.
-        while stopped.load(Ordering::SeqCst) == 0 {
-            tokio::task::yield_now().await;
-        }
-        worker.abort();
-        assert!(worker.await.unwrap_err().is_cancelled());
-
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while started.load(Ordering::SeqCst) == 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("the restart must finish after the worker is aborted");
-    }
-
-    #[tokio::test]
-    async fn detached_restart_returns_the_operation_result() {
-        run_detached(async { Ok(()) }).await.expect("success");
-
-        assert_eq!(
-            run_detached(async { Err("@start failed".to_owned()) }).await,
-            Err("@start failed".to_owned())
-        );
     }
 
     #[tokio::test]
