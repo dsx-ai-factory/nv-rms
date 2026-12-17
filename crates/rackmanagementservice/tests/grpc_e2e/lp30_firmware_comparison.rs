@@ -93,19 +93,43 @@ async fn manifest_compares_bmc_and_vhmc_without_a_package() -> Result<(), Box<dy
 #[tokio::test]
 async fn pldm_compares_vhmc_from_the_package_not_the_manifest()
 -> Result<(), Box<dyn std::error::Error>> {
+    compare_vhmc_package(false).await
+}
+
+#[tokio::test]
+async fn pldm_compares_gzipped_firmware_package() -> Result<(), Box<dyn std::error::Error>> {
+    compare_vhmc_package(true).await
+}
+
+async fn compare_vhmc_package(gzip: bool) -> Result<(), Box<dyn std::error::Error>> {
     let bmc = MockServer::start().await;
     let https = WiremockHttpsProxy::start(*bmc.address()).await;
     mount_switch_bmc_inventory(&bmc, &[("FW_BMC_0", "1.0"), ("HGX_FW_BMC_0", "2.0")]).await;
     let (server, mut client) = start_server().await;
     let package = server.firmware_dir.path().join("LPX30-BMC.fwpkg");
+    let source = if gzip {
+        package.with_extension("fwpkg.gz")
+    } else {
+        package.clone()
+    };
     let request = CompareFirmwareObjectByPldmRequest {
-        config_json: bmc_catalog(&package),
+        config_json: bmc_catalog(&source),
         nodes: Some(lp30_nodes(https.port())),
         ..Default::default()
     };
 
     for (version, status, matched) in [("2.0", "matched", true), ("2.2", "mismatched", false)] {
         write_synthetic_fwpkg(&package, b"vHMC", version.as_bytes());
+        if gzip {
+            use std::io::Write;
+            let mut encoder = flate2::write::GzEncoder::new(
+                std::fs::File::create(&source)?,
+                flate2::Compression::fast(),
+            );
+            encoder.write_all(&std::fs::read(&package)?)?;
+            encoder.finish()?;
+            std::fs::remove_file(&package)?;
+        }
         let result = client
             .compare_firmware_object_by_pldm(request.clone())
             .await?

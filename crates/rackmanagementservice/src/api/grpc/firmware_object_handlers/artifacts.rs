@@ -9,13 +9,12 @@ use std::path::{Path, PathBuf};
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 use super::{FirmwareManifest, filename_from_location, manifest, nonempty};
 use crate::api::grpc::artifact_download::{
     ArtifactDownload, ArtifactDownloadPolicy, ArtifactError, ArtifactSha256,
-    build_artifact_http_client, download_artifact, is_valid_sha256_hex,
+    build_artifact_http_client, download_artifact, file_sha256, gzip, is_valid_sha256_hex,
 };
 use crate::api::grpc::firmware_artifact_paths::{artifact_cache_path, redact_location_for_logging};
 
@@ -70,6 +69,7 @@ pub(super) fn manifest_revision(manifest: &FirmwareManifest) -> Result<String, S
 pub(super) struct Artifact {
     pub(super) id: String,
     pub(super) filename: String,
+    gzip: bool,
     source: String,
     transport: String,
     sha256: Option<String>,
@@ -87,7 +87,7 @@ impl Artifact {
             .ok_or_else(|| format!("{context}.Location is required for an update"))?;
         let transport = nonempty(location.location_type.as_deref())
             .ok_or_else(|| format!("{context}.LocationType is required for an update"))?;
-        let filename = advertised_filename(location)
+        let filename = source_filename(location)
             .ok_or_else(|| format!("{context} must specify a safe FileName or URL basename"))?;
         // Validate both path components before joining; never trust FileName.
         artifact_cache_path(Path::new(""), "artifact", &filename)
@@ -99,9 +99,15 @@ impl Artifact {
         // a catalog migration/version policy, not a silent hash substitution.
         let identity = serde_json::to_vec(&(revision, &context, source, transport, &filename))
             .map_err(|error| error.to_string())?;
+        let payload = package_filename(&filename);
+        let gzip = payload != filename
+            || (is_package(payload)
+                && filename_from_location(source)
+                    .is_ok_and(|name| name.to_ascii_lowercase().ends_with(".gz")));
         Ok(Self {
             id: format!("{:x}", Sha256::digest(identity)),
-            filename,
+            filename: payload.to_owned(),
+            gzip,
             source: source.to_owned(),
             transport: transport.to_owned(),
             sha256: location.sha256.clone(),
@@ -111,7 +117,37 @@ impl Artifact {
     }
 
     pub(super) fn cache_path(&self, cache: &Path) -> Result<PathBuf, String> {
-        artifact_cache_path(cache, &self.id, &self.filename).map_err(|error| error.to_string())
+        // Separate decoded files from legacy caches that may contain compressed
+        // bytes under an explicit, uncompressed FileName.
+        let root = if self.gzip {
+            cache.join("gzip")
+        } else {
+            cache.to_owned()
+        };
+        artifact_cache_path(&root, &self.id, &self.filename).map_err(|error| error.to_string())
+    }
+
+    fn download_path(&self, payload: &Path) -> PathBuf {
+        if self.gzip {
+            payload.with_file_name(format!("{}.gz", self.filename))
+        } else {
+            payload.to_owned()
+        }
+    }
+
+    async fn verify_cached_digest(&self, path: &Path, expected: &str) -> Result<(), ArtifactError> {
+        let source = self.download_path(path);
+        let actual = file_sha256(&source).await?;
+        if !expected.eq_ignore_ascii_case(&actual) {
+            return Err(ArtifactError::Cache(format!(
+                "sha256 mismatch for {}: expected {expected}, got {actual}",
+                source.display()
+            )));
+        }
+        if self.gzip {
+            gzip::verify_payload(&source, path).await?;
+        }
+        Ok(())
     }
 
     fn is_http(&self) -> bool {
@@ -129,8 +165,8 @@ impl Artifact {
             .as_deref()
             .filter(|value| is_valid_sha256_hex(value))?;
         let path = self.cache_path(cache).ok()?;
-        let actual = hash_cached_file(&path).await.ok()?;
-        actual.eq_ignore_ascii_case(expected).then_some(path)
+        self.verify_cached_digest(&path, expected).await.ok()?;
+        Some(path)
     }
 
     /// Reuse an exact prepared artifact, not a filename-based cache guess.
@@ -178,43 +214,32 @@ impl Artifact {
             )));
         }
         let path = self.cache_path(cache).map_err(ArtifactError::Cache)?;
-        let actual = hash_cached_file(&path).await?;
-        if !expected.eq_ignore_ascii_case(&actual) {
-            return Err(ArtifactError::Cache(format!(
-                "sha256 mismatch for {}: expected {expected}, got {actual}",
-                path.display()
-            )));
-        }
-        Ok(())
+        self.verify_cached_digest(&path, expected).await
     }
 }
 
-async fn hash_cached_file(path: &Path) -> Result<String, ArtifactError> {
-    let mut file = tokio::fs::File::open(path)
-        .await
-        .map_err(|source| ArtifactError::Io {
-            context: format!("failed to open {} for hashing", path.display()),
-            source,
-        })?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let read = file
-            .read(&mut buf)
-            .await
-            .map_err(|source| ArtifactError::Io {
-                context: format!("failed to read {} for hashing", path.display()),
-                source,
-            })?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buf[..read]);
+fn is_package(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(_, ext)| {
+        ["fwpkg", "pldm", "bin"]
+            .iter()
+            .any(|suffix| ext.eq_ignore_ascii_case(suffix))
+    })
+}
+
+/// Match hardware profiles and recovery rules against the package inside
+/// gzip. Other formats, including power shelf tar.gz bundles, pass through.
+fn package_filename(name: &str) -> &str {
+    match name.rsplit_once('.') {
+        Some((inner, ext)) if ext.eq_ignore_ascii_case("gz") && is_package(inner) => inner,
+        _ => name,
     }
-    Ok(hex::encode(hasher.finalize()))
 }
 
 pub(super) fn advertised_filename(location: &manifest::Location) -> Option<String> {
+    source_filename(location).map(|name| package_filename(&name).to_owned())
+}
+
+fn source_filename(location: &manifest::Location) -> Option<String> {
     nonempty(location.file_name.as_deref())
         .map(str::to_owned)
         .or_else(|| {
@@ -257,10 +282,9 @@ pub(super) async fn materialize(
                 let destination = artifact
                     .cache_path(cache)
                     .map_err(ArtifactError::InvalidArgument)?;
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => Err(ArtifactError::Cancelled),
-                    result = download_artifact(ArtifactDownload {
+                let source = artifact.download_path(&destination);
+                download_artifact(
+                    ArtifactDownload {
                         location: &artifact.source,
                         location_type: &artifact.transport,
                         component: &artifact.context,
@@ -270,10 +294,21 @@ pub(super) async fn materialize(
                             artifact.sha256.clone(),
                             require_sha256,
                         ),
-                    }, &destination, client) => result,
+                    },
+                    &source,
+                    client,
+                )
+                .await?;
+                if artifact.gzip {
+                    gzip::unpack(&source, &destination, &artifact.filename).await?;
                 }
-            }
-            .await;
+                Ok(())
+            };
+            let result = tokio::select! {
+                biased;
+                () = cancel.cancelled() => Err(ArtifactError::Cancelled),
+                result = result => result,
+            };
             (artifact, result)
         }
     }))

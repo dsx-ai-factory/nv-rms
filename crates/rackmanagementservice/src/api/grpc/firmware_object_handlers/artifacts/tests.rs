@@ -283,3 +283,172 @@ async fn cancelling_a_large_local_copy_removes_the_partial_file() {
             .is_none()
     );
 }
+
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(bytes).unwrap();
+    encoder.finish().unwrap()
+}
+
+#[tokio::test]
+async fn gzip_http_verifies_the_archive_and_delivers_the_package() {
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    let package = b"firmware payload";
+    let archive = gzip(package);
+    let digest = hex::encode(Sha256::digest(&archive));
+    Mock::given(wiremock::matchers::path("/download"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(archive))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let location = serde_json::from_value(serde_json::json!({
+        "Location": format!("{}/download", server.uri()),
+        "LocationType": "jfrog", "FileName": "bmc.fwpkg.gz", "Sha256": digest
+    }))
+    .unwrap();
+    let artifact = Artifact::from_location("revision", "BMC".to_owned(), &location).unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    for _ in 0..2 {
+        let ready = materialize(
+            std::slice::from_ref(&artifact),
+            cache.path(),
+            None,
+            true,
+            &ArtifactDownloadPolicy::default(),
+            &CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(ready.contains(&artifact.id));
+    }
+    let path = artifact.cache_path(cache.path()).unwrap();
+    assert_eq!(path.file_name().unwrap(), "bmc.fwpkg");
+    assert_eq!(std::fs::read(&path).unwrap(), package);
+    artifact
+        .verify_required_http_digest(cache.path())
+        .await
+        .unwrap();
+    assert_eq!(
+        artifact
+            .verified_comparison_cache(cache.path())
+            .await
+            .as_ref(),
+        Some(&path)
+    );
+    std::fs::write(&path, b"tampered").unwrap();
+    assert!(
+        artifact
+            .verify_required_http_digest(cache.path())
+            .await
+            .is_err()
+    );
+    assert!(
+        artifact
+            .verified_comparison_cache(cache.path())
+            .await
+            .is_none()
+    );
+    std::fs::write(&path, package).unwrap();
+    std::fs::write(artifact.download_path(&path), gzip(b"other")).unwrap();
+    let error = artifact
+        .verify_required_http_digest(cache.path())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("sha256 mismatch"));
+}
+
+#[test]
+fn gzip_package_names_respect_profiles_and_preserve_native_archives() {
+    for (url, filename, expected, compressed) in [
+        ("board.fwpkg.gz?sig=abc", None, "board.fwpkg", true),
+        ("board.gz", Some("bios.bin"), "bios.bin", true),
+        (
+            "download",
+            Some("nic.signed.pldm.GZ"),
+            "nic.signed.pldm",
+            true,
+        ),
+        ("board.fwpkg?name=x.gz", None, "board.fwpkg", false),
+        ("shelf.tar.gz", None, "shelf.tar.gz", false),
+    ] {
+        let location = serde_json::from_value(serde_json::json!({
+            "Location": format!("https://example.test/{url}"),
+            "LocationType": "https", "FileName": filename
+        }))
+        .unwrap();
+        assert_eq!(advertised_filename(&location).unwrap(), expected);
+        let artifact = Artifact::from_location("revision", "test".to_owned(), &location).unwrap();
+        assert_eq!(artifact.filename, expected);
+        assert_eq!(artifact.gzip, compressed);
+    }
+}
+
+#[tokio::test]
+async fn gzip_rejects_a_digest_of_the_inner_package_before_staging() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("bios.bin.gz");
+    let cache = temp.path().join("cache");
+    let package = b"firmware";
+    std::fs::write(&source, gzip(package)).unwrap();
+    let location = serde_json::from_value(serde_json::json!({
+        "Location": source, "LocationType": "file",
+        "Sha256": hex::encode(Sha256::digest(package))
+    }))
+    .unwrap();
+    let artifact = Artifact::from_location("revision", "BIOS".to_owned(), &location).unwrap();
+    let error = materialize(
+        std::slice::from_ref(&artifact),
+        &cache,
+        None,
+        false,
+        &ArtifactDownloadPolicy::default(),
+        &CancellationToken::new(),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("sha256 mismatch"));
+    let path = artifact.cache_path(&cache).unwrap();
+    assert!(!path.exists());
+    assert!(!artifact.download_path(&path).exists());
+}
+
+#[tokio::test]
+async fn invalid_gzip_never_publishes_a_package_or_reports_ready() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("bmc.fwpkg.gz");
+    let cache = temp.path().join("cache");
+    let location = serde_json::from_value(serde_json::json!({
+        "Location": source, "LocationType": "file"
+    }))
+    .unwrap();
+    let artifact = Artifact::from_location("revision", "BMC".to_owned(), &location).unwrap();
+    let path = artifact.cache_path(&cache).unwrap();
+    let mut truncated = gzip(b"firmware");
+    truncated.pop();
+    let mut bad_crc = gzip(b"firmware");
+    let crc_offset = bad_crc.len() - 8;
+    bad_crc[crc_offset] ^= 1;
+    for bytes in [b"invalid".to_vec(), gzip(b""), truncated, bad_crc] {
+        std::fs::write(&source, bytes).unwrap();
+        let (updates, mut changes) = tokio::sync::mpsc::channel(1);
+        let error = materialize(
+            std::slice::from_ref(&artifact),
+            &cache,
+            None,
+            false,
+            &ArtifactDownloadPolicy::default(),
+            &CancellationToken::new(),
+            Some(updates),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("decompress"), "{error}");
+        assert!(changes.try_recv().is_err());
+        assert!(!path.exists());
+        assert!(!artifact.download_path(&path).exists());
+    }
+}

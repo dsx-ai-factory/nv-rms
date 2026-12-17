@@ -86,6 +86,37 @@ automatic HTTP redirects: the request must be HTTPS, and `Location` hops are
 followed only while they stay on the location URL's own origin. When
 `access_token` is absent or empty, RMS performs an unauthenticated GET.
 
+### Gzip-compressed firmware packages
+
+For a firmware object, point `Location` at the compressed file. RMS supports
+`.fwpkg.gz`, `.pldm.gz`, and `.bin.gz` on all supported endpoints. For example,
+use the following entry in `Locations`.
+
+```json
+{
+  "Location": "https://firmware.example.com/bmc.fwpkg.gz",
+  "LocationType": "HTTPS",
+  "FileName": "bmc.fwpkg.gz",
+  "Type": "Firmware"
+}
+```
+
+RMS uses `FileName` or, if omitted, the basename of `Location`. For a download
+URL without a filename, set `FileName` to the compressed package name. If the
+URL or path ends in `.gz`, you can also set `FileName` to the inner package
+name, such as `bmc.fwpkg`. RMS uses the inner name for target selection and
+passes the decompressed bytes to comparison and update operations.
+
+Set `Sha256` to the digest of the **compressed file**. RMS checks the supplied
+digest before decompression. Allow space for both files in the staging directory.
+RMS rejects corrupt gzip streams, empty packages, and packages larger than
+4 GiB after decompression. Native archives such as power shelf `.tar.gz` bundles
+pass through unchanged.
+
+If you registered a gzip package before upgrading RMS, delete and re-add the
+firmware object so RMS can stage the decompressed package. For direct RPCs
+that take a staged filename, supply the uncompressed package.
+
 ### Unsupported endpoints
 
 The following protocols are not supported and will cause `AddFirmwareObject` to
@@ -161,7 +192,7 @@ Each `Locations` entry identifies one downloadable artifact.
 | --- | --- | --- | --- |
 | `Location` | string | No | Download URL or filesystem path. Can be a bare path (`/data/fw/artifact.fwpkg`), a `file:///…` URL, an `http://…` URL, or an `https://…` URL. Empty when the artifact is not downloadable by RMS. |
 | `LocationType` | string | No | Source type: `http`, `https`, `artifactory`, `jfrog`, or `file`. Determines the download strategy and authentication. |
-| `FileName` | string | No | Filename used during manifest parsing to classify the entry as a firmware payload (via extension and component checks). Does not affect the on-disk cache name, which is always derived from `Location`. |
+| `FileName` | string | No | Filename used for classification and staging. Defaults to the basename of `Location`. For gzip packages, RMS removes the `.gz` suffix for classification and stages the inner package under that name. |
 | `Type` | string | No | Artifact role: `Firmware`, `Firmware-Recovery`, `Certificate`, `Binary`, or `Misc`. RMS only downloads and stages entries with firmware-payload types. |
 | `Sha256` | string | No | Optional lowercase or uppercase hex-encoded SHA-256 digest. When present, RMS verifies the artifact after download and rejects mismatches. |
 

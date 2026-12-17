@@ -958,6 +958,46 @@ async fn prepared_apply_carries_recovery_bundles_from_its_own_manifest() {
 }
 
 #[tokio::test]
+async fn stored_gzip_apply_uses_decoded_firmware_and_separate_recovery_files() {
+    use std::io::Write;
+
+    let temp = tempfile::tempdir().unwrap();
+    let service = RackManagerServiceImpl::new_for_test();
+    let mut manifest = recovery_manifest(temp.path(), "a").await;
+    let locations = &mut manifest.milestones[0].board_skus[0].components.firmware[0].locations;
+    for location in locations {
+        let path = location.location.take().unwrap();
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(&std::fs::read(&path).unwrap()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let archive = format!("{path}.gz");
+        std::fs::write(&archive, encoder.finish().unwrap()).unwrap();
+        location.file_name = Some(super::super::filename_from_location(&archive).unwrap());
+        location.location = Some(archive);
+    }
+    let cache = temp.path().join("cache");
+    let stored = store_ready_manifest(&service, &manifest, &cache).await;
+    let apply = FirmwareApply {
+        source: FirmwareSource::Stored(stored),
+        selections: gb200_all(),
+        channel: String::new(),
+        force_update: false,
+        access_token: None,
+        rack_id: "rack-1".to_owned(),
+    };
+    let prepared = service
+        .prepare_firmware_apply(&apply, &cache)
+        .await
+        .unwrap();
+    let node = NodeType::ComputeGb200Nvidia;
+    let bundles = &prepared.recovery[&node];
+    assert_bundles_under(bundles, &cache, "a");
+    assert_eq!(std::fs::read(&bundles.regular).unwrap(), b"regular");
+    assert_eq!(std::fs::read(&bundles.recovery).unwrap(), b"recovery");
+    assert_eq!(prepared.targets[&node][0].firmware_file, bundles.regular);
+}
+
+#[tokio::test]
 async fn manifest_without_a_recovery_package_prepares_no_recovery_bundles() {
     let temp = tempfile::tempdir().unwrap();
     let regular = temp.path().join("hmc.fwpkg");

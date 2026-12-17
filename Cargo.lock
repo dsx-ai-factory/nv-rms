@@ -3607,6 +3607,7 @@ dependencies = [
  "criterion",
  "eyre",
  "figment",
+ "flate2",
  "futures",
  "hex",
  "http 1.4.0",
