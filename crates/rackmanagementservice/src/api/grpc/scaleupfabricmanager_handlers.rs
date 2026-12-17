@@ -1680,6 +1680,10 @@ mod tests {
                 .unwrap_or(Ok(()))
         }
 
+        async fn start_cluster_app(&self, _app_name: &str) -> Result<()> {
+            Err(RmsError::internal("unexpected start_cluster_app call"))
+        }
+
         async fn reset_sdn_factory_default(&self) -> Result<String> {
             Err(RmsError::internal(
                 "unexpected reset_sdn_factory_default call",
@@ -1812,6 +1816,10 @@ mod tests {
 
         async fn restart_cluster_app(&self, _app_name: &str) -> Result<()> {
             Err(RmsError::internal("unexpected restart_cluster_app call"))
+        }
+
+        async fn start_cluster_app(&self, _app_name: &str) -> Result<()> {
+            Err(RmsError::internal("unexpected start_cluster_app call"))
         }
 
         async fn reset_sdn_factory_default(&self) -> Result<String> {

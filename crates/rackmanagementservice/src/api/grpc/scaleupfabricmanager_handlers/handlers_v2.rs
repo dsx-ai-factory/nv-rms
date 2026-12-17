@@ -74,6 +74,12 @@ const NMX_CONTROLLER_CONFIGURED_TIMEOUT: Duration =
 const NMX_CONTROLLER_CONFIGURED_POLL_DELAY: Duration =
     Duration::from_secs(config::DEFAULT_POLL_INTERVAL_SECONDS);
 
+/// Bounds one NMX Controller topology read used to count discovered switch trays.
+const NMX_SWITCH_DISCOVERY_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a failed discovery restart watches NMX Controller for a late stop.
+const NMX_CONTROLLER_RESTART_SETTLE_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Smallest NMX-C HA cluster size (NVOS quorum).
 const NMX_C_HA_MIN_SIZE: u32 = 3;
 
@@ -495,6 +501,225 @@ async fn wait_for_nmx_controller_configured_with_timing(
         ),
         soft_reset_eligible,
     })
+}
+
+/// Counts the distinct switch trays in NMX Controller's fabric topology.
+///
+/// Switch ASICs are grouped by chassis serial and tray index. Returns `None`
+/// when the topology cannot be read or a switch has no usable identity, because
+/// the count then cannot show that a tray is missing.
+async fn discovered_switch_tray_count(client: &mut dyn Nmxc, gateway_id: &str) -> Option<usize> {
+    use crate::libnmxc::nmxc_model::device_topo_info::Device;
+
+    let topology = tokio::time::timeout(
+        NMX_SWITCH_DISCOVERY_READ_TIMEOUT,
+        client.get_topology_info(gateway_id),
+    )
+    .await
+    .ok()?
+    .ok()?;
+
+    let mut trays = HashSet::new();
+
+    for device in &topology.device_topo_info {
+        if let Some(Device::SwitchTopoInfo(switch)) = device.device.as_ref() {
+            trays.insert(observations::observation_identity(switch.loc.as_ref())?);
+        }
+    }
+
+    Some(trays.len())
+}
+
+/// Restarts NMX Controller once when it is configured without every switch tray.
+///
+/// A controller that starts while some trays are unreachable finishes
+/// initialization without them, reports `CONTROL_PLANE_STATE_CONFIGURED`, and
+/// does not rediscover them when they return. Matching static config leaves
+/// that state unchanged, so reconciliation would otherwise complete with part
+/// of the fabric unmanaged. An unreadable count is inconclusive and never
+/// triggers a restart. After the restart, discovery is polled until every
+/// tray is present or `discovery_timeout` elapses. The restart was triggered
+/// by an observed shortage, so only an observed complete count is success: a
+/// failed read never hides an earlier shortage. The deadline bounds each read
+/// as well as the loop, so no count observed after it can decide the result.
+///
+/// A cancelled job never starts the restart: shutdown can abort the worker
+/// between the stop and the start, which would leave NMX-C stopped.
+#[allow(clippy::too_many_arguments)]
+async fn ensure_switch_trays_discovered<
+    Count,
+    CountFuture,
+    Restart,
+    RestartFuture,
+    Wait,
+    WaitFuture,
+>(
+    node_id: &str,
+    expected_trays: usize,
+    discovery_timeout: Duration,
+    poll_delay: Duration,
+    cancellation: &CancellationToken,
+    mut discovered_trays: Count,
+    restart: Restart,
+    wait_configured: Wait,
+) -> std::result::Result<(), String>
+where
+    Count: FnMut() -> CountFuture,
+    CountFuture: Future<Output = Option<usize>>,
+    Restart: FnOnce() -> RestartFuture,
+    RestartFuture: Future<Output = std::result::Result<(), String>>,
+    Wait: FnOnce() -> WaitFuture,
+    WaitFuture: Future<Output = std::result::Result<(), String>>,
+{
+    let initial = match discovered_trays().await {
+        Some(count) if count < expected_trays => count,
+        _ => return Ok(()),
+    };
+
+    tracing::warn!(
+        node = node_id,
+        discovered_trays = initial,
+        expected_trays,
+        "nmx-controller is configured without every switch tray; restarting it"
+    );
+
+    if cancellation.is_cancelled() {
+        return Err(format!(
+            "job was cancelled before nmx-controller could be restarted; it discovered \
+             {initial} of {expected_trays} switch trays"
+        ));
+    }
+
+    restart().await.map_err(|error| {
+        format!(
+            "failed to restart nmx-controller after it discovered {initial} of \
+             {expected_trays} switch trays: {error}"
+        )
+    })?;
+
+    wait_configured().await?;
+
+    let deadline = tokio::time::Instant::now() + discovery_timeout;
+
+    // Last readable count since the restart. A later failed read keeps it.
+    let mut last_readable = None;
+
+    loop {
+        let Ok(observed) = tokio::time::timeout_at(deadline, discovered_trays()).await else {
+            break;
+        };
+
+        match observed {
+            Some(count) if count >= expected_trays => {
+                tracing::info!(
+                    node = node_id,
+                    expected_trays,
+                    "nmx-controller discovered every switch tray after restart"
+                );
+
+                return Ok(());
+            }
+            Some(count) => last_readable = Some(count),
+            None => {}
+        }
+
+        let now = tokio::time::Instant::now();
+
+        if now >= deadline {
+            break;
+        }
+
+        tokio::time::sleep(poll_delay.min(deadline.saturating_duration_since(now))).await;
+    }
+
+    Err(match last_readable {
+        Some(count) => format!(
+            "nmx-controller discovered {count} of {expected_trays} switch trays after restart \
+             (before restart: {initial})"
+        ),
+        None => format!(
+            "could not read switch discovery after nmx-controller restart (before restart: \
+             {initial} of {expected_trays} switch trays)"
+        ),
+    })
+}
+
+/// Restarts NMX Controller and starts it again when a failed restart stops it.
+///
+/// A restart is a stop followed by a start. The discovery restart acts on a
+/// controller that was running, so a failed start would leave it worse than
+/// before the request. A stop whose wait timed out is not cancelled and can
+/// still complete on the switch, so after a failure the app state is watched
+/// for `settle_timeout`. The first read that shows the app stopped gets one
+/// start attempt. The restart error is always returned, with what was
+/// observed appended, including when the app was still running at the end.
+async fn restart_nmx_controller_restoring_start<
+    Restart,
+    RestartFuture,
+    Stopped,
+    StoppedFuture,
+    Start,
+    StartFuture,
+>(
+    node_id: &str,
+    settle_timeout: Duration,
+    poll_delay: Duration,
+    restart: Restart,
+    mut app_stopped: Stopped,
+    start: Start,
+) -> std::result::Result<(), String>
+where
+    Restart: FnOnce() -> RestartFuture,
+    RestartFuture: Future<Output = std::result::Result<(), String>>,
+    Stopped: FnMut() -> StoppedFuture,
+    StoppedFuture: Future<Output = std::result::Result<bool, String>>,
+    Start: FnOnce() -> StartFuture,
+    StartFuture: Future<Output = std::result::Result<(), String>>,
+{
+    let Err(restart_error) = restart().await else {
+        return Ok(());
+    };
+
+    let deadline = tokio::time::Instant::now() + settle_timeout;
+
+    let restoration = loop {
+        let observed = app_stopped().await;
+
+        if let Ok(true) = observed {
+            break match start().await {
+                Ok(()) => "nmx-controller was left stopped and has been started again".to_owned(),
+                Err(error) => {
+                    format!("nmx-controller is stopped and could not be started: {error}")
+                }
+            };
+        }
+
+        let now = tokio::time::Instant::now();
+
+        if now >= deadline {
+            break match observed {
+                Ok(_) => format!(
+                    "nmx-controller was still running {}s after the failure; a stop that timed \
+                     out may still stop it",
+                    settle_timeout.as_secs()
+                ),
+                Err(error) => {
+                    format!("could not read nmx-controller state after the failure: {error}")
+                }
+            };
+        }
+
+        tokio::time::sleep(poll_delay.min(deadline.saturating_duration_since(now))).await;
+    };
+
+    tracing::warn!(
+        node = node_id,
+        error = %restart_error,
+        restoration = %restoration,
+        "nmx-controller restart failed"
+    );
+
+    Err(format!("{restart_error}; {restoration}"))
 }
 
 /// Sets one switch's cluster state with TLS resolved from the request domain.
@@ -1427,6 +1652,8 @@ impl RackManagerServiceImpl {
                 &config,
                 request_domain,
                 retry_unavailable_hello,
+                nodes.len(),
+                &job.cancellation_token(),
             )
             .await
             .map_err(|message| JobFailure::new(JobError::Other, message))?;
@@ -2043,13 +2270,18 @@ impl RackManagerServiceImpl {
     /// config remains unchanged, but runtime convergence is always verified
     /// before the reconciliation job can complete. If RMS reconciles an
     /// `fm_config` value that was not confirmed already configured, NMX
-    /// Controller is restarted before convergence is verified.
+    /// Controller is restarted before convergence is verified. A configured
+    /// controller that has discovered fewer than `expected_switch_trays` trays
+    /// is restarted once (see `ensure_switch_trays_discovered`), unless
+    /// `cancellation` is already set.
     async fn reconcile_scale_up_fabric_primary(
         &self,
         primary: &rm::NodeInfo,
         config: &rm_v2::ScaleUpFabricConfig,
         request_domain: Option<&str>,
         retry_unavailable_hello: bool,
+        expected_switch_trays: usize,
+        cancellation: &CancellationToken,
     ) -> std::result::Result<(), String> {
         let ephemeral = self
             .build_ephemeral_switch(primary, request_domain)
@@ -2071,6 +2303,89 @@ impl RackManagerServiceImpl {
             config,
             request_domain,
             connection,
+        )
+        .await?;
+
+        let nvue = ephemeral.switch.nvue_client().ok_or_else(|| {
+            format!(
+                "NVUE client is unavailable for switch '{}'",
+                primary.node_id
+            )
+        })?;
+
+        let switch_target = switch_target.as_str();
+        let tls_server_name = ephemeral.tls_server_name.as_str();
+
+        ensure_switch_trays_discovered(
+            &primary.node_id,
+            expected_switch_trays,
+            NMX_CONTROLLER_CONFIGURED_TIMEOUT,
+            NMX_CONTROLLER_CONFIGURED_POLL_DELAY,
+            cancellation,
+            move || async move {
+                // A restart drops existing connections, so each read reconnects.
+                match self
+                    .connect_nmx_controller(switch_target, tls_server_name, request_domain, false)
+                    .await
+                {
+                    Ok(mut client) => {
+                        discovered_switch_tray_count(client.as_mut(), &self.nmx_gateway_id).await
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            node = %primary.node_id,
+                            error = %error,
+                            "failed to connect to nmx-controller for switch discovery"
+                        );
+
+                        None
+                    }
+                }
+            },
+            || {
+                restart_nmx_controller_restoring_start(
+                    &primary.node_id,
+                    NMX_CONTROLLER_RESTART_SETTLE_TIMEOUT,
+                    NMX_CONTROLLER_CONFIGURED_POLL_DELAY,
+                    || async {
+                        ephemeral
+                            .switch
+                            .restart_cluster_app(NMX_CONTROLLER_APP_NAME)
+                            .await
+                            .map_err(|error| error.message)
+                    },
+                    || async {
+                        nvue.get_cluster_app(NMX_CONTROLLER_APP_NAME, NVUE_DEFAULT_TIMEOUT)
+                            .await
+                            .map(|app| app.is_stopped())
+                            .map_err(|error| error.to_string())
+                    },
+                    || async {
+                        ephemeral
+                            .switch
+                            .start_cluster_app(NMX_CONTROLLER_APP_NAME)
+                            .await
+                            .map_err(|error| error.message)
+                    },
+                )
+            },
+            // The plain poll: this recovery restarts the controller once, so the
+            // convergence wait must not soft reset it again.
+            || async {
+                wait_for_nmx_controller_configured_with_timing(
+                    nvue.as_ref(),
+                    &primary.node_id,
+                    NMX_CONTROLLER_CONFIGURED_TIMEOUT,
+                    NMX_CONTROLLER_CONFIGURED_POLL_DELAY,
+                )
+                .await
+                .map_err(|failure| {
+                    format!(
+                        "nmx-controller did not converge after the switch discovery restart: {}",
+                        failure.message
+                    )
+                })
+            },
         )
         .await
     }
@@ -2311,7 +2626,7 @@ mod tests {
     };
     use super::*;
     use crate::domain::node::Node;
-    use crate::libnmxc::{NmxcError, test_support::FakeNmxc};
+    use crate::libnmxc::{NmxcError, nmxc_model, test_support::FakeNmxc};
 
     /// Minimal `SwitchScaleUpManagement` fake for the external-client gRPC
     /// snapshot/rollback helpers.
@@ -2426,6 +2741,10 @@ mod tests {
             _app_name: &str,
         ) -> crate::utilities::error::Result<()> {
             Err(RmsError::internal("unexpected restart_cluster_app call"))
+        }
+
+        async fn start_cluster_app(&self, _app_name: &str) -> crate::utilities::error::Result<()> {
+            Err(RmsError::internal("unexpected start_cluster_app call"))
         }
 
         async fn reset_sdn_factory_default(&self) -> crate::utilities::error::Result<String> {
@@ -3004,6 +3323,436 @@ mod tests {
 
         assert!(error.contains("HTTP GET /nvue_v1/cluster/apps/nmx-controller returned 503"));
         assert_eq!(restart_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// Builds a topology with one switch ASIC per `(chassis, tray)` entry.
+    fn switch_topology(switches: &[(&str, u64)]) -> nmxc_model::FmTopologyInfo {
+        nmxc_model::FmTopologyInfo {
+            device_topo_info: switches
+                .iter()
+                .map(|(chassis, tray)| nmxc_model::DeviceTopoInfo {
+                    device: Some(nmxc_model::device_topo_info::Device::SwitchTopoInfo(
+                        nmxc_model::SwitchTopoInfo {
+                            loc: Some(nmxc_model::LocationInfo {
+                                chassis_serial_number: (*chassis).to_owned(),
+                                tray_index: *tray,
+                                location: None,
+                            }),
+                            ..Default::default()
+                        },
+                    )),
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn discovered_switch_tray_count_groups_asics_by_tray() {
+        let mut client = FakeNmxc {
+            topology_results: VecDeque::from([Ok(switch_topology(&[
+                ("rack-A01", 10),
+                ("rack-A01", 10),
+                ("rack-A01", 11),
+                ("rack-A01", 11),
+                ("rack-A01", 12),
+            ]))]),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            discovered_switch_tray_count(&mut client, "gateway").await,
+            Some(3)
+        );
+        assert_eq!(client.topology_calls, ["gateway"]);
+    }
+
+    #[tokio::test]
+    async fn discovered_switch_tray_count_is_inconclusive_without_identity_or_topology() {
+        let mut missing_identity = FakeNmxc {
+            topology_results: VecDeque::from([Ok(switch_topology(&[("rack-A01", 10), ("", 11)]))]),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            discovered_switch_tray_count(&mut missing_identity, "gateway").await,
+            None
+        );
+
+        // An unscripted read returns an error.
+        let mut unreadable = FakeNmxc::default();
+
+        assert_eq!(
+            discovered_switch_tray_count(&mut unreadable, "gateway").await,
+            None
+        );
+    }
+
+    /// Runs the discovery check with scripted counts and records each step.
+    async fn run_discovery_check(
+        expected_trays: usize,
+        counts: Vec<Option<usize>>,
+        restart_result: std::result::Result<(), String>,
+    ) -> (std::result::Result<(), String>, usize, usize, usize) {
+        run_discovery_check_for(Duration::ZERO, expected_trays, counts, restart_result).await
+    }
+
+    /// Like `run_discovery_check`, polling discovery for `discovery_timeout`.
+    /// Reads past the end of `counts` are unreadable.
+    async fn run_discovery_check_for(
+        discovery_timeout: Duration,
+        expected_trays: usize,
+        counts: Vec<Option<usize>>,
+        restart_result: std::result::Result<(), String>,
+    ) -> (std::result::Result<(), String>, usize, usize, usize) {
+        let counts = Mutex::new(VecDeque::from(counts));
+        let count_calls = AtomicUsize::new(0);
+        let restart_calls = AtomicUsize::new(0);
+        let wait_calls = AtomicUsize::new(0);
+
+        let (count_calls_ref, restart_calls_ref, wait_calls_ref) =
+            (&count_calls, &restart_calls, &wait_calls);
+
+        let result = ensure_switch_trays_discovered(
+            "sw-01",
+            expected_trays,
+            discovery_timeout,
+            Duration::from_millis(1),
+            &CancellationToken::new(),
+            || {
+                count_calls_ref.fetch_add(1, Ordering::SeqCst);
+                let next = counts.lock().unwrap().pop_front().flatten();
+                async move { next }
+            },
+            move || async move {
+                restart_calls_ref.fetch_add(1, Ordering::SeqCst);
+                restart_result
+            },
+            move || async move {
+                wait_calls_ref.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await;
+
+        (
+            result,
+            count_calls.load(Ordering::SeqCst),
+            restart_calls.load(Ordering::SeqCst),
+            wait_calls.load(Ordering::SeqCst),
+        )
+    }
+
+    #[tokio::test]
+    async fn discovery_check_does_not_restart_when_every_tray_is_discovered() {
+        let (result, counts, restarts, waits) = run_discovery_check(9, vec![Some(9)], Ok(())).await;
+
+        result.expect("complete discovery should pass");
+        assert_eq!((counts, restarts, waits), (1, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn discovery_check_does_not_restart_when_discovery_is_unreadable() {
+        let (result, counts, restarts, waits) = run_discovery_check(9, vec![None], Ok(())).await;
+
+        result.expect("unreadable discovery is inconclusive");
+        assert_eq!((counts, restarts, waits), (1, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn discovery_check_restarts_once_when_configured_without_every_tray() {
+        let (result, counts, restarts, waits) =
+            run_discovery_check(9, vec![Some(5), Some(9)], Ok(())).await;
+
+        result.expect("restart that discovers every tray should pass");
+        assert_eq!((counts, restarts, waits), (2, 1, 1));
+    }
+
+    #[tokio::test]
+    async fn discovery_check_fails_when_trays_stay_missing_after_restart() {
+        let (result, counts, restarts, waits) =
+            run_discovery_check(9, vec![Some(5), Some(5)], Ok(())).await;
+
+        let error = result.expect_err("trays missing after restart must fail");
+
+        assert!(
+            error.contains("discovered 5 of 9 switch trays after restart"),
+            "{error}"
+        );
+        assert_eq!((counts, restarts, waits), (2, 1, 1));
+    }
+
+    #[tokio::test]
+    async fn discovery_check_fails_when_the_final_read_fails_after_a_shortage() {
+        // After the restart: one read of 5 trays, then only failed reads.
+        let (result, counts, restarts, waits) =
+            run_discovery_check_for(Duration::from_millis(50), 9, vec![Some(5), Some(5)], Ok(()))
+                .await;
+
+        let error = result.expect_err("a failed final read must not hide the shortage");
+
+        assert!(
+            error.contains("discovered 5 of 9 switch trays after restart"),
+            "{error}"
+        );
+        assert!(counts >= 3, "expected a failed read after the shortage");
+        assert_eq!((restarts, waits), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn discovery_check_fails_when_discovery_is_unreadable_after_restart() {
+        let (result, counts, restarts, waits) =
+            run_discovery_check(9, vec![Some(5), None], Ok(())).await;
+
+        let error = result.expect_err("recovery was never observed");
+
+        assert!(
+            error.contains("could not read switch discovery after nmx-controller restart"),
+            "{error}"
+        );
+        assert!(error.contains("5 of 9 switch trays"), "{error}");
+        assert_eq!((counts, restarts, waits), (2, 1, 1));
+    }
+
+    /// Runs the restart with scripted outcomes and counts state reads and starts.
+    /// The settle window is zero, so the controller state is read once.
+    async fn run_restart_restoring_start(
+        restart_result: std::result::Result<(), String>,
+        stopped: std::result::Result<bool, String>,
+        start_result: std::result::Result<(), String>,
+    ) -> (std::result::Result<(), String>, usize, usize) {
+        run_restart_restoring_start_with_states(
+            Duration::ZERO,
+            restart_result,
+            vec![stopped],
+            start_result,
+        )
+        .await
+    }
+
+    /// Like `run_restart_restoring_start`, reading each scripted state in turn
+    /// for `settle_timeout`. Reads past the end repeat the last state.
+    async fn run_restart_restoring_start_with_states(
+        settle_timeout: Duration,
+        restart_result: std::result::Result<(), String>,
+        states: Vec<std::result::Result<bool, String>>,
+        start_result: std::result::Result<(), String>,
+    ) -> (std::result::Result<(), String>, usize, usize) {
+        let states = Mutex::new(VecDeque::from(states));
+        let state_reads = AtomicUsize::new(0);
+        let starts = AtomicUsize::new(0);
+        let (states_ref, state_reads_ref, starts_ref) = (&states, &state_reads, &starts);
+
+        let result = restart_nmx_controller_restoring_start(
+            "sw-01",
+            settle_timeout,
+            Duration::from_millis(1),
+            move || async move { restart_result },
+            move || {
+                state_reads_ref.fetch_add(1, Ordering::SeqCst);
+                let mut states = states_ref.lock().unwrap();
+                let state = if states.len() > 1 {
+                    states.pop_front()
+                } else {
+                    states.front().cloned()
+                }
+                .expect("at least one scripted state");
+                async move { state }
+            },
+            move || async move {
+                starts_ref.fetch_add(1, Ordering::SeqCst);
+                start_result
+            },
+        )
+        .await;
+
+        (
+            result,
+            state_reads.load(Ordering::SeqCst),
+            starts.load(Ordering::SeqCst),
+        )
+    }
+
+    #[tokio::test]
+    async fn restart_success_does_not_read_state_or_start() {
+        let (result, state_reads, starts) =
+            run_restart_restoring_start(Ok(()), Ok(true), Ok(())).await;
+
+        result.expect("restart succeeded");
+        assert_eq!((state_reads, starts), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn failed_restart_starts_a_stopped_controller_once_and_keeps_the_error() {
+        let (result, state_reads, starts) =
+            run_restart_restoring_start(Err("@start failed".into()), Ok(true), Ok(())).await;
+
+        let error = result.expect_err("the restart error must be preserved");
+
+        assert!(error.contains("@start failed"), "{error}");
+        assert!(error.contains("has been started again"), "{error}");
+        assert_eq!((state_reads, starts), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn failed_restart_reports_a_failed_start_attempt() {
+        let (result, state_reads, starts) = run_restart_restoring_start(
+            Err("@start failed".into()),
+            Ok(true),
+            Err("still failing".into()),
+        )
+        .await;
+
+        let error = result.expect_err("restart failed");
+
+        assert!(error.contains("@start failed"), "{error}");
+        assert!(
+            error.contains("could not be started: still failing"),
+            "{error}"
+        );
+        assert_eq!((state_reads, starts), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn failed_restart_starts_a_controller_that_stops_after_the_timeout() {
+        // The stop wait timed out while the app still ran; the stop then lands.
+        let (result, state_reads, starts) = run_restart_restoring_start_with_states(
+            Duration::from_secs(5),
+            Err("timed out waiting for NVUE action".into()),
+            vec![Ok(false), Ok(false), Ok(true)],
+            Ok(()),
+        )
+        .await;
+
+        let error = result.expect_err("the restart error must be preserved");
+
+        assert!(error.contains("timed out waiting"), "{error}");
+        assert!(error.contains("has been started again"), "{error}");
+        assert_eq!((state_reads, starts), (3, 1));
+    }
+
+    #[tokio::test]
+    async fn failed_restart_reports_a_controller_still_running_after_the_window() {
+        let (result, state_reads, starts) = run_restart_restoring_start_with_states(
+            Duration::from_millis(20),
+            Err("timed out waiting for NVUE action".into()),
+            vec![Ok(false)],
+            Ok(()),
+        )
+        .await;
+
+        let error = result.expect_err("restart failed");
+
+        assert!(error.contains("timed out waiting"), "{error}");
+        assert!(error.contains("may still stop it"), "{error}");
+        assert!(state_reads >= 2, "expected repeated state reads");
+        assert_eq!(starts, 0);
+    }
+
+    #[tokio::test]
+    async fn failed_restart_does_not_start_a_running_or_unreadable_controller() {
+        let (result, state_reads, starts) =
+            run_restart_restoring_start(Err("@stop failed".into()), Ok(false), Ok(())).await;
+
+        let error = result.expect_err("restart failed");
+
+        assert!(error.starts_with("@stop failed; "), "{error}");
+        assert!(error.contains("still running"), "{error}");
+        assert_eq!((state_reads, starts), (1, 0));
+
+        let (result, state_reads, starts) = run_restart_restoring_start(
+            Err("@stop failed".into()),
+            Err("NVUE unreachable".into()),
+            Ok(()),
+        )
+        .await;
+
+        let error = result.expect_err("restart failed");
+
+        assert!(error.contains("@stop failed"), "{error}");
+        assert!(error.contains("NVUE unreachable"), "{error}");
+        assert_eq!((state_reads, starts), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn discovery_check_does_not_restart_a_cancelled_job() {
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+        let restarts = AtomicUsize::new(0);
+        let restarts_ref = &restarts;
+
+        let result = ensure_switch_trays_discovered(
+            "sw-01",
+            9,
+            Duration::ZERO,
+            Duration::ZERO,
+            &cancellation,
+            || async { Some(5) },
+            move || async move {
+                restarts_ref.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            || async { Ok(()) },
+        )
+        .await;
+
+        let error = result.expect_err("a cancelled job must not restart NMX-C");
+
+        assert!(error.contains("cancelled"), "{error}");
+        assert!(error.contains("5 of 9 switch trays"), "{error}");
+        assert_eq!(restarts.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn discovery_check_ignores_a_read_that_completes_after_the_deadline() {
+        let reads = AtomicUsize::new(0);
+        let reads_ref = &reads;
+        let started = tokio::time::Instant::now();
+
+        let result = ensure_switch_trays_discovered(
+            "sw-01",
+            9,
+            Duration::from_millis(20),
+            Duration::from_millis(1),
+            &CancellationToken::new(),
+            move || async move {
+                // The first read finds the shortage; the next is slower than the
+                // window and would report every tray.
+                if reads_ref.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Some(5)
+                } else {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    Some(9)
+                }
+            },
+            || async { Ok(()) },
+            || async { Ok(()) },
+        )
+        .await;
+
+        let error = result.expect_err("a count observed after the deadline must not pass");
+
+        assert!(
+            error.contains("could not read switch discovery after nmx-controller restart"),
+            "{error}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "the slow read was not bounded by the deadline"
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn discovery_check_reports_restart_failure() {
+        let (result, counts, restarts, waits) =
+            run_discovery_check(9, vec![Some(5)], Err("NVUE action failed".into())).await;
+
+        let error = result.expect_err("restart failure must fail");
+
+        assert!(error.contains("discovered 5 of 9 switch trays"), "{error}");
+        assert!(error.contains("NVUE action failed"), "{error}");
+        assert_eq!((counts, restarts, waits), (1, 1, 0));
     }
 
     #[tokio::test]

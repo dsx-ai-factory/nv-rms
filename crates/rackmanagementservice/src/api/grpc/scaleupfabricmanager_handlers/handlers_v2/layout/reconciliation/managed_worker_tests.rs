@@ -268,6 +268,10 @@ impl SwitchScaleUpManagement for RecordingSwitch {
         Ok(())
     }
 
+    async fn start_cluster_app(&self, _app_name: &str) -> RmsResult<()> {
+        Err(RmsError::internal("unexpected start_cluster_app call"))
+    }
+
     async fn reset_sdn_factory_default(&self) -> RmsResult<String> {
         Err(RmsError::internal("unexpected factory reset"))
     }
