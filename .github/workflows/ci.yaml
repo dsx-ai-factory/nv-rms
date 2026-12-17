@@ -79,15 +79,12 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       # Publish gate (single source of truth for the release/publish jobs):
-      # publish on main, release/*, or any tag.
+      # CI publishes no images, manifests, or charts from any ref.
       - name: Compute publish gate
         id: publish
         run: |
           set -euo pipefail
           publish=false
-          case "${GITHUB_REF}" in
-            refs/heads/main|refs/heads/release/*|refs/tags/*) publish=true ;;
-          esac
           echo "publish=${publish}" >> "$GITHUB_OUTPUT"
           echo "Publish gate: ${publish}"
 
