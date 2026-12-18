@@ -569,7 +569,7 @@ Two consequences follow, and both are load-bearing when choosing `duration`:
 - **The API server reloads its own leaf certificate and key.** RMS reads them
   again on `[tls] cert_reload_interval_seconds` (Helm
   `apiServer.tls.certReloadIntervalSeconds`, default 300). A matching pair
-  replaces the identity used for new handshakes. A read, parse, or
+  replaces the identity used for new gRPC and HTTPS metrics handshakes. A read, parse, or
   key-mismatch error is logged and the previous identity stays. The client CA
   is not part of that reload; rotating it still requires a pod restart.
   Already-established connections keep the identity from their handshake.

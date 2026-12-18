@@ -679,13 +679,7 @@ mod tests {
         }
     }
 
-    /// Writes two readable placeholder files into a fresh temp dir and returns
-    /// it alongside their paths. The content is intentionally NOT valid PEM:
-    /// `TlsConfig::resolve` only reads the files (tonic parses the bytes lazily
-    /// at bind time), so this exercises resolve's read-and-accept path without
-    /// generating real certificates. Do NOT pass these to a real
-    /// `GrpcServer::start()` -- the bind would reject them. Use rcgen (see
-    /// tests/grpc_mtls.rs) when a server that actually binds TLS is needed.
+    /// Placeholders for tests that reject missing TLS configuration before parsing PEM.
     fn temp_readable_files() -> (tempfile::TempDir, String, String) {
         let dir = tempfile::tempdir().expect("create temp dir");
         let cert = dir.path().join("cert.pem");

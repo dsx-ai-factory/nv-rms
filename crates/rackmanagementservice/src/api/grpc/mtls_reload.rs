@@ -217,7 +217,7 @@ pub fn spawn_cert_reload_task(
                         tracing::info!(
                             cert_path = %cert_path.display(),
                             key_path = %key_path.display(),
-                            "reloaded gRPC server certificate"
+                            "reloaded server certificate"
                         );
                     }
                 }
@@ -226,7 +226,7 @@ pub fn spawn_cert_reload_task(
                         cert_path = %cert_path.display(),
                         key_path = %key_path.display(),
                         error = %e,
-                        "failed to reload gRPC server certificate; keeping current identity"
+                        "failed to reload server certificate; keeping current identity"
                     );
                 }
             }

@@ -179,13 +179,14 @@ fn server_leaf(ca: &TestCa) -> (String, String) {
 // ── Server lifecycle ──
 
 async fn start_mtls_server(fx: &MtlsFixture) -> (GrpcServer, u16) {
-    start_mtls_server_with_reload(fx, None).await
+    let (server, port, _) = start_mtls_server_with_reload(fx, None).await;
+    (server, port)
 }
 
 async fn start_mtls_server_with_reload(
     fx: &MtlsFixture,
     reload_interval: Option<Duration>,
-) -> (GrpcServer, u16) {
+) -> (GrpcServer, u16, Arc<rustls::ServerConfig>) {
     ensure_crypto_provider();
 
     let rm = Arc::new(RackManager::new());
@@ -200,6 +201,7 @@ async fn start_mtls_server_with_reload(
     .expect("failed to resolve server TLS material")
     .expect("mTLS fixture always provides cert + key");
 
+    let metrics_config = tls.metrics_rustls_config().unwrap();
     let mut server = GrpcServer::new(0, rm, jt, Backends::memory()).with_tls(tls);
     if let Some(interval) = reload_interval {
         server = server.with_cert_reload_interval(interval);
@@ -225,7 +227,7 @@ async fn start_mtls_server_with_reload(
     // Give the serving task a beat to start accepting on the bound listener.
     tokio::time::sleep(Duration::from_millis(150)).await;
 
-    (server, port)
+    (server, port, metrics_config)
 }
 
 fn endpoint(port: u16) -> Endpoint {
@@ -355,7 +357,8 @@ async fn expect_get_version(port: u16, tls: ClientTlsConfig, scenario: &str) {
 }
 
 async fn start_reloading(fx: &MtlsFixture) -> (GrpcServer, u16) {
-    start_mtls_server_with_reload(fx, Some(RELOAD_INTERVAL)).await
+    let (server, port, _) = start_mtls_server_with_reload(fx, Some(RELOAD_INTERVAL)).await;
+    (server, port)
 }
 
 fn install_server_leaf(fx: &MtlsFixture, ca: &TestCa) {
@@ -531,5 +534,60 @@ async fn mtls_reload_ignores_a_certificate_until_its_key_matches() {
     )
     .await;
 
+    server.stop_without_awaiting_terminal();
+}
+
+#[tokio::test]
+async fn metrics_and_grpc_serve_the_renewed_leaf_on_fresh_connections() {
+    let fx = build_fixture();
+    let (mut server, port, metrics_tls) =
+        start_mtls_server_with_reload(&fx, Some(RELOAD_INTERVAL)).await;
+    let mut metrics = metrics::MetricsServer::new(0);
+    metrics
+        .start(Arc::new(prometheus::Registry::new()), Some(metrics_tls))
+        .await
+        .unwrap();
+    let url = format!("https://localhost:{}/metrics", metrics.port());
+    let scrape = |ca: &str| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .tls_built_in_root_certs(false)
+            .add_root_certificate(reqwest::Certificate::from_pem(ca.as_bytes()).unwrap())
+            .build()
+            .unwrap()
+            .get(&url)
+            .send()
+    };
+
+    assert!(scrape(&fx.ca_pem).await.unwrap().status().is_success());
+    let (leaf, key) = server_leaf(&fx.next_server_ca);
+    std::fs::write(&fx.server_cert_path, leaf).unwrap();
+    tokio::time::sleep(RELOAD_WAIT).await;
+    assert!(scrape(&fx.ca_pem).await.unwrap().status().is_success());
+
+    std::fs::write(&fx.server_key_path, key).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if scrape(&fx.next_server_ca_pem)
+                .await
+                .is_ok_and(|r| r.status().is_success())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("metrics should serve the matching renewed leaf");
+    assert!(scrape(&fx.ca_pem).await.is_err());
+    expect_get_version(
+        port,
+        client_trusting_next_server_ca(&fx),
+        "same renewed leaf on gRPC",
+    )
+    .await;
+    metrics.stop();
+    metrics.join().await;
     server.stop_without_awaiting_terminal();
 }
