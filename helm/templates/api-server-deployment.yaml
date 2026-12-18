@@ -144,6 +144,11 @@ spec:
               name: http
             - containerPort: {{ .Values.apiServer.metrics.port }}
               name: metrics
+          # The existing "http" port carries gRPC, including mTLS.
+          readinessProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 5
           volumeMounts:
             - name: rms-config
               mountPath: /etc/rms

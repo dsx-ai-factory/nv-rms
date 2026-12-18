@@ -86,9 +86,11 @@ install on a switch - continues on the device, but RMS loses the handle to it:
 clients polling a job ID from before the restart get nothing back, and must
 re-issue the operation and re-poll to resynchronize with hardware state.
 
-There are also no liveness or readiness probes on the `rms-api-server`
-container (only the standalone Postgres StatefulSet defines them), so a wedged
-process that has not exited is not detected or restarted automatically.
+Kubernetes checks the TCP port of the `rms-api-server` gRPC listener before
+marking the Pod ready for Service traffic. This also works with mutual TLS
+because the probe opens a TCP connection without sending an RPC. A listening
+socket can still accept connections while an RPC is failing or stalled.
+There is no liveness probe to restart the process and interrupt tracked jobs.
 
 **Why more than one replica is not supported**
 
@@ -124,7 +126,7 @@ two independent, mutually blind instances of the same service:
 | In-flight jobs survive restart | No - job registry is in-memory |
 | Firmware catalog survives restart | Yes - persisted in Postgres |
 | Firmware artifacts survive rescheduling | Only with a shared PVC (`hostPath` default is node-local) |
-| Health probes on the API server | Not defined in the chart |
+| Health probes on the API server | TCP readiness on the gRPC port. No liveness probe. |
 | Leader election / active-passive failover | Not implemented |
 
 ## Northbound and southbound connections
