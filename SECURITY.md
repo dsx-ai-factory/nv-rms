@@ -451,9 +451,10 @@ likelihood.
   environment. Do not expose an insecure RMS listener on shared, staging, or
   production networks.
 - Treat the client CA as the sole authorization boundary for the gRPC API. Issue
-  client certificates narrowly, keep them short-lived, and plan for restart-based
-  revocation; `apiServer.tls.certReloadIntervalSeconds` rotates only the gRPC
-  listener's own leaf.
+  client certificates narrowly and keep them short-lived. Restart the API
+  server after changing the gRPC client CA. The
+  `apiServer.tls.certReloadIntervalSeconds` setting controls how often RMS
+  checks the server certificate and key shared by gRPC and HTTPS metrics.
 - Leave `nvssvt.enabled: false` unless system validation is required. When it is
   enabled, restrict `exec` and `port-forward` on the API server pod, do not add
   untrusted containers to it, do not rebind the launcher off loopback or publish
@@ -488,10 +489,9 @@ likelihood.
 - Restrict network reachability to the gRPC port (default 8801) and the dedicated
   `/metrics` port (default 8802) to trusted clients and monitoring systems. The
   metrics listener does not require client authentication even when
-  `[metrics] tls` is enabled, and it does not participate in certificate
-  reload. Where `[metrics] tls = true` and certificates are renewed
-  automatically, restart the pod on renewal or scrapers will fail
-  verification once the startup certificate expires.
+  `[metrics] tls = true`. After RMS reloads a matching server certificate and
+  key, new gRPC and HTTPS metrics handshakes use the renewed certificate
+  without a pod restart. Existing connections keep their original identity.
 - Restrict the `[workflows] firmware_dir` directory and any hostPath backing it
   to authorized operators and the RMS workload. Treat write access to that
   directory as a firmware-update privilege.
