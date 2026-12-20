@@ -94,19 +94,12 @@ algorithm, and SANs are all values, so they can vary per site. See
 full override surface. The rest of this section covers issuing them outside the
 chart.
 
-Chart-managed certificates are issued and renewed automatically. The switch
-client material and the gRPC listener's certificate are both picked up without
-a restart: the gRPC listener re-reads `cert` and `key` every
-`[tls] cert_reload_interval_seconds` (default 300) and presents a matching
-renewed pair on new handshakes, while connections already open keep the
-certificate from their handshake.
-
-Two things still require a pod restart. The client CA is **not** re-read, so a
-change to `[tls] ca` does not take effect until the pod restarts. And the
-reload covers the gRPC listener only: with `[metrics] tls = true` the metrics
-listener builds its TLS configuration once at startup from the same `cert` and
-`key`, so it keeps serving the certificate it started with even after the gRPC
-listener has picked up the renewed pair.
+The chart renews the server and switch client certificates automatically.
+RMS polls the server certificate and key every
+`[tls] cert_reload_interval_seconds` (default 300). New gRPC connections and
+HTTPS metrics scrapes use the same renewed identity. Existing connections
+keep their handshake identity. An incomplete renewal leaves the working pair
+in service. Restart the pod after changing the gRPC client CA.
 
 Switches keep the certificate last installed on them and need
 `ConfigureSwitchCertificate` re-run.

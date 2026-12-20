@@ -31,9 +31,9 @@ certificates:
   issuerRef:
     name: site-ca-issuer
     kind: ClusterIssuer
-  # A renewed certificate reaches the switch client path on its own; the API
-  # server needs a pod restart and the switches need ConfigureSwitchCertificate
-  # re-run. Raise these if the site cannot redistribute on a 30-day cadence.
+  # gRPC and HTTPS metrics pick up the renewed server leaf automatically.
+  # Re-run ConfigureSwitchCertificate to distribute switch certificates.
+  # Raise these if the site cannot redistribute on a 30-day cadence.
   duration: 720h0m0s
   renewBefore: 360h0m0s
   # API server and switch client defaults. Switch server certificates use the

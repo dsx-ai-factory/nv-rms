@@ -318,17 +318,11 @@ impl SwitchTlsRoots {
     }
 }
 
-/// TLS material that has already been read from disk and parsed, ready to hand
-/// to the gRPC listener. Produced by [`TlsConfig::resolve`]; the parsed bytes
-/// are held in memory so the initial bind never re-reads the files.
-///
-/// `cert_path`/`key_path` are retained (not just their parsed bytes) so
-/// [`crate::api::grpc::mtls_reload::spawn_cert_reload_task`] can re-read them
-/// periodically and pick up a cert-manager renewal without a restart.
+/// Validated gRPC TLS configuration and the leaf resolver shared with HTTPS
+/// metrics. The reload task polls the original paths for a matching renewal.
 pub struct TlsConfig {
-    cert_pem: Vec<u8>,
-    key_pem: Vec<u8>,
-    ca_pem: Vec<u8>,
+    grpc_config: Arc<rustls::ServerConfig>,
+    identity: Arc<mtls_reload::ReloadableCertResolver>,
     cert_path: PathBuf,
     key_path: PathBuf,
 }
@@ -390,10 +384,11 @@ impl TlsConfig {
         let key_pem = read(key)?;
         let ca_pem = read(ca)?;
 
+        let (grpc_config, identity) =
+            mtls_reload::build_reloadable_server_config(&cert_pem, &key_pem, &ca_pem)?;
         Ok(Some(Self {
-            cert_pem,
-            key_pem,
-            ca_pem,
+            grpc_config,
+            identity,
             cert_path: PathBuf::from(cert),
             key_path: PathBuf::from(key),
         }))
@@ -402,26 +397,9 @@ impl TlsConfig {
     /// Build a standard server-authenticated TLS config for the metrics HTTP
     /// listener. Client certificates are not required.
     pub fn metrics_rustls_config(&self) -> std::result::Result<Arc<rustls::ServerConfig>, String> {
-        use rustls::pki_types::CertificateDer;
-        use rustls_pemfile::{certs, private_key};
-
-        let mut cert_reader = self.cert_pem.as_slice();
-        let certs: Vec<CertificateDer<'static>> = certs(&mut cert_reader)
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| format!("failed to parse server certificate PEM: {e}"))?;
-        if certs.is_empty() {
-            return Err("no certificates found in server certificate PEM".into());
-        }
-
-        let mut key_reader = self.key_pem.as_slice();
-        let key = private_key(&mut key_reader)
-            .map_err(|e| format!("failed to parse server key PEM: {e}"))?
-            .ok_or_else(|| "no private key found in server key PEM".to_string())?;
-
         let mut config = rustls::ServerConfig::builder()
             .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .map_err(|e| format!("failed to build metrics TLS config: {e}"))?;
+            .with_cert_resolver(self.identity.clone());
         config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
         Ok(Arc::new(config))
@@ -708,17 +686,16 @@ mod tests {
         assert!(matches!(TlsMode::from_config(&Some(tls)), TlsMode::Mtls));
     }
 
-    /// Creates three placeholder (non-PEM) readable files in a temp directory.
-    /// Content is intentionally invalid PEM; tonic parses lazily at bind time,
-    /// so `TlsConfig::resolve` accepts them.
     fn temp_readable_files_with_ca() -> (tempfile::TempDir, String, String, String) {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let generated = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let dir = tempfile::tempdir().expect("create temp dir");
         let cert = dir.path().join("cert.pem");
         let key = dir.path().join("key.pem");
         let ca = dir.path().join("ca.pem");
-        std::fs::write(&cert, b"placeholder").expect("write cert");
-        std::fs::write(&key, b"placeholder").expect("write key");
-        std::fs::write(&ca, b"placeholder").expect("write ca");
+        std::fs::write(&cert, generated.cert.pem()).expect("write cert");
+        std::fs::write(&key, generated.key_pair.serialize_pem()).expect("write key");
+        std::fs::write(&ca, generated.cert.pem()).expect("write ca");
         let (c, k, a) = (
             cert.to_str().unwrap().to_string(),
             key.to_str().unwrap().to_string(),
@@ -1753,19 +1730,17 @@ impl GrpcServer {
         let mut pending_cert_reload = None;
         let tls_acceptor = if let Some(tls) = &self.tls {
             tracing::info!(port = self.port, mode = "mTLS", "gRPC server starting");
-            let (server_config, resolver) = mtls_reload::build_reloadable_server_config(
-                &tls.cert_pem,
-                &tls.key_pem,
-                &tls.ca_pem,
-            )
-            .map_err(|e| RmsError::internal(format!("failed to build TLS config: {e}")))?;
             if self.cert_reload_interval.is_zero() {
                 return Err(RmsError::failed_precondition(
                     "tls.cert_reload_interval_seconds must be greater than zero",
                 ));
             }
-            pending_cert_reload = Some((tls.cert_path.clone(), tls.key_path.clone(), resolver));
-            Some(tokio_rustls::TlsAcceptor::from(server_config))
+            pending_cert_reload = Some((
+                tls.cert_path.clone(),
+                tls.key_path.clone(),
+                tls.identity.clone(),
+            ));
+            Some(tokio_rustls::TlsAcceptor::from(tls.grpc_config.clone()))
         } else if self.listener_mode == ApiListenerMode::Insecure {
             tracing::warn!(
                 port = self.port,
