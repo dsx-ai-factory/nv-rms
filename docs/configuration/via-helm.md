@@ -12,6 +12,10 @@ credentials and injected as `DATABASE_URL`, which supersedes the (empty)
 `[postgres] db_url` in the ConfigMap so the password never lands in a ConfigMap.
 Because RMS reads the file once at startup, the Deployment carries a
 `checksum/config` annotation so config changes trigger a rollout.
+In PostgreSQL mode, `checksum/database` also tracks the host, port and
+database name loaded from `rms-database-config` into the Pod environment.
+It excludes credentials. Rotating an existing Secret still requires a
+separate rollout.
 
 The rendered `config.toml` groups keys into the same sections as the Rust config
 structs. This table maps each Helm value to the `config.toml` key it produces:

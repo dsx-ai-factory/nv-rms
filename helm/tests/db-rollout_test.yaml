@@ -1,0 +1,52 @@
+suite: Database environment rollout
+templates:
+  - templates/api-server-deployment.yaml
+set:
+  global.image.tag: test
+tests:
+  - it: hashes only the three rendered external connection settings
+    set:
+      databaseMode: external
+      database.host: postgres-a.example.org
+      database.name: rms
+      database.port: "5432"
+      apiServer.podAnnotations:
+        checksum/database: overridden
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      # SHA256 of the rendered DB_HOST, DB_PORT and DB_NAME lines, without a trailing newline.
+      - equal:
+          path: spec.template.metadata.annotations["checksum/database"]
+          value: "09855b9b9ae85bf2db5e45be15ac04b5d126e9bfd8e52315f8a6254af06fba57"
+
+  - it: hashes only the three rendered standalone connection settings
+    set:
+      databaseMode: standalone
+      postgres.enabled: true
+      postgres.auth.existingSecret: test-pg
+      postgres.persistence.enabled: false
+      database.host: postgres-b.example.org
+      database.name: rms
+      database.port: "5432"
+      apiServer.podAnnotations:
+        checksum/database: overridden
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      # SHA256 of the rendered DB_HOST, DB_PORT and DB_NAME lines, without a trailing newline.
+      - equal:
+          path: spec.template.metadata.annotations["checksum/database"]
+          value: "9d64cca3716ff9593ae3cad375466827a51ee0a3c46404478634d88a0fcb0868"
+
+  - it: skips the database checksum in memory mode
+    set:
+      databaseMode: memory
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - notExists:
+          path: spec.template.metadata.annotations["checksum/database"]
