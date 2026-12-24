@@ -857,9 +857,11 @@ full value → `config.toml` key mapping.
 In PostgreSQL mode, the first upgrade to a chart with `checksum/database`
 rolls the API Pods. Subsequent changes to `database.host`, `database.port`
 or `database.name` also roll the Pods. Provision the destination and plan
-for the configured update strategy before switching. A rollout does not
-copy data or drain active jobs. Restart the Pods separately after rotating
-credentials in an existing Secret.
+for the configured update strategy before switching. Migrate data separately
+and let active jobs finish before starting the rollout. On SIGTERM the API
+server requests cancellation and waits up to five minutes for jobs to stop.
+Jobs still running at the deadline can fail. Restart the Pods separately
+after rotating credentials in an existing Secret.
 
 `apiServer` values that map to the `config.toml` `[tls]`, `[switches]`,
 `[postgres]`, `[workflows]`, `[logging]`, and `[tracing]` sections:
