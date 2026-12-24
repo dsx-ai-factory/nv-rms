@@ -362,7 +362,8 @@ your values or via `--set-file`; see the site and insecure-mode examples below.
 - `podAnnotations` — extra annotations on the RMS Pod, such as
   `sidecar.opentelemetry.io/inject` for an OpenTelemetry Operator sidecar
   Collector reached at a loopback `tracing.endpoint`. Values must be strings;
-  the chart keeps its own `checksum/config`. Default: `{}`.
+  the chart keeps its own `checksum/config` and, when using PostgreSQL,
+  `checksum/database`. Default: `{}`.
 - `firmwarePersistentVolumeClaim` — PVC name to mount at `firmwareMountPath` for firmware downloads. When `firmwarePvc.create` is `false` this must reference an existing PVC; leave empty to use the default `firmwareStoragePath` hostPath. When `firmwarePvc.create` is `true` it names the PVC the chart creates (defaults to `<fullname>-firmware` when empty).
 - `firmwarePvc` — let the chart own the firmware PVC instead of a pre-created claim or a hostPath. `hostPath` is unavailable to unprivileged pods on clusters that enforce the restricted Pod Security Standard, so set `firmwarePvc.create: true` there. Sub-keys: `create` (default `false`), `keep` (default `true`, preserve the claim and its artifacts on `helm uninstall` via `helm.sh/resource-policy: keep`; `null` means unset, only an explicit `false` disables), `size` (default `20Gi`), `storageClass` (`""` = cluster default, `"-"` = disable dynamic provisioning), `accessModes` (default `[ReadWriteOnce]`; `ReadWriteOncePod` must be the sole entry). Ignored when `create` is `false`; setting the whole block to `null` is treated as `create: false`.
 - `strategy` — Deployment rollout strategy (`spec.strategy`). Omit for the Kubernetes default `RollingUpdate`. Set `type: Recreate` to pair with a `ReadWriteOncePod` firmware claim (a rolling update creates the replacement pod before the old one terminates and cannot mount the claim), or `rollingUpdate.maxSurge: 0` to avoid Multi-Attach stalls with `ReadWriteOnce` claims. `rollingUpdate` is rejected with `type: Recreate`, and `maxSurge: 0` with `maxUnavailable: 0` (Kubernetes refuses both combinations).
@@ -852,6 +853,15 @@ runtime override: it is built from Secret-backed credentials and injected as
 a `checksum/config` annotation so config changes trigger a rollout. See
 [Configuration via Helm](../docs/configuration/via-helm.md) for the
 full value → `config.toml` key mapping.
+
+In PostgreSQL mode, the first upgrade to a chart with `checksum/database`
+rolls the API Pods. Subsequent changes to `database.host`, `database.port`
+or `database.name` also roll the Pods. Provision the destination and plan
+for the configured update strategy before switching. Migrate data separately
+and let active jobs finish before starting the rollout. On SIGTERM the API
+server requests cancellation and waits up to five minutes for jobs to stop.
+Jobs still running at the deadline can fail. Restart the Pods separately
+after rotating credentials in an existing Secret.
 
 `apiServer` values that map to the `config.toml` `[tls]`, `[switches]`,
 `[postgres]`, `[workflows]`, `[logging]`, and `[tracing]` sections:

@@ -78,6 +78,15 @@ true
 {{- end -}}
 
 {{/*
+Non-secret settings shared by the database ConfigMap and Pod checksum.
+*/}}
+{{- define "rack-manager.databaseConfig" -}}
+DB_HOST: {{ .Values.database.host | quote }}
+DB_PORT: {{ .Values.database.port | quote }}
+DB_NAME: {{ .Values.database.name | quote }}
+{{- end -}}
+
+{{/*
 Credentials secret name for DB: standalone postgres secret, or external database.credentialsSecret.
 */}}
 {{- define "rack-manager.databaseCredentialsSecret" -}}

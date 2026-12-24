@@ -189,7 +189,7 @@
           "additionalProperties": {
             "type": "string"
           },
-          "description": "Extra RMS Pod annotations. checksum/config is reserved by the chart."
+          "description": "Extra RMS Pod annotations. The chart reserves checksum/config and, with PostgreSQL, checksum/database."
         },
         "strategy": {
           "type": ["object", "null"],

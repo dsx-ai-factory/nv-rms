@@ -14,6 +14,7 @@ values must not keep pods from starting. */}}
 {{- if dig "enabled" false $logCollection }}
 {{- $logBundleClaim = dig "persistentVolumeClaim" "" $logCollection | trim }}
 {{- end }}
+{{- $needsDbEnv := not (include "rack-manager.useMemoryPersistence" .) }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -58,7 +59,14 @@ spec:
         # Roll the Deployment when the rendered config.toml changes, since RMS
         # reads the mounted file only once at startup.
         checksum/config: {{ include "rack-manager.apiServerConfigToml" . | sha256sum }}
-        {{- with omit (.Values.apiServer.podAnnotations | default dict) "checksum/config" }}
+        {{- $annotations := omit (.Values.apiServer.podAnnotations | default dict) "checksum/config" }}
+        {{- if $needsDbEnv }}
+        # ConfigMap-backed environment variables are also fixed at Pod startup.
+        # Hash only the connection settings, ignoring labels and chart metadata.
+        checksum/database: {{ include "rack-manager.databaseConfig" . | sha256sum }}
+        {{- $annotations = omit $annotations "checksum/database" }}
+        {{- end }}
+        {{- with $annotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
@@ -171,7 +179,6 @@ spec:
               mountPath: {{ printf "%s/%s" (required "apiServer.clientTlsRoot must be set when clientTlsCertificates is configured" $.Values.apiServer.clientTlsRoot) $cert.domain }}
               readOnly: true
             {{- end }}
-          {{- $needsDbEnv := not (include "rack-manager.useMemoryPersistence" .) }}
           {{- if or .Values.apiServer.allowInsecure $needsDbEnv }}
           # All other configuration comes from the mounted config.toml. Only two
           # runtime inputs are injected here, both sourced outside the ConfigMap:
