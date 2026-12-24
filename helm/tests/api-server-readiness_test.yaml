@@ -1,3 +1,4 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Yunova Co., Ltd. All rights reserved.
 suite: RMS API readiness
 templates:
   - templates/api-server-deployment.yaml
