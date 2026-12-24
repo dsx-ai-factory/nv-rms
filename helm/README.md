@@ -184,6 +184,15 @@ helm upgrade --install rack ./helm \
 
 ## Upgrade
 
+The API Pod reports ready when the gRPC port accepts a TCP connection.
+The readiness probe follows `apiServer.port` through the named port `http`.
+Allow traffic from the kubelet to this port. The first upgrade that adds
+the probe rolls the API Pod. Schedule it after running jobs finish.
+
+Readiness covers the listener. Use an authenticated RPC to check API
+behavior. Repeated failures remove the Pod from ready Service endpoints
+without restarting RMS.
+
 ### Different application image
 
 Each chart deploys the RMS image it was published with, so upgrade to another

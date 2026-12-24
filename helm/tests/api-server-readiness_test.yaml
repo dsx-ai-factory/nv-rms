@@ -1,0 +1,37 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Yunova Co., Ltd. All rights reserved.
+suite: RMS API readiness
+templates:
+  - templates/api-server-deployment.yaml
+set:
+  global.image.tag: test
+tests:
+  - it: waits for the gRPC listener before publishing the API endpoint
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].name
+          value: rms-api-server
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe.tcpSocket.port
+          value: http
+      - notExists:
+          path: spec.template.spec.containers[0].livenessProbe
+  - it: follows the named gRPC port when both ports are customized
+    set:
+      apiServer.port: 18801
+      apiServer.metrics.port: 18802
+      apiServer.tls.enabled: false
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].ports
+          content:
+            containerPort: 18801
+            name: http
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe.tcpSocket.port
+          value: http
